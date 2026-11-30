@@ -26,6 +26,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "robot_app.h"
+#include "bsp/vision_uart.h"
 #include "debug/debug_console.h"
 /* USER CODE END Includes */
 
@@ -64,6 +65,14 @@ const osThreadAttr_t debug_task_attributes = {
   .priority = (osPriority_t) osPriorityLow,
 };
 
+/* Definitions for vision_task */
+osThreadId_t vision_taskHandle;
+const osThreadAttr_t vision_task_attributes = {
+  .name = "vision_task",
+  .stack_size = 384 * 4,
+  .priority = (osPriority_t) osPriorityLow4,
+};
+
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 
@@ -71,6 +80,7 @@ const osThreadAttr_t debug_task_attributes = {
 
 void robot_task_entry(void *argument);
 void debug_task_entry(void *argument);
+void vision_task_entry(void *argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
@@ -111,8 +121,11 @@ void MX_FREERTOS_Init(void) {
   /* creation of debug_task */
   debug_taskHandle = osThreadNew(debug_task_entry, NULL, &debug_task_attributes);
 
+  /* creation of vision_task */
+  vision_taskHandle = osThreadNew(vision_task_entry, NULL, &vision_task_attributes);
+
   /* USER CODE BEGIN RTOS_THREADS */
-  if (robot_taskHandle == NULL || debug_taskHandle == NULL)
+  if (robot_taskHandle == NULL || debug_taskHandle == NULL || vision_taskHandle == NULL)
   {
     Error_Handler();
   }
@@ -152,6 +165,21 @@ void debug_task_entry(void *argument)
   (void)argument;
   debug_console_run();
   /* USER CODE END debug_task_entry */
+}
+
+/* USER CODE BEGIN Header_vision_task_entry */
+/**
+  * @brief  Function implementing the vision_task thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_vision_task_entry */
+void vision_task_entry(void *argument)
+{
+  /* USER CODE BEGIN vision_task_entry */
+  (void)argument;
+  vision_uart_task_run();
+  /* USER CODE END vision_task_entry */
 }
 
 /* Private application code --------------------------------------------------*/

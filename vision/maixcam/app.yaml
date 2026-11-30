@@ -1,8 +1,11 @@
-id: capture
-name: 数据集采集5张连拍
+id: gc_rescue
+name: 救援小车
 version: 1.0.0
 author: shuiagelv
 icon: app.png
-desc: 数据集采集程序
+desc: 工创救援视觉识别
 files:
-  - capture_burst.py
+  - app.yaml
+  - config.py
+  - main.py
+  - protocol.py

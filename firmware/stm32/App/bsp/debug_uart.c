@@ -1,5 +1,6 @@
 #include "debug_uart.h"
 #include "imu.h"
+#include "vision_uart.h"
 
 #include "config/debug_uart_config.h"
 
@@ -121,6 +122,7 @@ void debug_uart_get_status(debug_uart_status_t *status)
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
 {
     if (imu_uart_rx_callback(uart)) { return; }
+    if (vision_uart_rx_callback(uart)) { return; }
     if (uart != &DEBUG_UART_HANDLE)
     {
         return;
@@ -167,6 +169,7 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
 {
     if (imu_uart_error_callback(uart)) { return; }
+    if (vision_uart_error_callback(uart)) { return; }
     if (uart != &DEBUG_UART_HANDLE)
     {
         return;

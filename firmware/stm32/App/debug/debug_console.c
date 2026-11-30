@@ -2,6 +2,7 @@
 #include "chassis_commands.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
+#include "vision_commands.h"
 
 #include "bsp/debug_uart.h"
 #include "bsp/imu.h"
@@ -183,6 +184,9 @@ static void execute_line(char *line)
     {
         write_text(response);
     }
+    else if (vision_commands_execute(line, HAL_GetTick(), write_text))
+    {
+    }
     else if (strcmp(line, "help") == 0)
     {
         write_text("OK help: ping | status | get report_ms | "
@@ -193,7 +197,8 @@ static void execute_line(char *line)
                    "chassis straight <v_mm_s> <ms> [mm] | chassis stop/get | "
                    "turn set/hold set <param> <value> | hold get | "
                    "vofa on left/right/both/chassis/turn | vofa off | "
-                   "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200>\r\n");
+                   "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
+                   "vision get | vision stat | vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {
@@ -254,7 +259,7 @@ void debug_console_run(void)
     {
         Error_Handler();
     }
-    write_text("READY gc-rescue-robot tb67h450-basic uart8 115200 8N1; use help\r\n");
+    write_text("READY gc-rescue-robot tb67h450-basic usart1 115200 8N1; use help\r\n");
 
     for (;;)
     {

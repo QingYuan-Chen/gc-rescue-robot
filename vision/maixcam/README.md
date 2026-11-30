@@ -1,33 +1,55 @@
-# MaixCAM 视觉程序
+# MaixCAM Pro 视觉部署程序
 
-当前包含一个有效的数据采集程序和一个旧工程参考程序。
+本目录包含 **Stage 6 `YOLO11n` 七类视觉推理推流程序**与**数据集连拍采集程序**。通信协议完整定义见 [MaixCAM与STM32串口通信协议](../../docs/MaixCAM与STM32串口通信协议.md)。
 
-## 连拍采集程序 `capture_burst.py`
+## 1. Stage 6 `YOLO11n` 视觉推流程序（`main.py`）
 
-用途：在 MaixCAM Pro 上采集数据集图片。短按板载 USER 键后，程序在 2 秒时间窗内连续拍摄 5 张照片（默认间隔 400 ms，第 5 张约在触发后 1.6 s 完成），每次触发生成独立子目录：
+### 文件组成
+- `main.py`：加载 `stage6_yolo11n_640.mud` 在 `640×480` 原图实时推理，按 v1 二进制协议逐帧向 STM32 发送目标类别、置信度与像素坐标 `(cx, cy, w, h)`（单帧上限 `24` 个目标，零目标帧持续发送），支持屏幕 HUD 实时显示与长按 USER 键 3 秒退出。
+- `protocol.py`：纯标准库二进制帧编解码与 CRC-16/CCITT-FALSE 流式解析器（与 STM32 端 `App/protocol/vision_protocol.c` 比特级一致）。
+- `config.py`：单点配置（模型路径、串口预设 `uart1`/`uart0`、波特率、置信度与目标上限）。
+
+### 模型与代码拷贝路径
+在 MaixCAM Pro 上准备以下文件（可通过 MaixVision、SCP 或 TF 卡拷贝）：
 
 ```text
-/root/data/burst_capture/cap_YYYYmmdd_HHMMSS/
-  01.jpg ... 05.jpg
-  meta.txt        # 触发时间、每张实际时刻、成功率
+/root/models/gc/
+  stage6_yolo11n_640.mud
+  stage6_yolo11n_640.cvimodel
+
+/root/gc_vision/
+  main.py
+  protocol.py
+  config.py
 ```
 
-运行方式：把 `capture_burst.py` 传到设备（MaixVision 直接打开运行，或在终端执行 `python capture_burst.py`）。
+在设备终端运行：
 
-- 短按 USER 键触发一组；拍摄过程中再次按下会被忽略。
-- 创建 `key.Key` 对象会取消 MaixPy 默认的“USER 键退出”行为，因此程序改为长按 3 秒退出，屏幕上有英文提示。
-- 每拍完一组调用 `os.sync()` 主动刷盘，降低断电丢图风险。
-- 分辨率、张数、间隔、保存目录和触发键都在文件顶部常量中调整；默认 640×480、30 fps。
-- 状态：仅完成静态检查，未在 MaixCAM Pro 上实测。按键映射（默认 `KEY_OK`）、实际拍摄间隔、保存耗时和存储路径需要在设备上确认；日志会打印未配置按键的 id，便于按实际映射修正 `TRIGGER_KEYS`。
+```bash
+python /root/gc_vision/main.py
+```
 
-## 旧工程参考程序 `main.py`
+### 硬件接线（MaixCAM Pro ↔ STM32 底板 `CN4 / UART5`）
 
-此目录的 `main.py` 来自旧工程，尚未迁移为 TB67H450 项目的有效视觉程序。当前 STM32 构建和任务入口没有调用或接收它的协议。
+> STM32 核心板 Type-C 口的 `PA11` 已被底板占作右轮电机 `M1_IN2` PWM，且无 USB 转串口芯片，**严禁将核心板 Type-C 直连摄像头**。
 
-保留它是为了后续重建视觉功能时追溯图像处理逻辑，不表示其中的接口和参数仍适用：
+| 连接方案 | MaixCAM Pro 端 | STM32 底板 `CN4 (UART5)` | `config.py` 配置 |
+| :--- | :--- | :--- | :--- |
+| **推荐：排针 `UART1`** | `A19 (UART1_TX)` →<br>`A18 (UART1_RX)` ←<br>`GND` ↔ | `CN4.3 (PB12 / UART5_RX)`<br>`CN4.2 (PB13 / UART5_TX)`<br>`CN4.4 (GND)` | `UART_PROFILE = "uart1"`（默认） |
+| **备选：Type-C 转接板 `UART0`** | 转接板 `TX (A16)` →<br>转接板 `RX (A17)` ←<br>`GND` ↔ | `CN4.3 (PB12 / UART5_RX)`<br>`CN4.2 (PB13 / UART5_TX)`<br>`CN4.4 (GND)` | `UART_PROFILE = "uart0"` |
 
-- 发送格式是 `0x55 0xAA` 加 12 字节大端载荷，接收格式是相同帧头加单字节模式号；当前 UART5 采用文本调试协议，两者不互通。
-- `/dev/ttyS0`、A16/A17、模型绝对路径和类别顺序均为旧设备假设，未在当前硬件重新确认。
-- 旧的抓球、基地和模式状态机还没有对应的新版 STM32 任务接口。
+- 默认波特率 **`460800 bps`（8N1）**，须与 STM32 `firmware/stm32/App/config/vision_config.h` 中的 `VISION_UART_BAUDRATE` 一致（如需 `115200`，两端各改 1 处常量即可）。
+- 使用 `UART0` 时，开机瞬间切勿将 `A16` 拉低（STM32 `PB12` 已启用内部上拉，不会下拉 `A16`；二进制帧头 `0xAA 0x55` + CRC16 会自动滤除 Linux 开机打印日志）。
+- 如舵机动作引起底板 `+5V` 瞬时跌落导致摄像头重启，请仅经 `CN4` 连接 `TX/RX/GND` 并给 MaixCAM Pro 独立 5V 供电。
 
-本轮只补充历史边界说明，不运行此脚本、不迁移旧协议或动作。视觉接入阶段应先确认设备、模型与新版通信契约，再按当前[工程规范](../../docs/工程规范.md)重构；当前有效入口见[项目说明](../../README.md)。
+### 与 STM32 联调确认
+连上 STM32 `UART8` 调试串口（`CN5`，`115200 8N1`）：
+- 输入 `vision get`：查看链路状态（`TARGETS` / `EMPTY` / `TIMEOUT`）、观测年龄 `obs_age_ms` 与每个目标的类别、置信度及像素坐标 `(cx, cy, w, h)`。
+- 输入 `vision stat`：查看收包、丢帧、CRC 错、重启次数与 `vision_task` 栈余量。
+- 输入 `vision cfg 1 0x0F 400`：动态下发姿态 `P0`、仅上报前 4 类物料且置信度阈值 `0.40`，核对 MaixCAM 屏幕状态栏同步更新。
+
+---
+
+## 2. 数据集连拍采集程序（`capture_burst.py`）
+
+用途：在 MaixCAM Pro 上采集数据集图片。短按板载 USER 键后，程序在 2 秒时间窗内连续拍摄 5 张照片并保存到 `/root/data/burst_capture/cap_YYYYmmdd_HHMMSS/`；长按 3 秒退出。

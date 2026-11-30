@@ -103,7 +103,7 @@ int main(void)
   MX_TIM2_Init();
   MX_TIM3_Init();
   MX_TIM5_Init();
-  MX_UART8_Init();
+  MX_USART1_Init();
   /* USER CODE BEGIN 2 */
   /* 外设初始化后保持双低，等待车轮任务的显式命令。 */
   board_outputs_disable();

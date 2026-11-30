@@ -4,6 +4,7 @@ set(app_sources
     bsp/debug_uart.c
     bsp/gimbal_test.c
     bsp/imu.c
+    bsp/vision_uart.c
     bsp/encoder.c
     bsp/motor.c
     bsp/time_us.c
@@ -13,6 +14,9 @@ set(app_sources
     debug/chassis_commands.c
     debug/motor_commands.c
     debug/speed_commands.c
+    debug/vision_commands.c
+    perception/vision_obs.c
+    protocol/vision_protocol.c
     runtime/chassis.c
     runtime/heading.c
     runtime/wheel_io.c
