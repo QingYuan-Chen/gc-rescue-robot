@@ -26,36 +26,36 @@ static int64_t distance_start_left, distance_start_right;
 
 static chassis_turn_config_t default_turn_config(void)
 {
-    /* 原地转向整定值：Kd 用 0，靠制动曲线避免超调；转向不使用积分。 */
-    return (chassis_turn_config_t){.kp = 3.0f,
-                                   .kd = 0.0f,
+    /* 原地转向默认参数来自 chassis_config.h；转向环关闭积分，积分字段仅保留合法占位。 */
+    return (chassis_turn_config_t){.kp = CHASSIS_TURN_KP,
+                                   .kd = CHASSIS_TURN_KD,
                                    .ki = 0.0f,
-                                   .filter_ms = 20.0f,
-                                   .wmax_dps = 90.0f,
-                                   .accel_dps2 = 180.0f,
-                                   .tol_deg = 2.0f,
-                                   .rate_tol_dps = 5.0f,
+                                   .filter_ms = CHASSIS_TURN_FILTER_MS,
+                                   .wmax_dps = CHASSIS_TURN_WMAX_DPS,
+                                   .accel_dps2 = CHASSIS_TURN_ACCEL_DPS2,
+                                   .tol_deg = CHASSIS_TURN_TOL_DEG,
+                                   .rate_tol_dps = CHASSIS_TURN_RATE_TOL_DPS,
                                    .izone_deg = 5.0f,
                                    .ilimit_dps = 0.0f,
-                                   .brake_dps2 = 100.0f,
-                                   .settle_ms = 100U};
+                                   .brake_dps2 = CHASSIS_TURN_BRAKE_DPS2,
+                                   .settle_ms = CHASSIS_TURN_SETTLE_MS};
 }
 
 static chassis_hold_config_t default_hold_config(void)
 {
-    /* 直行保向整定值：D 项保留代码但取 0，用弱积分消除两轮速度差带来的稳态偏角。 */
-    return (chassis_hold_config_t){.kp = 1.0f,
-                                   .kd = 0.0f,
-                                   .ki = 0.1f,
-                                   .filter_ms = 20.0f,
-                                   .wmax_dps = 30.0f,
-                                   .accel_dps2 = 120.0f,
-                                   .tol_deg = 3.0f,
-                                   .rate_tol_dps = 10.0f,
-                                   .izone_deg = 5.0f,
-                                   .ilimit_dps = 5.0f,
-                                   .brake_dps2 = 0.0f,
-                                   .settle_ms = 100U};
+    /* 直行保向默认参数来自 chassis_config.h。 */
+    return (chassis_hold_config_t){.kp = CHASSIS_HOLD_KP,
+                                   .kd = CHASSIS_HOLD_KD,
+                                   .ki = CHASSIS_HOLD_KI,
+                                   .filter_ms = CHASSIS_HOLD_FILTER_MS,
+                                   .wmax_dps = CHASSIS_HOLD_WMAX_DPS,
+                                   .accel_dps2 = CHASSIS_HOLD_ACCEL_DPS2,
+                                   .tol_deg = CHASSIS_HOLD_TOL_DEG,
+                                   .rate_tol_dps = CHASSIS_HOLD_RATE_TOL_DPS,
+                                   .izone_deg = CHASSIS_HOLD_IZONE_DEG,
+                                   .ilimit_dps = CHASSIS_HOLD_ILIMIT_DPS,
+                                   .brake_dps2 = CHASSIS_HOLD_BRAKE_DPS2,
+                                   .settle_ms = CHASSIS_HOLD_SETTLE_MS};
 }
 
 static void finish(uint8_t reason)
@@ -172,7 +172,7 @@ bool chassis_start_turn(float relative_deg)
     }
     const uint32_t now_ms = osKernelGetTickCount();
     started_ms = last_update_ms = now_ms;
-    duration_ms = 5000U; /* 转向超时 5 s。 */
+    duration_ms = CHASSIS_TURN_TIMEOUT_MS;
     heading_control_start(&turn_control, target_rad, now_ms);
     status = (chassis_status_t){.mode = CHASSIS_TURN,
                                 .left_rpm = targets.left_rpm,
@@ -298,9 +298,9 @@ void chassis_step(uint32_t now_ms)
             const float allowed = sqrtf(2.0f * 300.0f * remaining);
             if (fabsf(v_cmd) > allowed) { v_cmd = v_cmd > 0.0f ? allowed : -allowed; }
         }
-        /* 起步 300 ms 内、或线速度低于 30 mm/s 时冻结积分。 */
-        const bool integral_allowed = fabsf(v_cmd) >= 30.0f &&
-                                      (now_ms - started_ms) >= 300U;
+        /* 起步延时内或线速度低于阈值时冻结积分。 */
+        const bool integral_allowed = fabsf(v_cmd) >= CHASSIS_HOLD_I_MIN_V_MM_S &&
+                                      (now_ms - started_ms) >= CHASSIS_HOLD_I_DELAY_MS;
         const float omega = heading_control_step(&hold_control, &hold_config, heading.yaw_rad,
                                                  heading.yaw_rate_rad_s, integral_allowed,
                                                  now_ms);

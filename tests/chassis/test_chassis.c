@@ -53,6 +53,12 @@ void heading_get_status(heading_status_t *status) { *status = heading; }
 int main(void)
 {
     chassis_init();
+    chassis_turn_config_t turn_cfg;
+    chassis_hold_config_t hold_cfg;
+    chassis_get_turn_config(&turn_cfg);
+    chassis_get_hold_config(&hold_cfg);
+    assert(heading_control_config_valid(&turn_cfg));
+    assert(heading_control_config_valid(&hold_cfg));
     tick = 0U;
     memset(&wheel, 0, sizeof(wheel));
     heading = (heading_status_t){.valid = true};
