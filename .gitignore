@@ -59,6 +59,14 @@ runs/
 *.engine
 *.cvimodel
 *.mud
+# 放行仓库内归档的正式部署模型目录
+!vision/models/
+!vision/models/*/
+!vision/models/**/*.pt
+!vision/models/**/*.onnx
+!vision/models/**/*.cvimodel
+!vision/models/**/*.mud
+!vision/models/**/*.md
 
 # 本地凭据
 .env
