@@ -3,6 +3,7 @@
 #include "runtime/chassis.h"
 #include "runtime/heading.h"
 #include "runtime/runtime_monitor.h"
+#include "bsp/imu.h"
 #include "bsp/servo.h"
 #include "bsp/motor.h"
 #include "runtime/wheel_io.h"
@@ -19,11 +20,14 @@ void robot_app_run(void)
     uint32_t next_tick = osKernelGetTickCount();
     runtime_monitor_init(WHEEL_SAMPLE_PERIOD_MS);
     heading_init();
+    (void)imu_start();
     chassis_init();
     servo_init();
-    if (!wheel_io_init(next_tick))
+    /* 外设初始化偶发失败时保持输出关闭并周期重试，不进入死循环锁死整车。 */
+    while (!wheel_io_init(next_tick))
     {
-        Error_Handler();
+        osDelay(100U);
+        next_tick = osKernelGetTickCount();
     }
     for (;;)
     {
@@ -35,9 +39,11 @@ void robot_app_run(void)
         {
             next_tick = tick;
         }
+        const uint32_t hal_ms = HAL_GetTick();
+        imu_poll_recover(hal_ms);
         /* 所有正常电机输出均由该任务执行；无有效命令时保持双低。 */
         wheel_io_step(tick, delayed);
-        heading_update(HAL_GetTick());
+        heading_update(hal_ms);
         chassis_step(tick);
         runtime_monitor_sample(tick, delayed);
         taskENTER_CRITICAL();

@@ -21,6 +21,9 @@ typedef struct
     wheel_speed_t speed[2];
     float target_rpm[2];
     uint32_t dt_us;
+    uint32_t timing_warn_count;
+    uint32_t guard_trip_count;
+    uint32_t motor_error_count;
     uint8_t selected;
     uint8_t stop_reason;
     bool session;

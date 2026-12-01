@@ -7,10 +7,13 @@
 
 #define IMU_BAUD_RATE 115200U
 #define IMU_FRAME_SIZE 11U
+#define IMU_RECOVER_INTERVAL_MS 200U
 
 static UART_HandleTypeDef imu_uart;
 static uint8_t rx_byte, frame[IMU_FRAME_SIZE], frame_size;
 static imu_status_t latest;
+static bool imu_hw_initialized;
+static uint32_t last_recover_ms;
 
 static int16_t read_i16(const uint8_t *bytes)
 {
@@ -86,10 +89,42 @@ bool imu_start(void)
     if (HAL_UART_Init(&imu_uart) != HAL_OK ||
         HAL_UARTEx_DisableFifoMode(&imu_uart) != HAL_OK) { return false; }
     HAL_NVIC_SetPriority(USART3_IRQn, 7U, 0U);
-    if (HAL_UART_Receive_IT(&imu_uart, &rx_byte, 1U) != HAL_OK) { return false; }
-    latest.receiving = true;
     HAL_NVIC_EnableIRQ(USART3_IRQn);
+    imu_hw_initialized = true;
+    frame_size = 0U;
+    if (HAL_UART_Receive_IT(&imu_uart, &rx_byte, 1U) != HAL_OK)
+    {
+        latest.receiving = false;
+        return false;
+    }
+    latest.receiving = true;
     return true;
+}
+
+void imu_poll_recover(uint32_t now_ms)
+{
+    if (latest.receiving)
+    {
+        return;
+    }
+    if (last_recover_ms != 0U && now_ms - last_recover_ms < IMU_RECOVER_INTERVAL_MS)
+    {
+        return;
+    }
+    last_recover_ms = now_ms;
+    if (!imu_hw_initialized)
+    {
+        (void)imu_start();
+        return;
+    }
+    taskENTER_CRITICAL();
+    if (!latest.receiving)
+    {
+        frame_size = 0U;
+        HAL_UART_AbortReceive(&imu_uart);
+        latest.receiving = HAL_UART_Receive_IT(&imu_uart, &rx_byte, 1U) == HAL_OK;
+    }
+    taskEXIT_CRITICAL();
 }
 
 static bool send_frame(uint8_t frame[5])

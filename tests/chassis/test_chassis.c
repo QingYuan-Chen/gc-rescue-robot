@@ -61,7 +61,7 @@ int main(void)
     assert(heading_control_config_valid(&hold_cfg));
     tick = 0U;
     memset(&wheel, 0, sizeof(wheel));
-    heading = (heading_status_t){.valid = true};
+    heading = (heading_status_t){.valid = true, .fresh = true};
     assert(chassis_start_vw(100.0f, 0.0f, 100U));
     assert(claimed);
     assert(left_rpm > 29.0f && left_rpm < 30.0f);
@@ -165,7 +165,46 @@ int main(void)
     assert(!chassis_start_vw(500.0f, 0.0f, 100U));
     assert(chassis_start_vw(100.0f, 0.0f, 5U) == false);
 
+    /* 直行中 IMU 丢帧或失联：不掐停，降级为 ω=0 双轮等速闭环，恢复后无缝接管纠偏。 */
+    busy = false;
+    tick = 30000U;
+    heading = (heading_status_t){.valid = true, .fresh = true, .yaw_rad = 0.0f};
+    assert(chassis_start_straight(150.0f, 2000U, 0.0f));
+    heading.fresh = false;
+    heading.valid = false;
+    heading.yaw_rad = -0.1f;
+    tick = 30040U;
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_STRAIGHT && claimed);
+    assert(fabsf(status.omega_deg_s) < 1e-4f);
+    assert(fabsf(status.left_rpm - status.right_rpm) < 1e-3f && status.left_rpm > 0.0f);
+
+    heading.valid = true;
+    heading.fresh = true;
+    tick = 30080U;
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_STRAIGHT && status.omega_deg_s > 0.0f);
+    chassis_stop();
+
+    /* 转向中短时丢帧宽限期（valid=true, fresh=false）暂停角速度但不掐停；彻底失联才停车。 */
+    tick = 40000U;
+    heading = (heading_status_t){.valid = true, .fresh = true, .yaw_rad = 0.0f};
+    assert(chassis_start_turn(90.0f));
+    heading.fresh = false;
+    tick = 40040U;
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_TURN && claimed && fabsf(status.omega_deg_s) < 1e-4f);
+
+    heading.valid = false;
+    tick = 40080U;
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_IDLE && !claimed && status.stop_reason == 3U);
+
     assert(critical == 0U);
-    puts("PASS: chassis vw claim, expiry, saturation and rejection");
+    puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");
     return 0;
 }

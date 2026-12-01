@@ -11,6 +11,7 @@
 #define VISION_UART_RX_FLAG 0x01U
 #define VISION_UART_RING_MASK (VISION_UART_RX_RING_SIZE - 1U)
 #define VISION_UART_DRAIN_CHUNK 64U
+#define VISION_UART_RECOVER_INTERVAL_MS 200U
 
 _Static_assert((VISION_UART_RX_RING_SIZE & VISION_UART_RING_MASK) == 0U,
                "VISION_UART_RX_RING_SIZE must be a power of 2");
@@ -99,16 +100,39 @@ void vision_uart_task_run(void)
     vision_obs_init();
     vision_parser_init(&parser);
     rx_thread = osThreadGetId();
-    tx_mutex = osMutexNew(NULL);
-    if (rx_thread == NULL || tx_mutex == NULL || !vision_uart_hw_start())
+    /* 视觉串口启动失败时周期重试，绝不调用 Error_Handler 拖死底盘控制任务。 */
+    while (tx_mutex == NULL)
     {
-        Error_Handler();
+        tx_mutex = osMutexNew(NULL);
+        if (tx_mutex == NULL)
+        {
+            osDelay(VISION_UART_RECOVER_INTERVAL_MS);
+        }
+    }
+    while (!vision_uart_hw_start())
+    {
+        osDelay(VISION_UART_RECOVER_INTERVAL_MS);
     }
 
+    uint32_t last_rx_recover_ms = HAL_GetTick();
     uint8_t chunk[VISION_UART_DRAIN_CHUNK];
     for (;;)
     {
         (void)osThreadFlagsWait(VISION_UART_RX_FLAG, osFlagsWaitAny, 50U);
+
+        const uint32_t now_ms = HAL_GetTick();
+        if (!uart_status.receiving && now_ms - last_rx_recover_ms >= VISION_UART_RECOVER_INTERVAL_MS)
+        {
+            last_rx_recover_ms = now_ms;
+            taskENTER_CRITICAL();
+            if (!uart_status.receiving)
+            {
+                HAL_UART_AbortReceive(&vision_uart);
+                uart_status.receiving =
+                    HAL_UART_Receive_IT(&vision_uart, &rx_byte, 1U) == HAL_OK;
+            }
+            taskEXIT_CRITICAL();
+        }
 
         const uint32_t stack_free = osThreadGetStackSpace(rx_thread);
         taskENTER_CRITICAL();

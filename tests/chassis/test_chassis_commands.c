@@ -38,7 +38,7 @@ static void command(char *line, const char *expected)
 int main(void)
 {
     chassis_init();
-    heading = (heading_status_t){.valid = true};
+    heading = (heading_status_t){.valid = true, .fresh = true};
     tick = 0U;
     char vw[] = "chassis vw 100 0 100";
     command(vw, "OK chassis mode=1");

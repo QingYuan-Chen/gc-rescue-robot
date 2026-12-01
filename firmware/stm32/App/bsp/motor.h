@@ -34,6 +34,9 @@ void motor_guard_complete(uint32_t now_ms);
 void motor_guard_begin(uint32_t now_ms);
 void motor_guard_tick_isr(uint32_t now_ms);
 bool motor_guard_fault(void);
+/* 若守护中断已临时切断输出，则同步复位定时器与软件相态并解除拦截。 */
+bool motor_guard_recover(uint32_t now_ms);
+uint32_t motor_guard_trip_count(void);
 void motor_force_outputs_low(void);
 
 #endif

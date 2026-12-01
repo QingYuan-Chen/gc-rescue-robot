@@ -10,6 +10,7 @@
 #include <string.h>
 
 #define DEBUG_UART_TX_DONE 1U
+#define DEBUG_UART_RECOVER_INTERVAL_MS 200U
 
 typedef struct
 {
@@ -26,18 +27,46 @@ static uint32_t read_generation;
 static debug_uart_status_t uart_status;
 static uint8_t sample_buffer[192];
 static volatile bool sample_active;
+static volatile bool rx_active;
 static uint16_t sample_length;
 static uint32_t sample_started_ms;
+static uint32_t last_rx_recover_ms;
 
 bool debug_uart_start(void)
 {
     tx_thread = osThreadGetId();
-    rx_queue = osMessageQueueNew(DEBUG_UART_RX_QUEUE_LENGTH, sizeof(debug_uart_rx_item_t), NULL);
+    if (rx_queue == NULL)
+    {
+        rx_queue =
+            osMessageQueueNew(DEBUG_UART_RX_QUEUE_LENGTH, sizeof(debug_uart_rx_item_t), NULL);
+    }
     if (rx_queue == NULL)
     {
         return false;
     }
-    return HAL_UART_Receive_IT(&DEBUG_UART_HANDLE, &rx_byte, 1U) == HAL_OK;
+    HAL_UART_AbortReceive(&DEBUG_UART_HANDLE);
+    rx_active = HAL_UART_Receive_IT(&DEBUG_UART_HANDLE, &rx_byte, 1U) == HAL_OK;
+    return rx_active;
+}
+
+void debug_uart_poll_recover(uint32_t now_ms)
+{
+    if (rx_active || rx_queue == NULL)
+    {
+        return;
+    }
+    if (last_rx_recover_ms != 0U && now_ms - last_rx_recover_ms < DEBUG_UART_RECOVER_INTERVAL_MS)
+    {
+        return;
+    }
+    last_rx_recover_ms = now_ms;
+    taskENTER_CRITICAL();
+    if (!rx_active)
+    {
+        HAL_UART_AbortReceive(&DEBUG_UART_HANDLE);
+        rx_active = HAL_UART_Receive_IT(&DEBUG_UART_HANDLE, &rx_byte, 1U) == HAL_OK;
+    }
+    taskEXIT_CRITICAL();
 }
 
 bool debug_uart_read(uint8_t *byte, bool *data_lost, uint32_t timeout_ms)
@@ -147,6 +176,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
     {
         uart_status.rx_error_count++;
         rx_generation++;
+        rx_active = false;
     }
 }
 
@@ -182,5 +212,10 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
     if (HAL_UART_Receive_IT(uart, &rx_byte, 1U) != HAL_OK)
     {
         uart_status.rx_error_count++;
+        rx_active = false;
+    }
+    else
+    {
+        rx_active = true;
     }
 }

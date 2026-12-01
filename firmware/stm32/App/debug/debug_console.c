@@ -121,11 +121,12 @@ static void report_imu(void)
     heading_get_status(&heading);
     snprintf(response, sizeof(response),
              "OK imu heading yaw_mdeg=%ld rate_mdps=%ld age_ms=%lu period_ms=%lu "
-             "valid=%u jump=%u\r\n",
+             "valid=%u fresh=%u jump=%u jump_count=%lu\r\n",
              (long)(heading.yaw_rad * 180000.0f / 3.14159265358979323846f),
              (long)(heading.yaw_rate_rad_s * 180000.0f / 3.14159265358979323846f),
              (unsigned long)heading.age_ms, (unsigned long)heading.frame_period_ms,
-             heading.valid ? 1U : 0U, heading.jump_error ? 1U : 0U);
+             heading.valid ? 1U : 0U, heading.fresh ? 1U : 0U,
+             heading.jump_error ? 1U : 0U, (unsigned long)heading.jump_count);
     write_text(response);
 }
 
@@ -255,14 +256,16 @@ void debug_console_run(void)
     size_t length = 0U;
     bool discard_line = false;
 
-    if (!debug_uart_start() || !imu_start())
+    /* 调试串口与核心控制任务隔离：启动失败时周期重试，绝不进 Error_Handler 拖死整车。 */
+    while (!debug_uart_start())
     {
-        Error_Handler();
+        osDelay(500U);
     }
     write_text("READY gc-rescue-robot tb67h450-basic usart1 115200 8N1; use help\r\n");
 
     for (;;)
     {
+        debug_uart_poll_recover(HAL_GetTick());
         uint8_t byte;
         /* 任一字节丢失、非法或超长时，丢弃整行直到换行，禁止执行残缺命令。 */
         bool data_lost;

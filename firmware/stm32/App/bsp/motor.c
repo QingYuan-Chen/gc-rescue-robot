@@ -15,6 +15,7 @@ static motor_state_t motors[2];
 static volatile bool guard_armed;
 static volatile bool guard_tripped = true;
 static volatile uint32_t guard_completed_ms;
+static volatile uint32_t guard_trip_count;
 
 void motor_force_outputs_low(void)
 {
@@ -43,15 +44,18 @@ void motor_force_outputs_low(void)
 
 void motor_guard_tick_isr(uint32_t now_ms)
 {
-    if (guard_armed && now_ms - guard_completed_ms >= 30U)
+    if (guard_armed && now_ms - guard_completed_ms >= MOTOR_GUARD_TIMEOUT_MS)
     {
         guard_tripped = true;
         guard_armed = false;
+        guard_trip_count++;
         motor_force_outputs_low();
     }
 }
 
 bool motor_guard_fault(void) { return guard_tripped; }
+
+uint32_t motor_guard_trip_count(void) { return guard_trip_count; }
 
 void motor_guard_begin(uint32_t now_ms)
 {
@@ -115,7 +119,21 @@ void motor_init(uint32_t now_ms)
 {
     guard_armed = false;
     guard_tripped = false;
+    guard_trip_count = 0U;
     motor_stop(now_ms);
+}
+
+bool motor_guard_recover(uint32_t now_ms)
+{
+    if (!guard_tripped)
+    {
+        return false;
+    }
+    /* ISR 已将引脚切为 GPIO 低电平，此处同步复位定时器与软件相态后再解除拦截。 */
+    motor_stop(now_ms);
+    guard_tripped = false;
+    guard_armed = false;
+    return true;
 }
 
 static void set_compare(unsigned side, int16_t duty)

@@ -14,8 +14,10 @@ typedef struct
     uint32_t sample_cancelled_count;
 } debug_uart_status_t;
 
-/* 外设初始化、调度器启动后，由唯一的调试任务调用一次。 */
+/* 外设初始化、调度器启动后，由唯一的调试任务调用，支持失败重试。 */
 bool debug_uart_start(void);
+/* 若中断接收异常停止，按节流周期自动重新挂接接收。 */
+void debug_uart_poll_recover(uint32_t now_ms);
 
 /* 只允许调试任务读写；data_lost 表示当前字节之前发生过丢字节。 */
 bool debug_uart_read(uint8_t *byte, bool *data_lost, uint32_t timeout_ms);

@@ -266,14 +266,21 @@ void chassis_step(uint32_t now_ms)
 
     heading_status_t heading;
     heading_get_status(&heading);
-    if (!heading.valid)
-    {
-        finish(3U);
-        return;
-    }
 
     if (status.mode == CHASSIS_TURN)
     {
+        if (!heading.valid)
+        {
+            finish(3U);
+            return;
+        }
+        if (!heading.fresh)
+        {
+            /* 短时丢帧宽限期内暂停角速度并等待恢复，避免颠簸误掐停转向。 */
+            (void)update_targets(0.0f, 0.0f);
+            update_turn_status(&heading, 0.0f);
+            return;
+        }
         const float omega = heading_control_step(&turn_control, &turn_config, heading.yaw_rad,
                                                  heading.yaw_rate_rad_s, false, now_ms);
         (void)update_targets(0.0f, omega);
@@ -298,12 +305,16 @@ void chassis_step(uint32_t now_ms)
             const float allowed = sqrtf(2.0f * 300.0f * remaining);
             if (fabsf(v_cmd) > allowed) { v_cmd = v_cmd > 0.0f ? allowed : -allowed; }
         }
-        /* 起步延时内或线速度低于阈值时冻结积分。 */
-        const bool integral_allowed = fabsf(v_cmd) >= CHASSIS_HOLD_I_MIN_V_MM_S &&
-                                      (now_ms - started_ms) >= CHASSIS_HOLD_I_DELAY_MS;
-        const float omega = heading_control_step(&hold_control, &hold_config, heading.yaw_rad,
-                                                 heading.yaw_rate_rad_s, integral_allowed,
-                                                 now_ms);
+        float omega = 0.0f;
+        if (heading.valid && heading.fresh)
+        {
+            /* 起步延时内或线速度低于阈值时冻结积分。 */
+            const bool integral_allowed = fabsf(v_cmd) >= CHASSIS_HOLD_I_MIN_V_MM_S &&
+                                          (now_ms - started_ms) >= CHASSIS_HOLD_I_DELAY_MS;
+            omega = heading_control_step(&hold_control, &hold_config, heading.yaw_rad,
+                                         heading.yaw_rate_rad_s, integral_allowed, now_ms);
+        }
+        /* IMU 丢帧或失联时不掐停直行，降级为 ω=0 双轮等速闭环，恢复后无缝接管。 */
         (void)update_targets(v_cmd, omega);
         update_heading_status(&heading);
         status.omega_deg_s = omega;

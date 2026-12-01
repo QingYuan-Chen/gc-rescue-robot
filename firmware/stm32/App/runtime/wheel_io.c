@@ -20,6 +20,13 @@ _Static_assert(WHEEL_SPEED_SAMPLE_PERIOD_MS >= WHEEL_SAMPLE_PERIOD_MS,
 
 #define WHEEL_SPEED_WINDOW_SLOTS (WHEEL_SPEED_SAMPLE_PERIOD_MS / WHEEL_SAMPLE_PERIOD_MS)
 
+static uint32_t clamp_u32(uint32_t value, uint32_t low, uint32_t high)
+{
+    if (value < low) { return low; }
+    if (value > high) { return high; }
+    return value;
+}
+
 typedef struct
 {
     int16_t left, right;
@@ -78,8 +85,7 @@ bool wheel_io_request(int16_t left, int16_t right, uint32_t duration_ms)
         return false;
     }
     taskENTER_CRITICAL();
-    const bool accepted = published.ready && !published.fault && !motor_guard_fault() &&
-                          !stop_pending && !session_claimed && !chassis_claimed;
+    const bool accepted = published.ready && !stop_pending && !session_claimed && !chassis_claimed;
     if (accepted) { request = (drive_request_t){left, right, osKernelGetTickCount(), duration_ms}; }
     taskEXIT_CRITICAL();
     return accepted;
@@ -105,8 +111,7 @@ bool wheel_io_speed_target(float left_rpm, float right_rpm)
         return false;
     }
     taskENTER_CRITICAL();
-    bool accepted = published.ready && !published.fault && !motor_guard_fault() &&
-                    !stop_pending && !chassis_claimed && !speed_target_pending;
+    bool accepted = published.ready && !stop_pending && !chassis_claimed && !speed_target_pending;
     const uint32_t age = osKernelGetTickCount() - request.issued_ms;
     accepted = accepted && (session_claimed ||
                (age >= request.duration_ms && published.remaining_ms == 0U &&
@@ -126,7 +131,7 @@ bool wheel_io_speed_target(float left_rpm, float right_rpm)
 bool wheel_io_chassis_set(float left_rpm, float right_rpm)
 {
     taskENTER_CRITICAL();
-    bool accepted = published.ready && !published.fault && !motor_guard_fault() && !stop_pending;
+    bool accepted = published.ready && !stop_pending;
     if (!chassis_claimed)
     {
         const uint32_t age = osKernelGetTickCount() - request.issued_ms;
@@ -182,31 +187,40 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     next.interval_ms = now_ms - previous_ms;
     previous_ms = now_ms;
     next.dt_us = dt_us;
+    /* 偶发周期抖动仅限幅步长并计数告警，绝不永久锁死电机输出。 */
+    if (delay_error || next.interval_ms > 2U * WHEEL_SAMPLE_PERIOD_MS ||
+        dt_us < WHEEL_CONTROL_DT_MIN_US || dt_us > WHEEL_CONTROL_DT_MAX_US)
+    {
+        next.timing_warn_count++;
+    }
+    const uint32_t control_dt_us =
+        clamp_u32(dt_us, WHEEL_CONTROL_DT_MIN_US, WHEEL_CONTROL_DT_MAX_US);
+    const uint32_t speed_dt_us =
+        clamp_u32(dt_us, WHEEL_CONTROL_DT_MIN_US, WHEEL_SPEED_DT_MAX_US);
+
     encoder_sample(&next.encoder);
     /* 50 ms 滑动窗口按 10 ms 滚动更新，保持脉冲分辨率并消除阶梯滞后。 */
     speed_window_dt_sum -= speed_window_dt_us[speed_window_index];
     speed_window_sum[0] -= speed_window_counts[0][speed_window_index];
     speed_window_sum[1] -= speed_window_counts[1][speed_window_index];
-    speed_window_dt_us[speed_window_index] = dt_us;
+    speed_window_dt_us[speed_window_index] = speed_dt_us;
     speed_window_counts[0][speed_window_index] = next.encoder.delta_left;
     speed_window_counts[1][speed_window_index] = next.encoder.delta_right;
-    speed_window_dt_sum += dt_us;
+    speed_window_dt_sum += speed_dt_us;
     speed_window_sum[0] += next.encoder.delta_left;
     speed_window_sum[1] += next.encoder.delta_right;
     speed_window_index = (uint8_t)((speed_window_index + 1U) % WHEEL_SPEED_WINDOW_SLOTS);
-    if (speed_window_dt_sum > 0U && dt_us > 0U)
+    /* 一阶低通按限幅后的单步间隔计算系数，保证物理时间常数稳定为 TAU。 */
+    const float alpha = (float)control_dt_us / (WHEEL_SPEED_FILTER_TAU_US + (float)control_dt_us);
+    for (unsigned i = 0; i < 2U; i++)
     {
-        /* 一阶低通按单步更新间隔 dt_us 计算系数，保证物理时间常数仍为 TAU。 */
-        const float alpha = (float)dt_us / (WHEEL_SPEED_FILTER_TAU_US + (float)dt_us);
-        for (unsigned i = 0; i < 2U; i++)
-        {
-            const float raw_rpm =
-                wheel_speed_measure_rpm(speed_window_sum[i], speed_window_dt_sum);
-            measured_rpm[i] += alpha * (raw_rpm - measured_rpm[i]);
-        }
+        const float raw_rpm = wheel_speed_measure_rpm(speed_window_sum[i], speed_window_dt_sum);
+        measured_rpm[i] += alpha * (raw_rpm - measured_rpm[i]);
     }
 
     taskENTER_CRITICAL();
+    const bool guard_recovered = motor_guard_recover(now_ms);
+    next.guard_trip_count = motor_guard_trip_count();
     bool stopped = stop_pending;
     stop_pending = false;
     const drive_request_t command = request;
@@ -220,16 +234,17 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     }
     taskEXIT_CRITICAL();
 
-    if (delay_error || next.interval_ms > 2U * WHEEL_SAMPLE_PERIOD_MS || dt_us < 1000U ||
-        dt_us > 20000U || motor_guard_fault())
+    next.fault = false;
+    if (guard_recovered)
     {
-        next.fault = true;
-        next.stop_reason = motor_guard_fault() ? 2U : 1U;
+        /* 守护临时切断后清零速度环状态，下一拍经唤醒时序平滑恢复输出。 */
+        wheel_speed_reset(&controllers[0]);
+        wheel_speed_reset(&controllers[1]);
     }
-    if (stopped || next.fault)
+    if (stopped)
     {
-        clear_motion_state(&next, next.fault);
-        if (!next.fault) { next.stop_reason = 4U; }
+        clear_motion_state(&next, false);
+        next.stop_reason = 4U;
     }
     else if (has_target)
     {
@@ -246,7 +261,7 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
         }
     }
 
-    if (!stopped && !next.fault && chassis_claimed)
+    if (!stopped && chassis_claimed)
     {
         targets[0] = chassis_targets[0];
         targets[1] = chassis_targets[1];
@@ -257,14 +272,15 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     }
 
     bool brakes[2] = {false, false};
-    if (!stopped && !next.fault && next.session && next.speed_running)
+    if (!stopped && next.session && next.speed_running)
     {
         const int32_t delta[2] = {next.encoder.delta_left, next.encoder.delta_right};
         for (unsigned i = 0; i < 2U; i++)
         {
             if (next.selected & (1U << i))
             {
-                wheel_speed_step(&controllers[i], targets[i], measured_rpm[i], delta[i], dt_us);
+                wheel_speed_step(&controllers[i], targets[i], measured_rpm[i], delta[i],
+                                 control_dt_us);
             }
             brakes[i] = controllers[i].phase != WHEEL_SPEED_OFF;
         }
@@ -281,7 +297,7 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
             taskEXIT_CRITICAL();
         }
     }
-    else if (!stopped && !next.fault && !next.session && !chassis_claimed)
+    else if (!stopped && !next.session && !chassis_claimed)
     {
         const uint32_t age = now_ms - command.issued_ms;
         const bool active = age < command.duration_ms;
@@ -309,14 +325,15 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
 
     if (!ok)
     {
-        next.fault = true;
-        next.stop_reason = 2U;
-        clear_motion_state(&next, true);
+        /* 输出驱动偶发失败时不锁死整车，仅重置控制器并在后续周期自动重试。 */
+        next.motor_error_count++;
+        wheel_speed_reset(&controllers[0]);
+        wheel_speed_reset(&controllers[1]);
     }
-    else if (next.speed_running && !next.fault)
+    else if (next.speed_running)
     {
-        wheel_speed_feedback_output(&controllers[0], next.motor.applied_left, dt_us);
-        wheel_speed_feedback_output(&controllers[1], next.motor.applied_right, dt_us);
+        wheel_speed_feedback_output(&controllers[0], next.motor.applied_left, control_dt_us);
+        wheel_speed_feedback_output(&controllers[1], next.motor.applied_right, control_dt_us);
     }
 
     for (unsigned i = 0; i < 2U; i++)
@@ -341,14 +358,6 @@ void wheel_io_get_status(wheel_io_status_t *status)
     *status = published;
     status->session_claimed = session_claimed;
     status->stop_pending = stop_pending;
-    if (motor_guard_fault())
-    {
-        status->fault = true;
-        status->stop_reason = 2U;
-        status->speed_running = false;
-        status->requested_left = status->requested_right = 0;
-        status->remaining_ms = 0U;
-        status->motor = (motor_status_t){0};
-    }
+    status->guard_trip_count = motor_guard_trip_count();
     taskEXIT_CRITICAL();
 }

@@ -1,6 +1,7 @@
 #include "heading.h"
 
 #include "bsp/imu.h"
+#include "config/chassis_config.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -14,8 +15,10 @@
 
 static heading_status_t latest;
 static float last_raw_rad;
+static float candidate_raw_rad;
 static uint32_t last_angle_ms;
 static bool has_angle;
+static bool pending_jump;
 
 static float wrap_pi(float value)
 {
@@ -28,8 +31,10 @@ void heading_init(void)
 {
     latest = (heading_status_t){0};
     last_raw_rad = 0.0f;
+    candidate_raw_rad = 0.0f;
     last_angle_ms = 0U;
     has_angle = false;
+    pending_jump = false;
 }
 
 void heading_update(uint32_t now_ms)
@@ -40,25 +45,50 @@ void heading_update(uint32_t now_ms)
 
     if (imu.angle_frames != latest.angle_frames)
     {
-        /* JY61P 安装轴：Z 轴（索引 2）为航向轴，左转为正。 */
+        /* 安装轴：Z 轴（索引 2）为航向轴，左转为正。 */
         const float raw = (float)imu.angle[2];
         const float raw_rad = raw * HEADING_ANGLE_RAD_PER_LSB;
         if (!has_angle)
         {
             latest.yaw_rad = 0.0f;
+            last_raw_rad = raw_rad;
             has_angle = true;
+            pending_jump = false;
         }
         else
         {
             const float delta = wrap_pi(raw_rad - last_raw_rad);
-            /* 正常单帧变化不应超过 0.5 rad，超出按跳变处理。 */
-            if (fabsf(delta) <= 0.5f)
+            if (fabsf(delta) <= CHASSIS_IMU_MAX_DELTA_RAD)
             {
+                /* 正常帧或单帧毛刺后的回归帧：相对上一有效基准展开，零航向漂移。 */
                 latest.yaw_rad += delta;
+                last_raw_rad = raw_rad;
+                pending_jump = false;
+            }
+            else if (!pending_jump)
+            {
+                /* 首次超限按瞬时毛刺过滤：保留上一帧航向与基准，不拉低 valid。 */
+                candidate_raw_rad = raw_rad;
+                pending_jump = true;
+                latest.jump_error = true;
+                latest.jump_count++;
             }
             else
             {
-                latest.jump_error = true;
+                const float cand_delta = wrap_pi(raw_rad - candidate_raw_rad);
+                if (fabsf(cand_delta) <= CHASSIS_IMU_MAX_DELTA_RAD)
+                {
+                    /* 连续两帧落在同一新角度附近：确认为剧烈碰撞/断流后的真实转角并自动重锚。 */
+                    latest.yaw_rad += wrap_pi(candidate_raw_rad - last_raw_rad) + cand_delta;
+                    last_raw_rad = raw_rad;
+                    pending_jump = false;
+                }
+                else
+                {
+                    candidate_raw_rad = raw_rad;
+                    latest.jump_error = true;
+                    latest.jump_count++;
+                }
             }
         }
         if (last_angle_ms != 0U)
@@ -66,7 +96,6 @@ void heading_update(uint32_t now_ms)
             latest.frame_period_ms = imu.angle_ms - last_angle_ms;
         }
         last_angle_ms = imu.angle_ms;
-        last_raw_rad = raw_rad;
         latest.angle_frames = imu.angle_frames;
     }
 
@@ -79,10 +108,13 @@ void heading_update(uint32_t now_ms)
 
     latest.age_ms = now_ms - imu.angle_ms;
     const uint32_t gyro_age = now_ms - imu.gyro_ms;
-    /* 航向或角速度超过 50 ms 未更新即判为失效。 */
-    latest.valid = has_angle && !latest.jump_error && imu.receiving &&
-                   imu.angle_frames != 0U && imu.gyro_frames != 0U &&
-                   latest.age_ms <= 50U && gyro_age <= 50U;
+    const bool frames_ok = has_angle && imu.receiving &&
+                           imu.angle_frames != 0U && imu.gyro_frames != 0U;
+    /* 超过 STALE 视为短时丢帧（降级保持），超过 TIMEOUT 才判航向失联；单帧毛刺不拉低 valid。 */
+    latest.fresh = frames_ok && latest.age_ms <= CHASSIS_IMU_STALE_MS &&
+                   gyro_age <= CHASSIS_IMU_STALE_MS;
+    latest.valid = frames_ok && latest.age_ms <= CHASSIS_IMU_TIMEOUT_MS &&
+                   gyro_age <= CHASSIS_IMU_TIMEOUT_MS;
 }
 
 void heading_get_status(heading_status_t *status)

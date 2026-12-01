@@ -89,7 +89,7 @@ static void status_text(char *response, size_t capacity)
     }
     snprintf(response, capacity,
              "OK speed session=%u claimed=%u stop_pending=%u running=%u selected=%u fault=%u reason=%u dt_us=%lu "
-             "dropped=%lu\r\n"
+             "dropped=%lu timing_warns=%lu guard_trips=%lu motor_err=%lu\r\n"
              "OK left target=%s ref=%s rpm=%s error=%s p=%s i=%s free=%s req=%d out=%d "
              "phase=%u saturated=%u delta=%ld total=%" PRId64 " kp=%s ki=%s limit=%d ramp=%s\r\n"
              "OK right target=%s ref=%s rpm=%s error=%s p=%s i=%s free=%s req=%d out=%d "
@@ -97,6 +97,8 @@ static void status_text(char *response, size_t capacity)
              s.session, s.session_claimed, s.stop_pending, s.speed_running, s.selected, s.fault, s.stop_reason,
              (unsigned long)s.dt_us,
              (unsigned long)(dropped_waves + uart.sample_cancelled_count),
+             (unsigned long)s.timing_warn_count, (unsigned long)s.guard_trip_count,
+             (unsigned long)s.motor_error_count,
              target[0], ref[0], feedback[0], error[0], p[0], integral[0], free_output[0],
              s.speed[0].requested, s.motor.applied_left, s.speed[0].phase, s.speed[0].saturated,
              (long)s.encoder.delta_left, s.encoder.total_left, kp, ki, WHEEL_COMMAND_MAX_DUTY, ramp,

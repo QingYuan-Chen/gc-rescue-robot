@@ -50,21 +50,56 @@ int main(void)
     assert(fabsf(status.yaw_rad - 6.2831853f) < 0.02f);
     assert(status.frame_period_ms == 10U);
 
+    /* 单帧毛刺应被过滤，不拉低 valid，下一帧回归后零航向漂移。 */
     heading_init();
     frame(0);
     frame(20000);
     heading_get_status(&status);
     assert(status.jump_error);
+    assert(status.jump_count == 1U);
+    assert(status.valid);
     assert(fabsf(status.yaw_rad) < 0.001f);
 
+    const int16_t one_deg_raw = (int16_t)lroundf(1.0f * 32768.0f / 180.0f);
+    frame(one_deg_raw);
+    heading_get_status(&status);
+    assert(!status.jump_error);
+    assert(status.valid);
+    assert(fabsf(status.yaw_rad - (1.0f * 3.14159265f / 180.0f)) < 0.002f);
+
+    /* 剧烈碰撞后连续两帧落在同一新角度（60° → 62°）应自动重锚，不永久冻结。 */
     heading_init();
     frame(0);
-    now_ms += 51U;
+    const int16_t deg60_raw = (int16_t)lroundf(60.0f * 32768.0f / 180.0f);
+    const int16_t deg62_raw = (int16_t)lroundf(62.0f * 32768.0f / 180.0f);
+    frame(deg60_raw);
+    heading_get_status(&status);
+    assert(status.jump_error && status.valid);
+    assert(fabsf(status.yaw_rad) < 0.001f);
+
+    frame(deg62_raw);
+    heading_get_status(&status);
+    assert(!status.jump_error && status.valid);
+    assert(fabsf(status.yaw_rad - (62.0f * 3.14159265f / 180.0f)) < 0.01f);
+
+    /* 50～250 ms 短时丢帧宽限期内 fresh=false 但 valid=true；超 250 ms 失联，来新帧自动恢复。 */
+    heading_init();
+    frame(0);
+    now_ms += 60U;
     heading_update(now_ms);
     heading_get_status(&status);
-    assert(!status.valid);
+    assert(!status.fresh && status.valid);
+
+    now_ms += 200U;
+    heading_update(now_ms);
+    heading_get_status(&status);
+    assert(!status.fresh && !status.valid);
+
+    frame(0);
+    heading_get_status(&status);
+    assert(status.fresh && status.valid);
 
     assert(critical == 0U);
-    puts("PASS: heading unwrap, jump detection and timeout");
+    puts("PASS: heading unwrap, two-stage jump filter and tiered timeout");
     return 0;
 }

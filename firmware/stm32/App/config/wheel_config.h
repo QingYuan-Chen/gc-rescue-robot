@@ -25,4 +25,12 @@
 #define WHEEL_STANDBY_MIN_MS 2U
 #define WHEEL_WAKE_MIN_MS 1U
 
+/* 速度环控制与测速步长限幅（微秒），防调度偶发抖动引起积分发散或除零。 */
+#define WHEEL_CONTROL_DT_MIN_US 1000U
+#define WHEEL_CONTROL_DT_MAX_US 20000U
+#define WHEEL_SPEED_DT_MAX_US 100000U
+
+/* TIM6 电机守护超时（毫秒）：超限仅临时切断输出，控制任务恢复即自动重连。 */
+#define MOTOR_GUARD_TIMEOUT_MS 100U
+
 #endif

@@ -38,4 +38,9 @@
 #define CHASSIS_HOLD_I_MIN_V_MM_S 30.0f
 #define CHASSIS_HOLD_I_DELAY_MS 300U
 
+/* IMU 航向容错门限：单帧超限按毛刺过滤；超过 STALE 降级保持，超过 TIMEOUT 判失联。 */
+#define CHASSIS_IMU_STALE_MS 50U
+#define CHASSIS_IMU_TIMEOUT_MS 250U
+#define CHASSIS_IMU_MAX_DELTA_RAD 0.5f
+
 #endif

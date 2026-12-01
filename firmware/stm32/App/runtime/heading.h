@@ -12,7 +12,9 @@ typedef struct
     uint32_t angle_frames;
     uint32_t gyro_frames;
     uint32_t frame_period_ms;
+    uint32_t jump_count;
     bool valid;
+    bool fresh;
     bool jump_error;
 } heading_status_t;
 

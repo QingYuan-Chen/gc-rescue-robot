@@ -9,6 +9,7 @@ static uint32_t ticks, micros;
 static unsigned critical;
 static motor_status_t motor;
 static bool tripped;
+static uint32_t guard_trips;
 static int32_t mock_delta_left, mock_delta_right;
 
 void test_enter(void) { critical++; }
@@ -22,9 +23,23 @@ void encoder_sample(encoder_sample_t *sample)
     *sample = (encoder_sample_t){.delta_left = mock_delta_left,
                                  .delta_right = mock_delta_right};
 }
-void motor_init(uint32_t now) { (void)now; memset(&motor, 0, sizeof(motor)); tripped = false; }
+void motor_init(uint32_t now)
+{
+    (void)now;
+    memset(&motor, 0, sizeof(motor));
+    tripped = false;
+    guard_trips = 0U;
+}
 void motor_stop(uint32_t now) { (void)now; memset(&motor, 0, sizeof(motor)); }
 bool motor_guard_fault(void) { return tripped; }
+bool motor_guard_recover(uint32_t now)
+{
+    if (!tripped) { return false; }
+    motor_stop(now);
+    tripped = false;
+    return true;
+}
+uint32_t motor_guard_trip_count(void) { return guard_trips; }
 void motor_guard_begin(uint32_t now) { (void)now; }
 void motor_force_outputs_low(void) { memset(&motor, 0, sizeof(motor)); }
 bool motor_update_with_brake(int16_t left, int16_t right, bool brake_left, bool brake_right,
@@ -121,7 +136,31 @@ int main(void)
     assert(fabsf(status.speed[0].feedback_rpm) < 0.05f);
     assert(fabsf(status.speed[1].feedback_rpm) < 0.05f);
 
+    /* 周期抖动（delay_error / dt_us=35000）仅限幅并计数，绝不永久锁死 fault。 */
+    assert(wheel_io_chassis_set(20.0f, 20.0f));
+    ticks += 35U;
+    micros += 35000U;
+    wheel_io_step(ticks, true);
+    wheel_io_get_status(&status);
+    assert(!status.fault && status.timing_warn_count == 1U);
+    assert(wheel_io_chassis_claimed() && status.motor.applied_left > 0);
+
+    /* 电机守护临时触发后，下一拍自动自恢复并继续响应驱动，不再永久锁死。 */
+    tripped = true;
+    guard_trips++;
+    step();
+    wheel_io_get_status(&status);
+    assert(!tripped && !status.fault && status.guard_trip_count == 1U);
+    assert(wheel_io_chassis_claimed() && status.motor.applied_left > 0);
+
+    wheel_io_stop();
+    step();
+    assert(wheel_io_request(50, 50, 100U));
+    step();
+    wheel_io_get_status(&status);
+    assert(!status.fault && status.motor.applied_left == 50);
+
     assert(critical == 0U);
-    puts("PASS: wheel_io chassis claim, arbitration, sliding-window speed and stop");
+    puts("PASS: wheel_io chassis claim, sliding-window speed, jitter and guard recovery");
     return 0;
 }
