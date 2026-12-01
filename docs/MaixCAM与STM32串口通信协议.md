@@ -21,7 +21,7 @@
 | 共地 | `GND` | `GND` | `CN4.4 (GND)` |
 | 软件配置 | `config.py`: `UART_PROFILE = "uart1"` | `config.py`: `UART_PROFILE = "uart0"` | `App/config/vision_config.h` |
 
-- **默认波特率**：`460800 bps`，`8N1`（无校验，无硬件流控）；如需降速联调，两端分别将 `UART_BAUDRATE` / `VISION_UART_BAUDRATE` 改为 `115200` 即可。
+- **默认波特率**：`115200 bps`，`8N1`（无校验，无硬件流控，已实机打通）；如需更高满载带宽，两端同步将 `UART_BAUDRATE` / `VISION_UART_BAUDRATE` 提速至 `460800` 即可。
 - **字节序**：所有多字节整型统一采用 **小端序（Little-Endian）**。
 - **带宽与传输耗时**（按 `25 FPS` 测算）：
   - `460800 bps`：0 目标 `0.61 ms`、5 目标 `1.91 ms`、24 目标满载 `6.86 ms`（总线占比 `17.1%`）；

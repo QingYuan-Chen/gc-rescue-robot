@@ -3,7 +3,7 @@
 #include "runtime/chassis.h"
 #include "runtime/heading.h"
 #include "runtime/runtime_monitor.h"
-#include "bsp/gimbal_test.h"
+#include "bsp/servo.h"
 #include "bsp/motor.h"
 #include "runtime/wheel_io.h"
 #include "config/wheel_config.h"
@@ -20,7 +20,7 @@ void robot_app_run(void)
     runtime_monitor_init(WHEEL_SAMPLE_PERIOD_MS);
     heading_init();
     chassis_init();
-    gimbal_test_init();
+    servo_init();
     if (!wheel_io_init(next_tick))
     {
         Error_Handler();
@@ -39,7 +39,6 @@ void robot_app_run(void)
         wheel_io_step(tick, delayed);
         heading_update(HAL_GetTick());
         chassis_step(tick);
-        gimbal_test_step();
         runtime_monitor_sample(tick, delayed);
         taskENTER_CRITICAL();
         motor_guard_complete(HAL_GetTick());

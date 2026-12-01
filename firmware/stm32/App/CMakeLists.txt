@@ -2,7 +2,7 @@ set(app_sources
     robot_app.c
     bsp/board_outputs.c
     bsp/debug_uart.c
-    bsp/gimbal_test.c
+    bsp/servo.c
     bsp/imu.c
     bsp/vision_uart.c
     bsp/encoder.c

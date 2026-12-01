@@ -35,7 +35,7 @@ UART_PROFILES = {
 UART_PROFILE = "uart1"
 
 # 波特率须与 STM32 App/config/vision_config.h 中 VISION_UART_BAUDRATE 一致。
-# 默认 460800 bps（满载 24 目标帧仅 6.86 ms）；如需兼容旧 USB-TTL 可改为 115200。
+# 当前实机联调默认 115200 bps；如需更高帧率满载带宽，两端可同步提速至 460800。
 UART_BAUDRATE = 115200
 
 # ---------------- 相机与推理配置 ----------------

@@ -2,8 +2,8 @@
 #define ROBOT_VISION_CONFIG_H
 
 /* 视觉串口外设与通信参数（底板 CN4 / UART5：PB13 TX、PB12 RX，AF14）。
- * 若需降速联调，将 VISION_UART_BAUDRATE 改为 115200U 并同步修改 MaixCAM config.py。 */
-#define VISION_UART_BAUDRATE 115200
+ * 当前实机联调使用 115200 bps；如提速至 460800U，需同步修改 MaixCAM config.py。 */
+#define VISION_UART_BAUDRATE 115200U
 #define VISION_UART_RX_RING_SIZE 1024U
 #define VISION_UART_TX_TIMEOUT_MS 50U
 #define VISION_UART_IRQ_PRIORITY 7U

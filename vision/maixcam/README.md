@@ -38,12 +38,12 @@ python /root/gc_vision/main.py
 | **推荐：排针 `UART1`** | `A19 (UART1_TX)` →<br>`A18 (UART1_RX)` ←<br>`GND` ↔ | `CN4.3 (PB12 / UART5_RX)`<br>`CN4.2 (PB13 / UART5_TX)`<br>`CN4.4 (GND)` | `UART_PROFILE = "uart1"`（默认） |
 | **备选：Type-C 转接板 `UART0`** | 转接板 `TX (A16)` →<br>转接板 `RX (A17)` ←<br>`GND` ↔ | `CN4.3 (PB12 / UART5_RX)`<br>`CN4.2 (PB13 / UART5_TX)`<br>`CN4.4 (GND)` | `UART_PROFILE = "uart0"` |
 
-- 默认波特率 **`460800 bps`（8N1）**，须与 STM32 `firmware/stm32/App/config/vision_config.h` 中的 `VISION_UART_BAUDRATE` 一致（如需 `115200`，两端各改 1 处常量即可）。
+- 当前实机联调波特率为 **`115200 bps`（8N1）**，须与 STM32 `firmware/stm32/App/config/vision_config.h` 中的 `VISION_UART_BAUDRATE` 一致（如需提速至 `460800`，两端各改 1 处常量即可）。
 - 使用 `UART0` 时，开机瞬间切勿将 `A16` 拉低（STM32 `PB12` 已启用内部上拉，不会下拉 `A16`；二进制帧头 `0xAA 0x55` + CRC16 会自动滤除 Linux 开机打印日志）。
 - 如舵机动作引起底板 `+5V` 瞬时跌落导致摄像头重启，请仅经 `CN4` 连接 `TX/RX/GND` 并给 MaixCAM Pro 独立 5V 供电。
 
 ### 与 STM32 联调确认
-连上 STM32 `UART8` 调试串口（`CN5`，`115200 8N1`）：
+连上 STM32 `USART1` 调试串口（`PA9/PA10`，`P3`，`115200 8N1`）：
 - 输入 `vision get`：查看链路状态（`TARGETS` / `EMPTY` / `TIMEOUT`）、观测年龄 `obs_age_ms` 与每个目标的类别、置信度及像素坐标 `(cx, cy, w, h)`。
 - 输入 `vision stat`：查看收包、丢帧、CRC 错、重启次数与 `vision_task` 栈余量。
 - 输入 `vision cfg 1 0x0F 400`：动态下发姿态 `P0`、仅上报前 4 类物料且置信度阈值 `0.40`，核对 MaixCAM 屏幕状态栏同步更新。

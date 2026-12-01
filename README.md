@@ -9,7 +9,8 @@ STM32H750 与 MaixCAM Pro 救援机器人。当前驱动板采用 TB67H450，左
 - 左编码器 TIM5，右编码器 TIM3；10 ms 双轮速度 PI（50 ms 滑动窗口每 10 ms 滚动测速，一阶低通 25 ms），PWM 限幅 800‰、斜坡 150 RPM/s，参数固定在源码中，不提供在线整定。
 - 差速层：`chassis vw`、原地定角转向 `chassis turn`、锁定航向直行 `chassis straight`，带限速、超时和差速饱和处理；已上板验收。
 - JY61P 使用 USART3 PD8/PD9 接收，提供连续航向和角速度；USART1 `imu get` 可查看原始数据和 `heading` 状态；已上板验收。
-- 云台与夹爪按键控制：TIM7 时分复用输出 50 Hz 双路舵机脉冲；PC2 切换云台 PE9（Servo1）俯瞰夹取（1000 μs）/ 搜集物料（1300 μs）两种模式，PC1 切换夹爪 PE11（Servo2）打开（1750 μs）/ 闭合（2300 μs）；复位后两路均保持低电平，各自首次按下才启动输出。
+- 云台与夹爪舵机驱动（`App/bsp/servo.{c,h}`）：TIM7 时分复用输出 50 Hz 双路舵机脉冲；云台 PE9（Servo1）支持俯瞰夹取（1000 μs）/ 搜集物料（1300 μs），夹爪 PE11（Servo2）支持打开（1750 μs）/ 闭合（2300 μs）；复位保持低电平，由程序接口启停（PC1/PC2 按键测试程序已移除）。
+- 视觉串口通信：UART5（PB13 TX / PB12 RX，CN4，115200 8N1）对接 MaixCAM Pro（Stage 6 YOLO11n 七类模型，v1 二进制协议），已实机打通；USART1 `vision get / stat / cfg` 可查看观测快照与链路统计，协议详见[视觉串口通信协议](docs/MaixCAM与STM32串口通信协议.md)。
 
 接线、调试命令与测试记录见 [M1/M2 联调记录](docs/validation/2026-11-10-m1-m2-uart8.md)、[电机接口说明](docs/基础电机与编码器接口.md)、[速度环 VOFA+ 调试](docs/底盘速度环VOFA调试.md)、[差速与转向环调试](docs/底盘差速与转向环调试.md)、[陀螺仪接入说明](docs/JY901P陀螺仪接入.md)和[实车验收记录](docs/validation/2026-11-19-chassis-field-acceptance.md)。
 
@@ -17,6 +18,6 @@ STM32H750 与 MaixCAM Pro 救援机器人。当前驱动板采用 TB67H450，左
 
 ## 构建与测试
 
-在 `firmware/stm32/` 下运行 `cmake --build --preset stm32-debug` 或 `stm32-release`。夹爪按键测试说明见[测试记录](docs/validation/2026-11-11-gripper-key-test.md)。
+在 `firmware/stm32/` 下运行 `cmake --build --preset stm32-debug` 或 `stm32-release`。历史按键测试说明见[测试记录](docs/validation/2026-11-11-gripper-key-test.md)。
 
 `rescue.ioc` 已同步资源分配；完整 CubeMX 重生成和故障关闭瞬态仍待验证。底盘、航向与夹爪的实车验收结果见[验收记录](docs/validation/2026-11-19-chassis-field-acceptance.md)，以功能验收结项，不做量化精度补测，下一阶段推进 P3 视觉处理。历史资料保存在 `docs/validation/` 和 Git 历史中。
