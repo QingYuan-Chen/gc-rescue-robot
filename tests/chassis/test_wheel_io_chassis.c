@@ -1,6 +1,7 @@
 #include "runtime/wheel_io.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -8,6 +9,7 @@ static uint32_t ticks, micros;
 static unsigned critical;
 static motor_status_t motor;
 static bool tripped;
+static int32_t mock_delta_left, mock_delta_right;
 
 void test_enter(void) { critical++; }
 void test_exit(void) { assert(critical != 0U); critical--; }
@@ -15,7 +17,11 @@ uint32_t HAL_GetTick(void) { return ticks; }
 uint32_t osKernelGetTickCount(void) { return ticks; }
 uint32_t time_us_now(void) { return micros; }
 bool encoder_init(void) { return true; }
-void encoder_sample(encoder_sample_t *sample) { *sample = (encoder_sample_t){0}; }
+void encoder_sample(encoder_sample_t *sample)
+{
+    *sample = (encoder_sample_t){.delta_left = mock_delta_left,
+                                 .delta_right = mock_delta_right};
+}
 void motor_init(uint32_t now) { (void)now; memset(&motor, 0, sizeof(motor)); tripped = false; }
 void motor_stop(uint32_t now) { (void)now; memset(&motor, 0, sizeof(motor)); }
 bool motor_guard_fault(void) { return tripped; }
@@ -79,7 +85,43 @@ int main(void)
     wheel_io_get_status(&status);
     assert(status.motor.applied_left == 50);
 
+    /* 50 ms 滑动窗口按 10 ms 滚动更新：每个 10 ms 周期反馈都单调更新，不再 50 ms 阶梯保持。 */
+    wheel_io_stop();
+    step();
+    assert(wheel_io_init(ticks));
+    mock_delta_left = 10;   /* 1000 counts/s ≈ +30.303 RPM */
+    mock_delta_right = -10; /* -1000 counts/s ≈ -30.303 RPM */
+    step();
+    wheel_io_get_status(&status);
+    const float rpm_step1 = status.speed[0].feedback_rpm;
+    assert(rpm_step1 > 5.0f && rpm_step1 < 15.0f);
+    assert(fabsf(status.speed[1].feedback_rpm + rpm_step1) < 1e-4f);
+
+    step();
+    wheel_io_get_status(&status);
+    assert(status.speed[0].feedback_rpm > rpm_step1);
+
+    for (unsigned i = 0U; i < 30U; i++)
+    {
+        step();
+    }
+    wheel_io_get_status(&status);
+    const float expected_rpm = 10.0f * 60000000.0f / (1980.0f * 10000.0f);
+    assert(fabsf(status.speed[0].feedback_rpm - expected_rpm) < 0.05f);
+    assert(fabsf(status.speed[1].feedback_rpm + expected_rpm) < 0.05f);
+
+    /* 停止脉冲后旧计数随滑动窗口移出，滤波转速平滑回零。 */
+    mock_delta_left = 0;
+    mock_delta_right = 0;
+    for (unsigned i = 0U; i < 40U; i++)
+    {
+        step();
+    }
+    wheel_io_get_status(&status);
+    assert(fabsf(status.speed[0].feedback_rpm) < 0.05f);
+    assert(fabsf(status.speed[1].feedback_rpm) < 0.05f);
+
     assert(critical == 0U);
-    puts("PASS: wheel_io chassis claim, arbitration and stop");
+    puts("PASS: wheel_io chassis claim, arbitration, sliding-window speed and stop");
     return 0;
 }

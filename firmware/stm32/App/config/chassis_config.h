@@ -9,7 +9,7 @@
 
 /* 原地转向环默认整定参数（VOFA 在线修改仅存 RAM，复位恢复此处初值）。
  * 转向环关闭积分，靠制动曲线避免超调；BRAKE 必须不大于 ACCEL，0 表示退回线性 P。 */
-#define CHASSIS_TURN_KP 3.0f
+#define CHASSIS_TURN_KP 2.0f
 #define CHASSIS_TURN_KD 0.0f
 #define CHASSIS_TURN_BRAKE_DPS2 100.0f
 #define CHASSIS_TURN_FILTER_MS 20.0f
@@ -22,7 +22,7 @@
 
 /* 直行保向环默认整定参数（VOFA 在线修改仅存 RAM，复位恢复此处初值）。
  * 用弱积分消除两轮速度差带来的稳态偏角；D 项与制动曲线保留接口，当前均为 0。 */
-#define CHASSIS_HOLD_KP 2.0f
+#define CHASSIS_HOLD_KP 1.0f
 #define CHASSIS_HOLD_KD 0.0f
 #define CHASSIS_HOLD_KI 0.1f
 #define CHASSIS_HOLD_FILTER_MS 20.0f

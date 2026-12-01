@@ -4,10 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* 速度环固定整定参数（实车已验收）：Kp、Ki 与目标斜坡。 */
+/* 速度环固定整定参数：Kp、Ki 与目标斜坡（150 RPM/s 兼顾平稳起步与转向角加速度需求）。 */
 #define WHEEL_SPEED_KP 33.0f
 #define WHEEL_SPEED_KI 40.0f
-#define WHEEL_SPEED_RAMP_RPM_S 300.0f
+#define WHEEL_SPEED_RAMP_RPM_S 150.0f
 
 typedef enum
 {

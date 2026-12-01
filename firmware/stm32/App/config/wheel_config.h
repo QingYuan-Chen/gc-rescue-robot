@@ -5,9 +5,10 @@
 #define WHEEL_PWM_PRESCALER 11U
 #define WHEEL_PWM_PERIOD 1000U
 #define WHEEL_SAMPLE_PERIOD_MS 10U
+/* 测速滑动窗口宽度：每 10 ms 滚动统计最近 50 ms 编码器增量。 */
 #define WHEEL_SPEED_SAMPLE_PERIOD_MS 50U
-/* 测速低通时间常数，初始调试值，需结合实车响应整定。 */
-#define WHEEL_SPEED_FILTER_TAU_US 80000.0f
+/* 测速一阶低通时间常数（25 ms），配合 50 ms 滑动窗口降低滞后与阶梯跳变。 */
+#define WHEEL_SPEED_FILTER_TAU_US 25000.0f
 /* 当前最大 PWM 条件下的实测速度，左右轮统一使用，单位 RPM。 */
 #define WHEEL_TARGET_MIN_RPM (-81.0f)
 #define WHEEL_TARGET_MAX_RPM 97.0f

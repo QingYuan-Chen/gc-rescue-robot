@@ -18,6 +18,8 @@ _Static_assert(WHEEL_SPEED_SAMPLE_PERIOD_MS % WHEEL_SAMPLE_PERIOD_MS == 0U,
 _Static_assert(WHEEL_SPEED_SAMPLE_PERIOD_MS >= WHEEL_SAMPLE_PERIOD_MS,
                "Speed sampling period must be at least one control period");
 
+#define WHEEL_SPEED_WINDOW_SLOTS (WHEEL_SPEED_SAMPLE_PERIOD_MS / WHEEL_SAMPLE_PERIOD_MS)
+
 typedef struct
 {
     int16_t left, right;
@@ -27,8 +29,11 @@ typedef struct
 static drive_request_t request;
 static bool stop_pending, session_claimed, speed_target_pending;
 static uint32_t previous_ms, previous_us;
-static uint32_t speed_sample_us, speed_sample_count;
-static int32_t speed_counts[2];
+static int32_t speed_window_counts[2][WHEEL_SPEED_WINDOW_SLOTS];
+static uint32_t speed_window_dt_us[WHEEL_SPEED_WINDOW_SLOTS];
+static int32_t speed_window_sum[2];
+static uint32_t speed_window_dt_sum;
+static uint8_t speed_window_index;
 static float measured_rpm[2];
 static float pending_targets[2];
 static wheel_speed_t controllers[2];
@@ -54,9 +59,11 @@ bool wheel_io_init(uint32_t now_ms)
     previous_us = time_us_now();
     motor_init(now_ms);
     if (!encoder_init()) { return false; }
-    speed_sample_us = time_us_now();
-    speed_sample_count = 0U;
-    speed_counts[0] = speed_counts[1] = 0;
+    memset(speed_window_counts, 0, sizeof(speed_window_counts));
+    memset(speed_window_dt_us, 0, sizeof(speed_window_dt_us));
+    speed_window_sum[0] = speed_window_sum[1] = 0;
+    speed_window_dt_sum = 0U;
+    speed_window_index = 0U;
     measured_rpm[0] = measured_rpm[1] = 0.0f;
     published.ready = true;
     return true;
@@ -176,20 +183,27 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     previous_ms = now_ms;
     next.dt_us = dt_us;
     encoder_sample(&next.encoder);
-    speed_counts[0] += next.encoder.delta_left;
-    speed_counts[1] += next.encoder.delta_right;
-    if (++speed_sample_count == WHEEL_SPEED_SAMPLE_PERIOD_MS / WHEEL_SAMPLE_PERIOD_MS)
+    /* 50 ms 滑动窗口按 10 ms 滚动更新，保持脉冲分辨率并消除阶梯滞后。 */
+    speed_window_dt_sum -= speed_window_dt_us[speed_window_index];
+    speed_window_sum[0] -= speed_window_counts[0][speed_window_index];
+    speed_window_sum[1] -= speed_window_counts[1][speed_window_index];
+    speed_window_dt_us[speed_window_index] = dt_us;
+    speed_window_counts[0][speed_window_index] = next.encoder.delta_left;
+    speed_window_counts[1][speed_window_index] = next.encoder.delta_right;
+    speed_window_dt_sum += dt_us;
+    speed_window_sum[0] += next.encoder.delta_left;
+    speed_window_sum[1] += next.encoder.delta_right;
+    speed_window_index = (uint8_t)((speed_window_index + 1U) % WHEEL_SPEED_WINDOW_SLOTS);
+    if (speed_window_dt_sum > 0U && dt_us > 0U)
     {
-        const uint32_t speed_dt_us = sample_us - speed_sample_us;
-        const float alpha = (float)speed_dt_us / (WHEEL_SPEED_FILTER_TAU_US + (float)speed_dt_us);
+        /* 一阶低通按单步更新间隔 dt_us 计算系数，保证物理时间常数仍为 TAU。 */
+        const float alpha = (float)dt_us / (WHEEL_SPEED_FILTER_TAU_US + (float)dt_us);
         for (unsigned i = 0; i < 2U; i++)
         {
-            const float raw_rpm = wheel_speed_measure_rpm(speed_counts[i], speed_dt_us);
+            const float raw_rpm =
+                wheel_speed_measure_rpm(speed_window_sum[i], speed_window_dt_sum);
             measured_rpm[i] += alpha * (raw_rpm - measured_rpm[i]);
         }
-        speed_counts[0] = speed_counts[1] = 0;
-        speed_sample_us = sample_us;
-        speed_sample_count = 0U;
     }
 
     taskENTER_CRITICAL();
