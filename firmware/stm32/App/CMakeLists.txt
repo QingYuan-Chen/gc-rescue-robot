@@ -4,9 +4,12 @@ set(app_sources
     bsp/debug_uart.c
     bsp/servo.c
     bsp/imu.c
+    bsp/mode_key.c
     bsp/vision_uart.c
     bsp/encoder.c
     bsp/motor.c
+    bsp/soft_i2c.c
+    bsp/ssd1306.c
     bsp/time_us.c
     control/chassis_kinematics.c
     control/heading_control.c
@@ -19,6 +22,7 @@ set(app_sources
     protocol/vision_protocol.c
     runtime/chassis.c
     runtime/heading.c
+    runtime/mode_ui.c
     runtime/wheel_io.c
     debug/debug_console.c
     runtime/runtime_monitor.c

@@ -8,6 +8,7 @@
 #include "bsp/imu.h"
 #include "bsp/board_outputs.h"
 #include "runtime/heading.h"
+#include "runtime/mode_ui.h"
 #include "runtime/runtime_monitor.h"
 #include "runtime/wheel_io.h"
 
@@ -130,6 +131,18 @@ static void report_imu(void)
     write_text(response);
 }
 
+static void report_mode(void)
+{
+    mode_ui_status_t mode;
+    mode_ui_get_status(&mode);
+    snprintf(response, sizeof(response),
+             "OK mode value=%s display_ready=%u addr=0x%02x switches=%lu errors=%lu\r\n",
+             mode.mode == ROBOT_MODE_RED ? "RED" : "BLUE",
+             mode.display_ready ? 1U : 0U, (unsigned)mode.i2c_address,
+             (unsigned long)mode.switch_count, (unsigned long)mode.write_error_count);
+    write_text(response);
+}
+
 static bool parse_report_ms(const char *text, uint32_t *value)
 {
     uint32_t parsed = 0U;
@@ -199,7 +212,7 @@ static void execute_line(char *line)
                    "turn set/hold set <param> <value> | hold get | "
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
-                   "vision get | vision stat | vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
+                   "mode get | vision get | vision stat | vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {
@@ -227,6 +240,10 @@ static void execute_line(char *line)
     else if (strcmp(line, "imu get") == 0)
     {
         report_imu();
+    }
+    else if (strcmp(line, "mode get") == 0)
+    {
+        report_mode();
     }
     else if (strcmp(line, "get report_ms") == 0)
     {

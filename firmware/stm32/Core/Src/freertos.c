@@ -28,6 +28,7 @@
 #include "robot_app.h"
 #include "bsp/vision_uart.h"
 #include "debug/debug_console.h"
+#include "runtime/mode_ui.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -73,6 +74,14 @@ const osThreadAttr_t vision_task_attributes = {
   .priority = (osPriority_t) osPriorityLow4,
 };
 
+/* Definitions for oled_task */
+osThreadId_t oled_taskHandle;
+const osThreadAttr_t oled_task_attributes = {
+  .name = "oled_task",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityLow,
+};
+
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 
@@ -81,6 +90,7 @@ const osThreadAttr_t vision_task_attributes = {
 void robot_task_entry(void *argument);
 void debug_task_entry(void *argument);
 void vision_task_entry(void *argument);
+void oled_task_entry(void *argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
@@ -124,8 +134,12 @@ void MX_FREERTOS_Init(void) {
   /* creation of vision_task */
   vision_taskHandle = osThreadNew(vision_task_entry, NULL, &vision_task_attributes);
 
+  /* creation of oled_task */
+  oled_taskHandle = osThreadNew(oled_task_entry, NULL, &oled_task_attributes);
+
   /* USER CODE BEGIN RTOS_THREADS */
-  if (robot_taskHandle == NULL || debug_taskHandle == NULL || vision_taskHandle == NULL)
+  if (robot_taskHandle == NULL || debug_taskHandle == NULL ||
+      vision_taskHandle == NULL || oled_taskHandle == NULL)
   {
     Error_Handler();
   }
@@ -180,6 +194,21 @@ void vision_task_entry(void *argument)
   (void)argument;
   vision_uart_task_run();
   /* USER CODE END vision_task_entry */
+}
+
+/* USER CODE BEGIN Header_oled_task_entry */
+/**
+  * @brief  Function implementing the oled_task thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_oled_task_entry */
+void oled_task_entry(void *argument)
+{
+  /* USER CODE BEGIN oled_task_entry */
+  (void)argument;
+  mode_ui_task_run();
+  /* USER CODE END oled_task_entry */
 }
 
 /* Private application code --------------------------------------------------*/
