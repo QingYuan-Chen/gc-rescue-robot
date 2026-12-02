@@ -1,6 +1,8 @@
 #include "vision_commands.h"
 
+#include "bsp/servo.h"
 #include "bsp/vision_uart.h"
+#include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
 #include "protocol/vision_protocol.h"
 
@@ -54,20 +56,58 @@ static void emit_vision_get(uint32_t now_ms, vision_commands_emit_t emit)
     {
         return;
     }
+    servo_status_t servo;
+    servo_get_status(&servo);
     for (uint8_t i = 0U; i < snap.detection.target_count; i++)
     {
         const vision_target_t *t = &snap.detection.targets[i];
-        snprintf(line_buf, sizeof(line_buf),
-                 "OK vision tgt[%u] cls=%u(%s) score=%u cx=%u cy=%u w=%u h=%u tid=%u\r\n",
-                 (unsigned)i,
-                 (unsigned)t->class_id,
-                 vision_class_name(t->class_id),
-                 (unsigned)t->score_permille,
-                 (unsigned)t->cx,
-                 (unsigned)t->cy,
-                 (unsigned)t->w,
-                 (unsigned)t->h,
-                 (unsigned)t->track_id);
+        vision_geo_point_t geo;
+        const vision_geo_status_t geo_st = vision_geo_project_target(
+            servo.gimbal_pose, snap.detection.img_w, snap.detection.img_h, t, &geo);
+        if (vision_geo_is_valid(geo_st))
+        {
+            const long x_mm = (geo.x_mm >= 0.0f) ? (long)(geo.x_mm + 0.5f) : (long)(geo.x_mm - 0.5f);
+            const long y_mm = (geo.y_mm >= 0.0f) ? (long)(geo.y_mm + 0.5f) : (long)(geo.y_mm - 0.5f);
+            const long deg10 = (geo.bearing_deg >= 0.0f)
+                                   ? (long)(geo.bearing_deg * 10.0f + 0.5f)
+                                   : (long)(geo.bearing_deg * 10.0f - 0.5f);
+            const char sign = (deg10 < 0L) ? '-' : '+';
+            const long abs_deg10 = (deg10 < 0L) ? -deg10 : deg10;
+            snprintf(line_buf, sizeof(line_buf),
+                     "OK vision tgt[%u] cls=%u(%s) score=%u cx=%u cy=%u w=%u h=%u tid=%u "
+                     "geo=%s x_mm=%ld y_mm=%ld ang=%c%ld.%ld\r\n",
+                     (unsigned)i,
+                     (unsigned)t->class_id,
+                     vision_class_name(t->class_id),
+                     (unsigned)t->score_permille,
+                     (unsigned)t->cx,
+                     (unsigned)t->cy,
+                     (unsigned)t->w,
+                     (unsigned)t->h,
+                     (unsigned)t->track_id,
+                     vision_geo_status_name(geo_st),
+                     x_mm,
+                     y_mm,
+                     sign,
+                     abs_deg10 / 10L,
+                     abs_deg10 % 10L);
+        }
+        else
+        {
+            snprintf(line_buf, sizeof(line_buf),
+                     "OK vision tgt[%u] cls=%u(%s) score=%u cx=%u cy=%u w=%u h=%u tid=%u "
+                     "geo=%s\r\n",
+                     (unsigned)i,
+                     (unsigned)t->class_id,
+                     vision_class_name(t->class_id),
+                     (unsigned)t->score_permille,
+                     (unsigned)t->cx,
+                     (unsigned)t->cy,
+                     (unsigned)t->w,
+                     (unsigned)t->h,
+                     (unsigned)t->track_id,
+                     vision_geo_status_name(geo_st));
+        }
         emit(line_buf);
     }
 }

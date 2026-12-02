@@ -15,10 +15,11 @@
 #define OLED_MODE_KEY_PORT GPIOC
 #define OLED_MODE_KEY_PIN GPIO_PIN_1
 
-/* 上电等待、按键消抖、断屏重连与任务轮询周期（单位：ms）。 */
+/* 上电等待、按键消抖、断屏重连、遥测刷新与任务轮询周期（单位：ms）。 */
 #define OLED_POWER_UP_MS 100U
 #define OLED_KEY_DEBOUNCE_MS 25U
 #define OLED_RETRY_MS 250U
+#define OLED_TELEMETRY_REFRESH_MS 100U
 #define OLED_TASK_POLL_MS 10U
 
 #endif

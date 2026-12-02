@@ -1,3 +1,4 @@
+#include "bsp/servo.h"
 #include "bsp/vision_uart.h"
 #include "debug/vision_commands.h"
 #include "perception/vision_obs.h"
@@ -10,12 +11,18 @@ static unsigned critical;
 static char output_buf[4096];
 static size_t output_len;
 static vision_uart_status_t stub_uart_status;
+static servo_status_t stub_servo_status;
 static vision_set_config_t last_sent_cfg;
 static bool last_sent_ack;
 static unsigned sent_count;
 
 void test_enter(void) { critical++; }
 void test_exit(void) { assert(critical != 0U); critical--; }
+
+void servo_get_status(servo_status_t *status)
+{
+    *status = stub_servo_status;
+}
 
 bool vision_uart_send_config(const vision_set_config_t *cfg, bool need_ack)
 {
@@ -51,6 +58,11 @@ int main(void)
         .rx_bytes = 1234U,
         .task_stack_free_bytes = 980U,
         .receiving = true
+    };
+    stub_servo_status = (servo_status_t){
+        .gimbal_pose = SERVO_GIMBAL_SEARCH,
+        .gimbal_pulse_us = SERVO_GIMBAL_SEARCH_US,
+        .running = true
     };
 
     /* 注入满载 24 目标帧，验证 vision get 分段发射完整打印全部 24 条不截断。 */
@@ -88,6 +100,8 @@ int main(void)
     assert(strstr(output_buf, "OK vision state=TARGETS fresh=1 trunc=1") != NULL);
     assert(strstr(output_buf, "count=24") != NULL);
     assert(strstr(output_buf, "tgt[0] cls=0(green_cube)") != NULL);
+    assert(strstr(output_buf, "geo=CLIP") != NULL);
+    assert(strstr(output_buf, "geo=FINE x_mm=") != NULL);
     assert(strstr(output_buf, "tgt[23] cls=2(orange_cube)") != NULL);
 
     reset_out();

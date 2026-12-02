@@ -1,6 +1,8 @@
 #include "bsp/mode_key.h"
+#include "bsp/servo.h"
 #include "bsp/soft_i2c.h"
 #include "bsp/ssd1306.h"
+#include "perception/vision_obs.h"
 #include "runtime/mode_ui.h"
 
 #include <assert.h>
@@ -10,6 +12,7 @@
 static unsigned critical;
 static uint32_t tick_ms;
 static bool stub_key;
+static servo_status_t stub_servo;
 static bool ack_0x3c;
 static bool ack_0x3d;
 static bool fail_next_data;
@@ -17,7 +20,7 @@ static uint8_t last_addr;
 static uint8_t last_control;
 static uint8_t last_data[128];
 static size_t last_size;
-static unsigned init_data_writes;
+static unsigned data_write_count;
 
 void test_enter(void) { critical++; }
 void test_exit(void) { assert(critical != 0U); critical--; }
@@ -27,6 +30,7 @@ void osDelay(uint32_t ticks) { tick_ms += ticks; }
 void mode_key_init(void) {}
 bool mode_key_pressed(void) { return stub_key; }
 void soft_i2c_init(void) {}
+void servo_get_status(servo_status_t *status) { *status = stub_servo; }
 
 bool soft_i2c_write(uint8_t address_7bit, uint8_t control, const uint8_t *data, size_t size)
 {
@@ -42,15 +46,44 @@ bool soft_i2c_write(uint8_t address_7bit, uint8_t control, const uint8_t *data, 
     last_control = control;
     last_size = size < sizeof(last_data) ? size : sizeof(last_data);
     memcpy(last_data, data, last_size);
-    if (control == 0x40U) { init_data_writes++; }
+    if (control == 0x40U) { data_write_count++; }
     return true;
+}
+
+static void inject_target_frame(uint16_t seq, uint32_t rx_ms, uint8_t cls, uint16_t score,
+                                uint16_t cx, uint16_t cy, uint16_t w, uint16_t h)
+{
+    vision_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.version = VISION_PROTO_VERSION;
+    frame.msg_type = VISION_MSG_DETECTION;
+    frame.session_id = 1U;
+    frame.seq = seq;
+    frame.payload.detection.age_ms = 20U;
+    frame.payload.detection.img_w = 640U;
+    frame.payload.detection.img_h = 480U;
+    frame.payload.detection.model_ver = 6U;
+    frame.payload.detection.status = VISION_STATUS_OK;
+    frame.payload.detection.target_count = 1U;
+    frame.payload.detection.targets[0] = (vision_target_t){
+        .class_id = cls,
+        .score_permille = score,
+        .cx = cx,
+        .cy = cy,
+        .w = w,
+        .h = h,
+    };
+    assert(vision_obs_on_frame(rx_ms, &frame));
 }
 
 int main(void)
 {
-    /* 上电即按住按键：保持默认 BLUE，松开前不触发，直到松开后再按才切换为 RED。 */
+    vision_obs_init();
+    stub_servo = (servo_status_t){.gimbal_pose = SERVO_GIMBAL_OFF};
+
+    /* 1. 上电即按住 PC1：保持默认 BLUE，0x3C 无应答时自动回退 0x3D，提示按 PC2 切 P0。 */
     ack_0x3c = false;
-    ack_0x3d = true; /* 同时验证 0x3C 无应答时自动回退 0x3D。 */
+    ack_0x3d = true;
     stub_key = true;
     tick_ms = 100U;
     mode_ui_init(tick_ms, stub_key);
@@ -59,21 +92,26 @@ int main(void)
     mode_ui_get_status(&st);
     assert(st.mode == ROBOT_MODE_BLUE && st.display_ready && st.i2c_address == 0x3DU);
     assert(st.switch_count == 0U && st.write_error_count == 0U);
-    assert(last_addr == 0x3DU && last_control == 0x00U);
 
-    /* 持续按住超过消抖时间也不会误触发切换。 */
+    char line[32];
+    mode_ui_get_line(0U, line, sizeof(line));
+    assert(strcmp(line, "BLUE GIM:OFF WAIT") == 0);
+    mode_ui_get_line(1U, line, sizeof(line));
+    assert(strcmp(line, "VISION: NO LINK") == 0);
+    mode_ui_get_line(2U, line, sizeof(line));
+    assert(strcmp(line, "PRESS PC2 -> P1/P0") == 0);
+
+    /* 2. 持续按住不误触发；松开消抖后 15 ms 毛刺不触发；25 ms 有效按下切换至 RED 且长按只切一次。 */
     tick_ms += 40U;
     mode_ui_step(tick_ms, true);
     assert(mode_ui_get_mode() == ROBOT_MODE_BLUE);
 
-    /* 松开按键并完成 25 ms 消抖后，短按（15 ms 毛刺不触发，25 ms 稳定触发）切换至 RED。 */
     tick_ms += 10U;
     mode_ui_step(tick_ms, false);
     tick_ms += 30U;
     mode_ui_step(tick_ms, false);
     assert(mode_ui_get_mode() == ROBOT_MODE_BLUE);
 
-    /* 15 ms 抖动毛刺不应触发。 */
     tick_ms += 10U;
     mode_ui_step(tick_ms, true);
     tick_ms += 15U;
@@ -82,7 +120,6 @@ int main(void)
     mode_ui_step(tick_ms, false);
     assert(mode_ui_get_mode() == ROBOT_MODE_BLUE);
 
-    /* 有效按下并保持 200 ms（长按只切换一次），同时校验尾部第 9 字符列像素被清零。 */
     tick_ms += 30U;
     mode_ui_step(tick_ms, false);
     tick_ms += 10U;
@@ -90,21 +127,62 @@ int main(void)
     tick_ms += 25U;
     mode_ui_step(tick_ms, true);
     assert(mode_ui_get_mode() == ROBOT_MODE_RED);
-    assert(last_control == 0x40U && last_size == 54U);
-    for (size_t i = 48U; i < 54U; i++) { assert(last_data[i] == 0U); }
+    assert(last_control == 0x40U && last_size == 126U);
+    /* 验证尾部空白列像素已被清零（第 18..20 字符列）。 */
+    for (size_t i = 108U; i < 126U; i++) { assert(last_data[i] == 0U); }
 
     tick_ms += 200U;
     mode_ui_step(tick_ms, true);
-    assert(mode_ui_get_mode() == ROBOT_MODE_RED);
     mode_ui_get_status(&st);
-    assert(st.switch_count == 1U);
+    assert(st.mode == ROBOT_MODE_RED && st.switch_count == 1U);
 
-    /* 松开按键后模拟 I2C 写失败，随后自动在 250 ms 后重连并恢复为 0x3C。 */
+    /* 3. 切云台到 P0 (1300 μs) 并注入绿立方体（底边中点 320,240 -> X=+386mm, Y=-24mm）。 */
     tick_ms += 30U;
     mode_ui_step(tick_ms, false);
     tick_ms += 30U;
     mode_ui_step(tick_ms, false);
 
+    stub_servo = (servo_status_t){
+        .gimbal_pose = SERVO_GIMBAL_SEARCH,
+        .gimbal_pulse_us = SERVO_GIMBAL_SEARCH_US,
+        .running = true,
+    };
+    inject_target_frame(1U, tick_ms, VISION_CLASS_GREEN_CUBE, 920U, 320U, 220U, 40U, 40U);
+    tick_ms += 100U;
+    mode_ui_step(tick_ms, false);
+
+    mode_ui_get_line(0U, line, sizeof(line));
+    assert(strcmp(line, "RED  P0:1300 N:01") == 0);
+    mode_ui_get_line(1U, line, sizeof(line));
+    assert(strcmp(line, "G_CUBE  92% FINE") == 0);
+    mode_ui_get_line(2U, line, sizeof(line));
+    assert(strcmp(line, "X:+386mm Y:-24mm") == 0);
+    mode_ui_get_line(3U, line, sizeof(line));
+    assert(strcmp(line, "UV:320,240 A:-3.5d") == 0);
+
+    /* 内容无变化时，脏行差量机制不应产生冗余 I2C 数据写入。 */
+    const unsigned writes_before = data_write_count;
+    tick_ms += 100U;
+    mode_ui_step(tick_ms, false);
+    assert(data_write_count == writes_before);
+
+    /* 4. 切到 P1 (1000 μs) 俯瞰夹取档时，OLED 自动切换 H_P1 解算并输出近距地面坐标。 */
+    stub_servo.gimbal_pose = SERVO_GIMBAL_OVERLOOK;
+    stub_servo.gimbal_pulse_us = SERVO_GIMBAL_OVERLOOK_US;
+    inject_target_frame(2U, tick_ms, VISION_CLASS_ORANGE_CUBE, 850U, 320U, 220U, 40U, 40U);
+    tick_ms += 100U;
+    mode_ui_step(tick_ms, false);
+
+    mode_ui_get_line(0U, line, sizeof(line));
+    assert(strcmp(line, "RED  P1:1000 N:01") == 0);
+    mode_ui_get_line(1U, line, sizeof(line));
+    assert(strcmp(line, "O_CUBE  85% FINE") == 0);
+    mode_ui_get_line(2U, line, sizeof(line));
+    assert(strcmp(line, "X:+156mm Y:-4mm") == 0);
+    mode_ui_get_line(3U, line, sizeof(line));
+    assert(strcmp(line, "UV:320,240 A:-1.5d") == 0);
+
+    /* 5. I2C 写失败后 250 ms 自动重连恢复到 0x3C。 */
     fail_next_data = true;
     tick_ms += 10U;
     mode_ui_step(tick_ms, true);
@@ -114,7 +192,6 @@ int main(void)
     assert(st.mode == ROBOT_MODE_BLUE);
     assert(!st.display_ready && st.i2c_address == 0U && st.write_error_count == 1U);
 
-    /* 250 ms 重试期间屏幕恢复到 0x3C 后自动重连成功。 */
     ack_0x3c = true;
     ack_0x3d = false;
     tick_ms += 200U;
@@ -129,6 +206,6 @@ int main(void)
     assert(ssd1306_address() == 0x3CU);
 
     assert(critical == 0U);
-    puts("PASS: ssd1306 address probe, tail clear, debounce and retry recovery");
+    puts("PASS: oled 4-line vision geo display, dirty diff, debounce and retry recovery");
     return 0;
 }
