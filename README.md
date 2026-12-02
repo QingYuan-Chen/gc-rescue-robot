@@ -9,7 +9,7 @@ STM32H750 与 MaixCAM Pro 救援机器人。当前驱动板采用 TB67H450，左
 - 左编码器 TIM5，右编码器 TIM3；10 ms 双轮速度 PI（50 ms 滑动窗口每 10 ms 滚动测速，一阶低通 25 ms），PWM 限幅 800‰、斜坡 150 RPM/s，参数固定在源码中，不提供在线整定。
 - 差速层：`chassis vw`、原地定角转向 `chassis turn`、锁定航向直行 `chassis straight`，带限速、超时和差速饱和处理；已上板验收。
 - JY61P 使用 USART3 PD8/PD9 接收，提供连续航向和角速度；USART1 `imu get` 可查看原始数据和 `heading` 状态；已上板验收。
-- 云台与夹爪舵机驱动（`App/bsp/servo.{c,h}`）：TIM7 时分复用输出 50 Hz 双路舵机脉冲；云台 PE9（Servo1）支持俯瞰夹取（1000 μs）/ 搜集物料（1300 μs），夹爪 PE11（Servo2）支持打开（1750 μs）/ 闭合（2300 μs）；复位保持低电平，由程序接口启停（PC1/PC2 按键测试程序已移除）。
+- 云台与夹爪舵机驱动（`App/bsp/servo.{c,h}`）：TIM7 时分复用输出 50 Hz 双路舵机脉冲；云台 PE9（Servo1）支持俯瞰夹取（1000 μs）/ 搜集物料（1300 μs），夹爪 PE11（Servo2）支持打开（1750 μs）/ 闭合（2300 μs）；复位保持低电平，标定阶段支持通过 PC2（SW4，消抖 25 ms，`App/bsp/gimbal_key.{c,h}` 与 `App/runtime/gimbal_switch.{c,h}`）在俯瞰（1000 μs）与搜集（1300 μs）间切换云台俯仰，USART1 `servo get` 可查询状态。
 - 视觉串口通信：UART5（PB13 TX / PB12 RX，CN4，115200 8N1）对接 MaixCAM Pro（Stage 6 YOLO11n 七类模型，v1 二进制协议），已实机打通；USART1 `vision get / stat / cfg` 可查看观测快照与链路统计，协议详见[视觉串口通信协议](docs/MaixCAM与STM32串口通信协议.md)。
 - OLED 模式显示与按键切换（`App/bsp/soft_i2c.{c,h}`、`App/bsp/ssd1306.{c,h}`、`App/runtime/mode_ui.{c,h}`）：软件模拟 I²C（PE0 SCL / PE1 SDA，接 CN5）驱动 128×64 SSD1306 OLED（自动探测 `0x3C` / `0x3D`），上电默认 `MODE:BLUE`；PC1（SW1）消抖 25 ms 在 `MODE:BLUE` 与 `MODE:RED` 间切换，断屏按 250 ms 自动重连；USART1 `mode get` 可查询状态。
 

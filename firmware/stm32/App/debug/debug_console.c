@@ -6,7 +6,9 @@
 
 #include "bsp/debug_uart.h"
 #include "bsp/imu.h"
+#include "bsp/servo.h"
 #include "bsp/board_outputs.h"
+#include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
 #include "runtime/runtime_monitor.h"
@@ -143,6 +145,45 @@ static void report_mode(void)
     write_text(response);
 }
 
+static const char *gimbal_pose_text(servo_gimbal_pose_t pose)
+{
+    switch (pose)
+    {
+    case SERVO_GIMBAL_OVERLOOK:
+        return "overlook";
+    case SERVO_GIMBAL_SEARCH:
+        return "search";
+    default:
+        return "off";
+    }
+}
+
+static const char *gripper_state_text(servo_gripper_state_t state)
+{
+    switch (state)
+    {
+    case SERVO_GRIPPER_OPEN:
+        return "open";
+    case SERVO_GRIPPER_CLOSED:
+        return "closed";
+    default:
+        return "off";
+    }
+}
+
+static void report_servo(void)
+{
+    servo_status_t servo;
+    servo_get_status(&servo);
+    snprintf(response, sizeof(response),
+             "OK servo gimbal=%s gimbal_us=%u gripper=%s gripper_us=%u "
+             "running=%u pc2_switches=%lu\r\n",
+             gimbal_pose_text(servo.gimbal_pose), (unsigned)servo.gimbal_pulse_us,
+             gripper_state_text(servo.gripper_state), (unsigned)servo.gripper_pulse_us,
+             servo.running ? 1U : 0U, (unsigned long)gimbal_switch_count());
+    write_text(response);
+}
+
 static bool parse_report_ms(const char *text, uint32_t *value)
 {
     uint32_t parsed = 0U;
@@ -212,7 +253,8 @@ static void execute_line(char *line)
                    "turn set/hold set <param> <value> | hold get | "
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
-                   "mode get | vision get | vision stat | vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
+                   "mode get | servo get | vision get | vision stat | "
+                   "vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {
@@ -244,6 +286,10 @@ static void execute_line(char *line)
     else if (strcmp(line, "mode get") == 0)
     {
         report_mode();
+    }
+    else if (strcmp(line, "servo get") == 0)
+    {
+        report_servo();
     }
     else if (strcmp(line, "get report_ms") == 0)
     {

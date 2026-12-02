@@ -2,6 +2,7 @@ set(app_sources
     robot_app.c
     bsp/board_outputs.c
     bsp/debug_uart.c
+    bsp/gimbal_key.c
     bsp/servo.c
     bsp/imu.c
     bsp/mode_key.c
@@ -21,6 +22,7 @@ set(app_sources
     perception/vision_obs.c
     protocol/vision_protocol.c
     runtime/chassis.c
+    runtime/gimbal_switch.c
     runtime/heading.c
     runtime/mode_ui.c
     runtime/wheel_io.c

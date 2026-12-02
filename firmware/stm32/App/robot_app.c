@@ -1,8 +1,10 @@
 #include "robot_app.h"
 
 #include "runtime/chassis.h"
+#include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
 #include "runtime/runtime_monitor.h"
+#include "bsp/gimbal_key.h"
 #include "bsp/imu.h"
 #include "bsp/servo.h"
 #include "bsp/motor.h"
@@ -23,12 +25,14 @@ void robot_app_run(void)
     (void)imu_start();
     chassis_init();
     servo_init();
+    gimbal_key_init();
     /* 外设初始化偶发失败时保持输出关闭并周期重试，不进入死循环锁死整车。 */
     while (!wheel_io_init(next_tick))
     {
         osDelay(100U);
         next_tick = osKernelGetTickCount();
     }
+    gimbal_switch_init(HAL_GetTick(), gimbal_key_pressed());
     for (;;)
     {
         /* 按绝对时刻推进，避免把每轮处理耗时叠加进采样周期。 */
@@ -41,6 +45,7 @@ void robot_app_run(void)
         }
         const uint32_t hal_ms = HAL_GetTick();
         imu_poll_recover(hal_ms);
+        (void)gimbal_switch_step(hal_ms, gimbal_key_pressed());
         /* 所有正常电机输出均由该任务执行；无有效命令时保持双低。 */
         wheel_io_step(tick, delayed);
         heading_update(hal_ms);
