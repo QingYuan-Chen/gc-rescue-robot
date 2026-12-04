@@ -5,7 +5,8 @@
 #include "task.h"
 #include <string.h>
 
-#define IMU_BAUD_RATE 115200U
+/* HWT101（维特 11 字节协议）当前配置为 230400 bps、200 Hz 回传（0x52 角速度 + 0x53 航向角）。 */
+#define IMU_BAUD_RATE 230400U
 #define IMU_FRAME_SIZE 11U
 #define IMU_RECOVER_INTERVAL_MS 200U
 
