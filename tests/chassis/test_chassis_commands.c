@@ -54,13 +54,15 @@ int main(void)
     command(hold_set, "OK hold set kd=0.1");
     char turn_brake_slider[] = "turn set brake:144";
     command(turn_brake_slider, "OK turn set brake=144");
-    /* 制动减速度不能超过角加速度限制。 */
+    /* 制动减速度不能超过角加速度限制（默认 320°/s²）。 */
     {
-        char turn_brake_big[] = "turn set brake 200";
+        char turn_brake_big[] = "turn set brake 350";
         char response[1024];
         assert(chassis_commands_execute(turn_brake_big, response, sizeof(response)));
         assert(strstr(response, "ERR turn parameter or range") != NULL);
     }
+    char turn_get[] = "turn get";
+    command(turn_get, "OK turn kp_m=4000 kd_m=200");
     char hold_ki_slider[] = "hold set ki:0.1";
     command(hold_ki_slider, "OK hold set ki=0.1");
     char hold_izone[] = "hold set izone 5";
@@ -68,7 +70,7 @@ int main(void)
     char hold_ilimit_slider[] = "hold set ilimit:5";
     command(hold_ilimit_slider, "OK hold set ilimit=5");
     char hold_get[] = "hold get";
-    command(hold_get, "OK hold kp_m=1000 kd_m=100 ki_m=100");
+    command(hold_get, "OK hold kp_m=1800 kd_m=100 ki_m=100");
     /* 转向环不开放积分参数。 */
     {
         char turn_ki[] = "turn set ki 0.1";
@@ -80,7 +82,7 @@ int main(void)
     command(straight, "OK chassis mode=3");
     char stop[] = "chassis stop";
     command(stop, "OK chassis stop");
-    char bad[] = "chassis vw 500 0 100";
+    char bad[] = "chassis vw 900 0 100";
     char response[1024];
     assert(chassis_commands_execute(bad, response, sizeof(response)));
     assert(strstr(response, "ERR") != NULL);

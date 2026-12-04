@@ -77,7 +77,7 @@ int main(void)
     assert(status.motor.applied_left > 0);
 
     assert(!wheel_io_speed_target(5.0f, 0.0f));
-    assert(!wheel_io_speed_target(200.0f, 0.0f));
+    assert(!wheel_io_speed_target(300.0f, 0.0f));
     assert(!wheel_io_request(50, 50, 100U));
 
     wheel_io_stop();
@@ -100,35 +100,35 @@ int main(void)
     wheel_io_get_status(&status);
     assert(status.motor.applied_left == 50);
 
-    /* 50 ms 滑动窗口按 10 ms 滚动更新：每个 10 ms 周期反馈都单调更新，不再 50 ms 阶梯保持。 */
+    /* MG370 68000 counts/rev 下 10 ms 实时测速 + τ=10 ms 低通（α=0.5）。 */
     wheel_io_stop();
     step();
     assert(wheel_io_init(ticks));
-    mock_delta_left = 10;   /* 1000 counts/s ≈ +30.303 RPM */
-    mock_delta_right = -10; /* -1000 counts/s ≈ -30.303 RPM */
+    mock_delta_left = 1133;   /* 113300 counts/s ≈ +99.97 RPM */
+    mock_delta_right = -1133; /* -113300 counts/s ≈ -99.97 RPM */
     step();
     wheel_io_get_status(&status);
     const float rpm_step1 = status.speed[0].feedback_rpm;
-    assert(rpm_step1 > 5.0f && rpm_step1 < 15.0f);
+    assert(rpm_step1 > 45.0f && rpm_step1 < 55.0f);
     assert(fabsf(status.speed[1].feedback_rpm + rpm_step1) < 1e-4f);
 
     step();
     wheel_io_get_status(&status);
     assert(status.speed[0].feedback_rpm > rpm_step1);
 
-    for (unsigned i = 0U; i < 30U; i++)
+    for (unsigned i = 0U; i < 20U; i++)
     {
         step();
     }
     wheel_io_get_status(&status);
-    const float expected_rpm = 10.0f * 60000000.0f / (1980.0f * 10000.0f);
+    const float expected_rpm = 1133.0f * 60000000.0f / (68000.0f * 10000.0f);
     assert(fabsf(status.speed[0].feedback_rpm - expected_rpm) < 0.05f);
     assert(fabsf(status.speed[1].feedback_rpm + expected_rpm) < 0.05f);
 
-    /* 停止脉冲后旧计数随滑动窗口移出，滤波转速平滑回零。 */
+    /* 停止脉冲后滤波转速平滑回零。 */
     mock_delta_left = 0;
     mock_delta_right = 0;
-    for (unsigned i = 0U; i < 40U; i++)
+    for (unsigned i = 0U; i < 25U; i++)
     {
         step();
     }

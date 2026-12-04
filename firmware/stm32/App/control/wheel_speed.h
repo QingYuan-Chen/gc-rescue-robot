@@ -4,10 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* 速度环固定整定参数：Kp、Ki 与目标斜坡（150 RPM/s 兼顾平稳起步与转向角加速度需求）。 */
-#define WHEEL_SPEED_KP 33.0f
-#define WHEEL_SPEED_KI 40.0f
-#define WHEEL_SPEED_RAMP_RPM_S 150.0f
+/* MG370（GMR 500 线、1:34）速度环固定整定参数：Kp、Ki 与目标斜坡（250 RPM/s 对应 851 mm/s²）。 */
+#define WHEEL_SPEED_KP 12.0f
+#define WHEEL_SPEED_KI 20.0f
+#define WHEEL_SPEED_RAMP_RPM_S 250.0f
 
 typedef enum
 {
@@ -31,7 +31,7 @@ typedef struct
     bool saturated;
     int8_t direction;
     uint32_t quiet_us;
-    uint8_t quiet_counts;
+    uint16_t quiet_counts;
 } wheel_speed_t;
 
 /* dt_us 为有效的非零采样间隔。 */

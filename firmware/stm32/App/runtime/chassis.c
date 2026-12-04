@@ -118,9 +118,10 @@ void chassis_init(void)
 
 bool chassis_start_vw(float v_mm_s, float omega_deg_s, uint32_t duration_ms_arg)
 {
-    /* 命令上限：线速度 300 mm/s，差速角速度 120°/s。 */
+    /* 命令上限来自 chassis_config.h。 */
     if (!isfinite(v_mm_s) || !isfinite(omega_deg_s) ||
-        fabsf(v_mm_s) > 300.0f || fabsf(omega_deg_s) > 120.0f ||
+        fabsf(v_mm_s) > CHASSIS_MAX_LINEAR_SPEED_MM_S ||
+        fabsf(omega_deg_s) > CHASSIS_MAX_VW_OMEGA_DPS ||
         duration_ms_arg < CHASSIS_COMMAND_MIN_MS ||
         duration_ms_arg > CHASSIS_COMMAND_MAX_MS)
     {
@@ -187,8 +188,8 @@ bool chassis_start_turn(float relative_deg)
 
 bool chassis_start_straight(float v_mm_s, uint32_t duration_ms_arg, float distance_mm)
 {
-    /* 直行线速度上限 300 mm/s，可选里程上限 10000 mm。 */
-    if (!isfinite(v_mm_s) || fabsf(v_mm_s) > 300.0f ||
+    /* 直行线速度上限来自 chassis_config.h，可选里程上限 10000 mm。 */
+    if (!isfinite(v_mm_s) || fabsf(v_mm_s) > CHASSIS_MAX_LINEAR_SPEED_MM_S ||
         duration_ms_arg < CHASSIS_COMMAND_MIN_MS ||
         duration_ms_arg > CHASSIS_COMMAND_MAX_MS || !isfinite(distance_mm) ||
         distance_mm < 0.0f || distance_mm > 10000.0f)

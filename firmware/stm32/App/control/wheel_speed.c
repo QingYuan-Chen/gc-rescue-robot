@@ -34,14 +34,16 @@ void wheel_speed_step(wheel_speed_t *wheel, float target_rpm, float feedback_rpm
     {
         const uint32_t magnitude = delta_counts < 0 ? (uint32_t)(-(int64_t)delta_counts)
                                                     : (uint32_t)delta_counts;
-        if (magnitude > 1U || wheel->quiet_counts + magnitude > 1U)
+        /* 按编码器分辨率缩放静止阈值，避免高线数 GMR 编码器因微弱背隙导致制动不释放。 */
+        if (magnitude > WHEEL_BRAKE_QUIET_STEP_COUNTS ||
+            (uint32_t)wheel->quiet_counts + magnitude > WHEEL_BRAKE_QUIET_TOTAL_COUNTS)
         {
             wheel->quiet_us = 0U;
             wheel->quiet_counts = 0U;
         }
         else
         {
-            wheel->quiet_counts += (uint8_t)magnitude;
+            wheel->quiet_counts = (uint16_t)(wheel->quiet_counts + magnitude);
             wheel->quiet_us += dt_us;
         }
         if (wheel->quiet_us >= 100000U)

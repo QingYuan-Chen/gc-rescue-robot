@@ -5,19 +5,29 @@
 #define WHEEL_PWM_PRESCALER 11U
 #define WHEEL_PWM_PERIOD 1000U
 #define WHEEL_SAMPLE_PERIOD_MS 10U
-/* 测速滑动窗口宽度：每 10 ms 滚动统计最近 50 ms 编码器增量。 */
-#define WHEEL_SPEED_SAMPLE_PERIOD_MS 50U
-/* 测速一阶低通时间常数（25 ms），配合 50 ms 滑动窗口降低滞后与阶梯跳变。 */
-#define WHEEL_SPEED_FILTER_TAU_US 25000.0f
-/* 当前最大 PWM 条件下的实测速度，左右轮统一使用，单位 RPM。 */
-#define WHEEL_TARGET_MIN_RPM (-81.0f)
-#define WHEEL_TARGET_MAX_RPM 97.0f
+
+/* MG370 GMR 500 线编码器在 1:34 减速比下分辨率达 68000 counts/rev，
+ * 10 ms 单周期 1 count 仅约 0.088 RPM，采用 10 ms 实时测速并配 τ=10 ms 一阶低通。 */
+#define WHEEL_SPEED_SAMPLE_PERIOD_MS 10U
+#define WHEEL_SPEED_FILTER_TAU_US 10000.0f
+
+/* MG370 在 ±800‰ 占空比下的实测稳态转速上限，左右轮统一使用，单位 RPM。 */
+#define WHEEL_TARGET_MIN_RPM (-235.0f)
+#define WHEEL_TARGET_MAX_RPM 235.0f
+
+/* TIM3/TIM5 硬件滤波系数 10（240 MHz 下约 0.33 us），远小于 300 RPM 时 85 kHz 脉冲半周期（5.9 us）。 */
 #define WHEEL_ENCODER_FILTER 10U
 
-/* 根据调试反馈暂定的速度换算系数，实际转速仍需独立测量校验。 */
-#define WHEEL_ENCODER_COUNTS_PER_REV 1980.0f
+/* MG370 GMR 编码器四倍频基准：500 ppr × 4 倍频 × 34 减速比 = 68000 counts/输出轴转。 */
+#define WHEEL_ENCODER_COUNTS_PER_REV 68000.0f
 
-/* 初次联调仅允许限时开环；不是电流或转矩限制，也不是已验收的工作参数。 */
+/* 零速短路制动阶段的静止判据（单位 count）：
+ * 68000 counts/rev 下 34 counts 约 0.10 mm（与旧 1980 counts/rev 的 1 count 等效），
+ * 100 ms 内累计不超过 68 counts（约 0.20 mm）即判停稳释放，防齿轮背隙导致制动卡滞。 */
+#define WHEEL_BRAKE_QUIET_STEP_COUNTS 34U
+#define WHEEL_BRAKE_QUIET_TOTAL_COUNTS 68U
+
+/* 开环与速度环统一占空比上限 ±800‰；MG370 堵转电流 6.2 A 高于驱动板 3.3 A 限流，严禁硬堵。 */
 #define WHEEL_COMMAND_MAX_DUTY 800
 #define WHEEL_COMMAND_MAX_DURATION_MS 2000U
 

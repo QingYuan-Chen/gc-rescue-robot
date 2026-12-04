@@ -35,11 +35,11 @@ void encoder_sample(encoder_sample_t *sample)
     /* 左 TIM5、右 TIM3，各自差分；顺序读取不是硬件同时锁存。 */
     const uint16_t left = (uint16_t)__HAL_TIM_GET_COUNTER(&htim5);
     const uint16_t right = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-    current.delta_left = -counter_delta(left, current.counter_left);
-    current.delta_right = counter_delta(right, current.counter_right);
+    current.delta_left = counter_delta(left, current.counter_left);
+    current.delta_right = -counter_delta(right, current.counter_right);
     current.counter_left = left;
     current.counter_right = right;
-    /* 左轮按实测方向取反；累计使用 64 位，单位为 count。 */
+    /* MG370 GMR 编码器（A/B 相序与旧霍尔款相反）按实测校正：右轮取反，车体前进为正；累计 64 位。 */
     current.total_left += current.delta_left;
     current.total_right += current.delta_right;
     *sample = current;

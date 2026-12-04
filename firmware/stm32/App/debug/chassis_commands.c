@@ -84,21 +84,34 @@ static bool set_heading_parameter(const char *name, const char *text,
     return true;
 }
 
+static void report_heading_config(const char *tag, const chassis_hold_config_t *config,
+                                  char *response, size_t capacity)
+{
+    snprintf(response, capacity,
+             "OK %s kp_m=%ld kd_m=%ld ki_m=%ld filter_mms=%ld wmax_mdps=%ld "
+             "accel_mdps2=%ld brake_mdps2=%ld tol_mdeg=%ld rate_tol_mdps=%ld "
+             "izone_mdeg=%ld ilimit_mdps=%ld settle_ms=%lu\r\n",
+             tag, (long)(config->kp * 1000.0f), (long)(config->kd * 1000.0f),
+             (long)(config->ki * 1000.0f), (long)(config->filter_ms * 1000.0f),
+             (long)(config->wmax_dps * 1000.0f), (long)(config->accel_dps2 * 1000.0f),
+             (long)(config->brake_dps2 * 1000.0f),
+             (long)(config->tol_deg * 1000.0f), (long)(config->rate_tol_dps * 1000.0f),
+             (long)(config->izone_deg * 1000.0f), (long)(config->ilimit_dps * 1000.0f),
+             (unsigned long)config->settle_ms);
+}
+
+static void report_turn(char *response, size_t capacity)
+{
+    chassis_turn_config_t config;
+    chassis_get_turn_config(&config);
+    report_heading_config("turn", &config, response, capacity);
+}
+
 static void report_hold(char *response, size_t capacity)
 {
     chassis_hold_config_t config;
     chassis_get_hold_config(&config);
-    snprintf(response, capacity,
-             "OK hold kp_m=%ld kd_m=%ld ki_m=%ld filter_mms=%ld wmax_mdps=%ld "
-             "accel_mdps2=%ld brake_mdps2=%ld tol_mdeg=%ld rate_tol_mdps=%ld "
-             "izone_mdeg=%ld ilimit_mdps=%ld settle_ms=%lu\r\n",
-             (long)(config.kp * 1000.0f), (long)(config.kd * 1000.0f),
-             (long)(config.ki * 1000.0f), (long)(config.filter_ms * 1000.0f),
-             (long)(config.wmax_dps * 1000.0f), (long)(config.accel_dps2 * 1000.0f),
-             (long)(config.brake_dps2 * 1000.0f),
-             (long)(config.tol_deg * 1000.0f), (long)(config.rate_tol_dps * 1000.0f),
-             (long)(config.izone_deg * 1000.0f), (long)(config.ilimit_dps * 1000.0f),
-             (unsigned long)config.settle_ms);
+    report_heading_config("hold", &config, response, capacity);
 }
 
 bool chassis_commands_execute(char *line, char *response, size_t capacity)
@@ -166,6 +179,12 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
             return true;
         }
         report(response, capacity);
+        return true;
+    }
+    if (strcmp(action, "turn") == 0 && first != NULL && strcmp(first, "get") == 0 &&
+        second == NULL)
+    {
+        report_turn(response, capacity);
         return true;
     }
     if (strcmp(action, "turn") == 0 && first != NULL && second == NULL && third == NULL)

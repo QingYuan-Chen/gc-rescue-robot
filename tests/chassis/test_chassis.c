@@ -81,10 +81,10 @@ int main(void)
     chassis_get_status(&status);
     assert(status.mode == CHASSIS_IDLE && !claimed);
 
-    assert(chassis_start_vw(200.0f, 120.0f, 200U));
+    assert(chassis_start_vw(600.0f, 180.0f, 200U));
     chassis_get_status(&status);
     assert(status.saturated);
-    assert(fabsf(status.right_rpm - 97.0f) < 0.1f);
+    assert(fabsf(status.right_rpm - 235.0f) < 0.1f);
     chassis_stop();
     assert(!claimed);
 
@@ -162,7 +162,7 @@ int main(void)
     assert(!chassis_start_vw(100.0f, 0.0f, 100U));
     chassis_get_status(&status);
     assert(status.stop_reason == 4U);
-    assert(!chassis_start_vw(500.0f, 0.0f, 100U));
+    assert(!chassis_start_vw(900.0f, 0.0f, 100U));
     assert(chassis_start_vw(100.0f, 0.0f, 5U) == false);
 
     /* 直行中 IMU 丢帧或失联：不掐停，降级为 ω=0 双轮等速闭环，恢复后无缝接管纠偏。 */
