@@ -55,9 +55,9 @@ int main(void)
     command(hold_set, "OK hold set kd=0.1");
     char turn_brake_slider[] = "turn set brake:144";
     command(turn_brake_slider, "OK turn set brake=144");
-    /* 制动减速度不能超过角加速度限制（默认 320°/s²）。 */
+    /* 制动减速度不能超过角加速度限制（默认 470°/s²）。 */
     {
-        char turn_brake_big[] = "turn set brake 350";
+        char turn_brake_big[] = "turn set brake 500";
         char response[1024];
         assert(chassis_commands_execute(turn_brake_big, response, sizeof(response)));
         assert(strstr(response, "ERR turn parameter or range") != NULL);
@@ -71,7 +71,7 @@ int main(void)
     char hold_ilimit_slider[] = "hold set ilimit:5";
     command(hold_ilimit_slider, "OK hold set ilimit=5");
     char hold_get[] = "hold get";
-    command(hold_get, "OK hold kp_m=1800 kd_m=100 ki_m=100");
+    command(hold_get, "OK hold kp_m=2650 kd_m=100 ki_m=100");
     /* 转向环不开放积分参数。 */
     {
         char turn_ki[] = "turn set ki 0.1";
