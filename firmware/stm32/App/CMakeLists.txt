@@ -9,6 +9,7 @@ set(app_sources
     bsp/vision_uart.c
     bsp/encoder.c
     bsp/motor.c
+    bsp/qspi_flash.c
     bsp/soft_i2c.c
     bsp/ssd1306.c
     bsp/time_us.c

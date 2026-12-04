@@ -6,6 +6,7 @@
 
 #include "bsp/debug_uart.h"
 #include "bsp/imu.h"
+#include "bsp/qspi_flash.h"
 #include "bsp/servo.h"
 #include "bsp/board_outputs.h"
 #include "runtime/gimbal_switch.h"
@@ -184,6 +185,18 @@ static void report_servo(void)
     write_text(response);
 }
 
+static void report_qspi(void)
+{
+    qspi_flash_status_t qspi;
+    qspi_flash_get_status(&qspi);
+    snprintf(response, sizeof(response),
+             "OK qspi ready=%u id=%02X%02X%02X cap=%lu qe=%u\r\n",
+             qspi.ready ? 1U : 0U, (unsigned)qspi.jedec_id[0], (unsigned)qspi.jedec_id[1],
+             (unsigned)qspi.jedec_id[2], (unsigned long)qspi.capacity_bytes,
+             qspi.quad_enabled ? 1U : 0U);
+    write_text(response);
+}
+
 static bool parse_report_ms(const char *text, uint32_t *value)
 {
     uint32_t parsed = 0U;
@@ -253,7 +266,7 @@ static void execute_line(char *line)
                    "turn set/hold set <param> <value> | turn get | hold get | "
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
-                   "mode get | servo get | vision get | vision stat | "
+                   "mode get | servo get | qspi get | vision get | vision stat | "
                    "vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
     }
     else if (strcmp(line, "ping") == 0)
@@ -290,6 +303,10 @@ static void execute_line(char *line)
     else if (strcmp(line, "servo get") == 0)
     {
         report_servo();
+    }
+    else if (strcmp(line, "qspi get") == 0)
+    {
+        report_qspi();
     }
     else if (strcmp(line, "get report_ms") == 0)
     {

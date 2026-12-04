@@ -3,9 +3,9 @@
 #include "main.h"
 #include "motor.h"
 
-/* A/B 指 GPIOA/GPIOB 分组，不是旧工程的电机端口或左右轮标识。 */
+/* A/B 指 GPIOA/GPIOB 分组；PB6 已释放给 QUADSPI_BK1_NCS，其余未用电机输入保持低电平。 */
 #define MOTOR_A_PINS (M1_IN1_Pin | M1_IN2_Pin | M2_IN1_Pin)
-#define MOTOR_B_PINS (M2_IN2_Pin | M3_IN1_Pin | M3_IN2_Pin | M4_IN1_Pin | M4_IN2_Pin)
+#define MOTOR_B_PINS (M2_IN2_Pin | M3_IN1_Pin | M3_IN2_Pin | M4_IN2_Pin)
 #define SERVO_PINS (Servo1_Pin | Servo2_Pin | Servo3_Pin | Servo4_Pin)
 
 static void hold_low(GPIO_TypeDef *port, uint32_t pins)

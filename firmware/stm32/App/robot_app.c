@@ -8,6 +8,7 @@
 #include "bsp/imu.h"
 #include "bsp/servo.h"
 #include "bsp/motor.h"
+#include "bsp/qspi_flash.h"
 #include "runtime/wheel_io.h"
 #include "config/wheel_config.h"
 #include "main.h"
@@ -22,6 +23,7 @@ void robot_app_run(void)
     uint32_t next_tick = osKernelGetTickCount();
     runtime_monitor_init(WHEEL_SAMPLE_PERIOD_MS);
     heading_init();
+    (void)qspi_flash_init();
     (void)imu_start();
     chassis_init();
     servo_init();
