@@ -13,6 +13,7 @@
 static uint32_t tick;
 static unsigned critical;
 static bool claimed;
+static bool braked;
 static bool busy;
 static bool preempt_on_outer_exit;
 static float left_rpm, right_rpm;
@@ -47,6 +48,11 @@ bool wheel_io_chassis_set(float left, float right)
 }
 bool wheel_io_chassis_claimed(void) { return claimed; }
 void wheel_io_stop(void) { claimed = false; }
+void wheel_io_brake_stop(void)
+{
+    claimed = false;
+    braked = true;
+}
 void wheel_io_get_status(wheel_io_status_t *status) { *status = wheel; }
 void heading_get_status(heading_status_t *status) { *status = heading; }
 
@@ -203,6 +209,31 @@ int main(void)
     chassis_step(tick);
     chassis_get_status(&status);
     assert(status.mode == CHASSIS_IDLE && !claimed && status.stop_reason == 3U);
+
+    /* 定时直行到期后进入保向平滑减速，低速段限幅纠偏角速度防单轮过零，最终同步电制动停稳。 */
+    tick = 50000U;
+    braked = false;
+    heading = (heading_status_t){.valid = true, .fresh = true, .yaw_rad = 0.0f};
+    wheel.speed[0].effective_rpm = 88.0f;
+    wheel.speed[1].effective_rpm = 88.0f;
+    assert(chassis_start_straight(300.0f, 500U, 0.0f));
+    tick = 50500U;
+    heading.yaw_rad = -0.087266f; /* 5° 航向偏角 */
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_STRAIGHT && !braked);
+    assert(status.left_rpm > 0.0f && status.right_rpm > 0.0f);
+    for (unsigned i = 0U; i < 40U && !braked; i++)
+    {
+        tick += 20U;
+        chassis_step(tick);
+        chassis_get_status(&status);
+        if (status.mode == CHASSIS_STRAIGHT)
+        {
+            assert(status.left_rpm > 0.0f && status.right_rpm > 0.0f);
+        }
+    }
+    assert(braked && status.mode == CHASSIS_IDLE && status.stop_reason == 1U);
 
     assert(critical == 0U);
     puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");

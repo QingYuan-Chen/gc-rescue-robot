@@ -18,6 +18,11 @@ void wheel_speed_reset(wheel_speed_t *wheel)
     *wheel = (wheel_speed_t){0};
 }
 
+void wheel_speed_enter_brake(wheel_speed_t *wheel)
+{
+    *wheel = (wheel_speed_t){.phase = WHEEL_SPEED_BRAKE};
+}
+
 void wheel_speed_step(wheel_speed_t *wheel, float target_rpm, float feedback_rpm,
                       int32_t delta_counts, uint32_t dt_us)
 {
@@ -34,6 +39,7 @@ void wheel_speed_step(wheel_speed_t *wheel, float target_rpm, float feedback_rpm
     {
         const uint32_t magnitude = delta_counts < 0 ? (uint32_t)(-(int64_t)delta_counts)
                                                     : (uint32_t)delta_counts;
+        wheel->brake_us += dt_us;
         /* 按编码器分辨率缩放静止阈值，避免高线数 GMR 编码器因微弱背隙导致制动不释放。 */
         if (magnitude > WHEEL_BRAKE_QUIET_STEP_COUNTS ||
             (uint32_t)wheel->quiet_counts + magnitude > WHEEL_BRAKE_QUIET_TOTAL_COUNTS)
@@ -46,7 +52,7 @@ void wheel_speed_step(wheel_speed_t *wheel, float target_rpm, float feedback_rpm
             wheel->quiet_counts = (uint16_t)(wheel->quiet_counts + magnitude);
             wheel->quiet_us += dt_us;
         }
-        if (wheel->quiet_us >= 100000U)
+        if (wheel->quiet_us >= 100000U || wheel->brake_us >= WHEEL_BRAKE_MAX_US)
         {
             wheel_speed_reset(wheel);
         }
@@ -65,6 +71,7 @@ void wheel_speed_step(wheel_speed_t *wheel, float target_rpm, float feedback_rpm
         wheel->requested = 0;
         wheel->proportional = 0.0f;
         wheel->unconstrained = 0.0f;
+        wheel->brake_us = 0U;
         return;
     }
     wheel->error_rpm = wheel->effective_rpm - wheel->feedback_rpm;

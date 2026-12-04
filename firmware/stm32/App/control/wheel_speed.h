@@ -31,12 +31,15 @@ typedef struct
     bool saturated;
     int8_t direction;
     uint32_t quiet_us;
+    uint32_t brake_us;
     uint16_t quiet_counts;
 } wheel_speed_t;
 
 /* dt_us 为有效的非零采样间隔。 */
 float wheel_speed_measure_rpm(int32_t delta_counts, uint32_t dt_us);
 void wheel_speed_reset(wheel_speed_t *wheel);
+/* 直接切入零速短路制动相态。 */
+void wheel_speed_enter_brake(wheel_speed_t *wheel);
 void wheel_speed_step(wheel_speed_t *wheel, float target_rpm, float feedback_rpm,
                       int32_t delta_counts, uint32_t dt_us);
 void wheel_speed_feedback_output(wheel_speed_t *wheel, int16_t applied, uint32_t dt_us);

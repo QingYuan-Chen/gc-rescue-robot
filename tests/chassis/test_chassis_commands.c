@@ -25,6 +25,7 @@ bool wheel_io_chassis_set(float left, float right)
 }
 bool wheel_io_chassis_claimed(void) { return claimed; }
 void wheel_io_stop(void) { claimed = false; }
+void wheel_io_brake_stop(void) { claimed = false; }
 void wheel_io_get_status(wheel_io_status_t *status) { *status = wheel; }
 void heading_get_status(heading_status_t *status) { *status = heading; }
 

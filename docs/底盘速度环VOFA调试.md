@@ -35,4 +35,4 @@
 
 ## 状态与验证
 
-2026-12-04 切换 MG370（GMR 500 线、1:34）后，在 `firmware_fork` 中完成速度环整定（Kp 12、Ki 20、限幅 −800～800‰、斜坡 250 RPM/s、极限 ±235 RPM、10 ms 实时测速 + τ=10 ms 低通）并合入主工程。零速短路制动静止判据按 68000 counts/rev 缩放为单拍 ≤34 counts、100 ms 累计 ≤68 counts；复位时保持双轮关闭。历史验收记录见[实车验收记录](validation/2026-11-19-chassis-field-acceptance.md)。
+2026-12-04 切换 MG370（GMR 500 线、1:34）后，在 `firmware_fork` 中完成速度环整定（Kp 12、Ki 20、限幅 −800～800‰、斜坡 250 RPM/s、极限 ±235 RPM、10 ms 实时测速 + τ=10 ms 低通）并合入主工程。零速短路制动静止判据按 68000 counts/rev 缩放为单拍 ≤34 counts、100 ms 累计 ≤68 counts（最长 500 ms 保护释放），并新增 `wheel_io_brake_stop()` 支持双轮同步主动电制动；复位时保持双轮关闭。历史验收记录见[实车验收记录](validation/2026-11-19-chassis-field-acceptance.md)。

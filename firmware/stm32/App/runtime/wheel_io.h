@@ -41,6 +41,8 @@ void wheel_io_step(uint32_t now_ms, bool delay_error);
  */
 bool wheel_io_request(int16_t left, int16_t right, uint32_t duration_ms);
 void wheel_io_stop(void);
+/* 双轮同步切入 TB67H450 双高主动短路电制动，停稳后自动释放回双低待机。 */
+void wheel_io_brake_stop(void);
 void wheel_io_get_status(wheel_io_status_t *status);
 
 /* 直接设置左右轮闭环目标 RPM，下一控制周期生效；非零目标会持续保持。 */

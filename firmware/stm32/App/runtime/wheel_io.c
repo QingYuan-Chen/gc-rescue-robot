@@ -34,7 +34,7 @@ typedef struct
 } drive_request_t;
 
 static drive_request_t request;
-static bool stop_pending, session_claimed, speed_target_pending;
+static bool stop_pending, brake_stop_pending, session_claimed, speed_target_pending;
 static uint32_t previous_ms, previous_us;
 static int32_t speed_window_counts[2][WHEEL_SPEED_WINDOW_SLOTS];
 static uint32_t speed_window_dt_us[WHEEL_SPEED_WINDOW_SLOTS];
@@ -53,7 +53,7 @@ bool wheel_io_init(uint32_t now_ms)
 {
     request = (drive_request_t){0};
     published = (wheel_io_status_t){0};
-    stop_pending = session_claimed = speed_target_pending = false;
+    stop_pending = brake_stop_pending = session_claimed = speed_target_pending = false;
     chassis_claimed = false;
     chassis_targets[0] = chassis_targets[1] = 0.0f;
     pending_targets[0] = pending_targets[1] = 0.0f;
@@ -85,7 +85,8 @@ bool wheel_io_request(int16_t left, int16_t right, uint32_t duration_ms)
         return false;
     }
     taskENTER_CRITICAL();
-    const bool accepted = published.ready && !stop_pending && !session_claimed && !chassis_claimed;
+    const bool accepted = published.ready && !stop_pending && !brake_stop_pending &&
+                          !session_claimed && !chassis_claimed;
     if (accepted) { request = (drive_request_t){left, right, osKernelGetTickCount(), duration_ms}; }
     taskEXIT_CRITICAL();
     return accepted;
@@ -96,6 +97,20 @@ void wheel_io_stop(void)
     taskENTER_CRITICAL();
     request = (drive_request_t){0};
     stop_pending = true;
+    brake_stop_pending = false;
+    chassis_claimed = false;
+    chassis_targets[0] = chassis_targets[1] = 0.0f;
+    speed_target_pending = false;
+    taskEXIT_CRITICAL();
+}
+
+void wheel_io_brake_stop(void)
+{
+    taskENTER_CRITICAL();
+    request = (drive_request_t){0};
+    stop_pending = false;
+    brake_stop_pending = true;
+    session_claimed = true;
     chassis_claimed = false;
     chassis_targets[0] = chassis_targets[1] = 0.0f;
     speed_target_pending = false;
@@ -111,7 +126,8 @@ bool wheel_io_speed_target(float left_rpm, float right_rpm)
         return false;
     }
     taskENTER_CRITICAL();
-    bool accepted = published.ready && !stop_pending && !chassis_claimed && !speed_target_pending;
+    bool accepted = published.ready && !stop_pending && !brake_stop_pending &&
+                    !chassis_claimed && !speed_target_pending;
     const uint32_t age = osKernelGetTickCount() - request.issued_ms;
     accepted = accepted && (session_claimed ||
                (age >= request.duration_ms && published.remaining_ms == 0U &&
@@ -131,7 +147,7 @@ bool wheel_io_speed_target(float left_rpm, float right_rpm)
 bool wheel_io_chassis_set(float left_rpm, float right_rpm)
 {
     taskENTER_CRITICAL();
-    bool accepted = published.ready && !stop_pending;
+    bool accepted = published.ready && !stop_pending && !brake_stop_pending;
     if (!chassis_claimed)
     {
         const uint32_t age = osKernelGetTickCount() - request.issued_ms;
@@ -199,7 +215,7 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
         clamp_u32(dt_us, WHEEL_CONTROL_DT_MIN_US, WHEEL_SPEED_DT_MAX_US);
 
     encoder_sample(&next.encoder);
-    /* 50 ms 滑动窗口按 10 ms 滚动更新，保持脉冲分辨率并消除阶梯滞后。 */
+    /* 按配置窗口宽度滚动统计编码器增量；10 ms 窗口即单周期实时测速。 */
     speed_window_dt_sum -= speed_window_dt_us[speed_window_index];
     speed_window_sum[0] -= speed_window_counts[0][speed_window_index];
     speed_window_sum[1] -= speed_window_counts[1][speed_window_index];
@@ -222,9 +238,11 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     const bool guard_recovered = motor_guard_recover(now_ms);
     next.guard_trip_count = motor_guard_trip_count();
     bool stopped = stop_pending;
+    const bool brake_stop = !stopped && brake_stop_pending;
     stop_pending = false;
+    brake_stop_pending = false;
     const drive_request_t command = request;
-    const bool has_target = !stopped && speed_target_pending;
+    const bool has_target = !stopped && !brake_stop && speed_target_pending;
     float new_targets[2] = {0.0f, 0.0f};
     if (has_target)
     {
@@ -245,6 +263,18 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     {
         clear_motion_state(&next, false);
         next.stop_reason = 4U;
+    }
+    else if (brake_stop)
+    {
+        /* 双轮同步切入零速短路电制动，避免双低高阻滑行导致停机甩偏。 */
+        targets[0] = targets[1] = 0.0f;
+        wheel_speed_enter_brake(&controllers[0]);
+        wheel_speed_enter_brake(&controllers[1]);
+        next.selected = 3U;
+        next.session = true;
+        next.speed_running = true;
+        next.remaining_ms = 0U;
+        next.stop_reason = 1U;
     }
     else if (has_target)
     {

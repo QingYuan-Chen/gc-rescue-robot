@@ -23,9 +23,11 @@
 
 /* 零速短路制动阶段的静止判据（单位 count）：
  * 68000 counts/rev 下 34 counts 约 0.10 mm（与旧 1980 counts/rev 的 1 count 等效），
- * 100 ms 内累计不超过 68 counts（约 0.20 mm）即判停稳释放，防齿轮背隙导致制动卡滞。 */
+ * 100 ms 内累计不超过 68 counts（约 0.20 mm）即判停稳释放，防齿轮背隙导致制动卡滞；
+ * 同时设 500 ms 最长制动保护上限，防止编码器异常时长期短路制动。 */
 #define WHEEL_BRAKE_QUIET_STEP_COUNTS 34U
 #define WHEEL_BRAKE_QUIET_TOTAL_COUNTS 68U
+#define WHEEL_BRAKE_MAX_US 500000U
 
 /* 开环与速度环统一占空比上限 ±800‰；MG370 堵转电流 6.2 A 高于驱动板 3.3 A 限流，严禁硬堵。 */
 #define WHEEL_COMMAND_MAX_DUTY 800

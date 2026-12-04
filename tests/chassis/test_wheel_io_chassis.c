@@ -136,6 +136,38 @@ int main(void)
     assert(fabsf(status.speed[0].feedback_rpm) < 0.05f);
     assert(fabsf(status.speed[1].feedback_rpm) < 0.05f);
 
+    /* 双轮同步电制动：允许 GMR 微弱背隙（5 counts/拍，10 拍累计 50 <= 68），100 ms 后自动释放。 */
+    assert(wheel_io_chassis_set(60.0f, 60.0f));
+    step();
+    wheel_io_brake_stop();
+    mock_delta_left = 5;
+    mock_delta_right = 5;
+    step();
+    wheel_io_get_status(&status);
+    assert(status.speed[0].phase == WHEEL_SPEED_BRAKE &&
+           status.speed[1].phase == WHEEL_SPEED_BRAKE);
+    assert(status.motor.applied_left == 0 && status.motor.applied_right == 0);
+    for (unsigned i = 0U; i < 10U; i++)
+    {
+        step();
+    }
+    wheel_io_get_status(&status);
+    assert(status.speed[0].phase == WHEEL_SPEED_OFF && status.speed[1].phase == WHEEL_SPEED_OFF);
+    assert(status.motor.phase_left == MOTOR_OFF && status.motor.phase_right == MOTOR_OFF);
+
+    /* 制动最长保护上限（500 ms）：即使脉冲持续大于阈值也能安全退出制动。 */
+    wheel_io_brake_stop();
+    mock_delta_left = 40;
+    mock_delta_right = 40;
+    for (unsigned i = 0U; i < 55U; i++)
+    {
+        step();
+    }
+    wheel_io_get_status(&status);
+    assert(status.speed[0].phase == WHEEL_SPEED_OFF && status.speed[1].phase == WHEEL_SPEED_OFF);
+    mock_delta_left = 0;
+    mock_delta_right = 0;
+
     /* 周期抖动（delay_error / dt_us=35000）仅限幅并计数，绝不永久锁死 fault。 */
     assert(wheel_io_chassis_set(20.0f, 20.0f));
     ticks += 35U;

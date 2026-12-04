@@ -8,6 +8,11 @@
 #define CHASSIS_COMMAND_MAX_MS 3000U
 #define CHASSIS_MAX_LINEAR_SPEED_MM_S 800.0f
 #define CHASSIS_MAX_VW_OMEGA_DPS 180.0f
+/* 带里程或定时直行收尾的平滑减速度（mm/s²），低于速度环斜坡 250 RPM/s 对应的 851 mm/s² 防打滑。 */
+#define CHASSIS_STRAIGHT_DECEL_MM_S2 500.0f
+/* 直行保向减速收尾切入双轮同步电制动的低速门限（mm/s）与最长减速超时（ms）。 */
+#define CHASSIS_STRAIGHT_STOP_V_MM_S 20.0f
+#define CHASSIS_STRAIGHT_STOP_TIMEOUT_MS 2000U
 
 /* 原地转向环默认整定参数（VOFA 在线修改仅存 RAM，复位恢复此处初值）。
  * 转向环关闭积分，靠制动曲线避免超调；BRAKE 必须不大于 ACCEL，0 表示退回线性 P。 */

@@ -21,8 +21,10 @@ static chassis_turn_config_t turn_config;
 static chassis_hold_config_t hold_config;
 static heading_control_t turn_control;
 static heading_control_t hold_control;
-static uint32_t started_ms, last_update_ms, duration_ms;
+static uint32_t started_ms, last_update_ms, duration_ms, stop_started_ms;
 static int64_t distance_start_left, distance_start_right;
+static float straight_target_v_mm_s, straight_stop_v_mm_s;
+static bool straight_stopping;
 
 static chassis_turn_config_t default_turn_config(void)
 {
@@ -58,14 +60,61 @@ static chassis_hold_config_t default_hold_config(void)
                                    .settle_ms = CHASSIS_HOLD_SETTLE_MS};
 }
 
+static void reset_straight_stop_state(void)
+{
+    straight_stopping = false;
+    stop_started_ms = 0U;
+    straight_target_v_mm_s = 0.0f;
+    straight_stop_v_mm_s = 0.0f;
+}
+
 static void finish(uint8_t reason)
 {
     wheel_io_stop();
+    reset_straight_stop_state();
     status.mode = CHASSIS_IDLE;
     status.v_mm_s = 0.0f;
     status.omega_deg_s = 0.0f;
     status.remaining_ms = 0U;
     status.stop_reason = reason;
+}
+
+static void finish_brake(uint8_t reason)
+{
+    wheel_io_brake_stop();
+    reset_straight_stop_state();
+    status.mode = CHASSIS_IDLE;
+    status.v_mm_s = 0.0f;
+    status.omega_deg_s = 0.0f;
+    status.remaining_ms = 0U;
+    status.stop_reason = reason;
+}
+
+static void begin_straight_stop(uint32_t now_ms)
+{
+    wheel_io_status_t wheel;
+    wheel_io_get_status(&wheel);
+    const float mm_per_rpm = CHASSIS_PI * CHASSIS_WHEEL_DIAMETER_MM / 60.0f;
+    float current_v =
+        0.5f * (wheel.speed[0].effective_rpm + wheel.speed[1].effective_rpm) * mm_per_rpm;
+    const float target_v = straight_target_v_mm_s;
+    if (target_v > 0.0f)
+    {
+        if (current_v < 0.0f) { current_v = 0.0f; }
+        if (current_v > target_v) { current_v = target_v; }
+    }
+    else if (target_v < 0.0f)
+    {
+        if (current_v > 0.0f) { current_v = 0.0f; }
+        if (current_v < target_v) { current_v = target_v; }
+    }
+    else
+    {
+        current_v = 0.0f;
+    }
+    straight_stopping = true;
+    stop_started_ms = now_ms;
+    straight_stop_v_mm_s = current_v;
 }
 
 static void update_heading_status(const heading_status_t *heading)
@@ -114,6 +163,7 @@ void chassis_init(void)
     heading_control_init(&hold_control);
     started_ms = last_update_ms = duration_ms = 0U;
     distance_start_left = distance_start_right = 0;
+    reset_straight_stop_state();
 }
 
 bool chassis_start_vw(float v_mm_s, float omega_deg_s, uint32_t duration_ms_arg)
@@ -138,6 +188,7 @@ bool chassis_start_vw(float v_mm_s, float omega_deg_s, uint32_t duration_ms_arg)
     }
     started_ms = last_update_ms = osKernelGetTickCount();
     duration_ms = duration_ms_arg;
+    reset_straight_stop_state();
     status = (chassis_status_t){.mode = CHASSIS_VW,
                                 .v_mm_s = v_mm_s,
                                 .omega_deg_s = omega_deg_s,
@@ -174,6 +225,7 @@ bool chassis_start_turn(float relative_deg)
     const uint32_t now_ms = osKernelGetTickCount();
     started_ms = last_update_ms = now_ms;
     duration_ms = CHASSIS_TURN_TIMEOUT_MS;
+    reset_straight_stop_state();
     heading_control_start(&turn_control, target_rad, now_ms);
     status = (chassis_status_t){.mode = CHASSIS_TURN,
                                 .left_rpm = targets.left_rpm,
@@ -214,6 +266,8 @@ bool chassis_start_straight(float v_mm_s, uint32_t duration_ms_arg, float distan
     const uint32_t now_ms = osKernelGetTickCount();
     started_ms = last_update_ms = now_ms;
     duration_ms = duration_ms_arg;
+    reset_straight_stop_state();
+    straight_target_v_mm_s = v_mm_s;
     heading_control_start(&hold_control, heading.yaw_rad, now_ms);
     distance_start_left = wheel.encoder.total_left;
     distance_start_right = wheel.encoder.total_right;
@@ -245,18 +299,30 @@ void chassis_step(uint32_t now_ms)
     if (status.mode == CHASSIS_IDLE) { return; }
     if (!wheel_io_chassis_claimed())
     {
+        reset_straight_stop_state();
         status = (chassis_status_t){0};
         return;
     }
     const uint32_t elapsed = now_ms - started_ms;
     if (elapsed >= duration_ms)
     {
-        finish(status.mode == CHASSIS_TURN ? 2U : 1U);
-        return;
+        if (status.mode == CHASSIS_STRAIGHT)
+        {
+            if (!straight_stopping)
+            {
+                begin_straight_stop(now_ms);
+            }
+        }
+        else
+        {
+            finish(status.mode == CHASSIS_TURN ? 2U : 1U);
+            return;
+        }
     }
-    status.remaining_ms = duration_ms - elapsed;
+    status.remaining_ms = elapsed < duration_ms ? duration_ms - elapsed : 0U;
     /* 底盘控制周期 20 ms。 */
-    if (now_ms - last_update_ms < 20U) { return; }
+    const uint32_t dt_ms = now_ms - last_update_ms;
+    if (dt_ms < 20U) { return; }
     last_update_ms = now_ms;
 
     if (status.mode == CHASSIS_VW)
@@ -293,17 +359,45 @@ void chassis_step(uint32_t now_ms)
     if (status.mode == CHASSIS_STRAIGHT)
     {
         update_distance();
-        float v_cmd = status.v_mm_s;
-        if (status.distance_target_mm > 0.0f)
+        float v_cmd = straight_target_v_mm_s;
+        if (straight_stopping)
+        {
+            if (now_ms - stop_started_ms >= CHASSIS_STRAIGHT_STOP_TIMEOUT_MS)
+            {
+                finish_brake(1U);
+                return;
+            }
+            const float clamped_dt_ms = dt_ms > 100U ? 100.0f : (float)dt_ms;
+            const float step_v = CHASSIS_STRAIGHT_DECEL_MM_S2 * clamped_dt_ms * 0.001f;
+            if (fabsf(straight_stop_v_mm_s) <= step_v)
+            {
+                straight_stop_v_mm_s = 0.0f;
+            }
+            else if (straight_stop_v_mm_s > 0.0f)
+            {
+                straight_stop_v_mm_s -= step_v;
+            }
+            else
+            {
+                straight_stop_v_mm_s += step_v;
+            }
+            if (fabsf(straight_stop_v_mm_s) <= CHASSIS_STRAIGHT_STOP_V_MM_S)
+            {
+                finish_brake(1U);
+                return;
+            }
+            v_cmd = straight_stop_v_mm_s;
+        }
+        else if (status.distance_target_mm > 0.0f)
         {
             const float remaining = status.distance_target_mm - fabsf(status.distance_mm);
             if (remaining <= 0.0f)
             {
-                finish(1U);
+                finish_brake(1U);
                 return;
             }
-            /* 带里程时按 300 mm/s² 提前减速。 */
-            const float allowed = sqrtf(2.0f * 300.0f * remaining);
+            /* 带里程时按配置减速度提前减速，避免末端过冲。 */
+            const float allowed = sqrtf(2.0f * CHASSIS_STRAIGHT_DECEL_MM_S2 * remaining);
             if (fabsf(v_cmd) > allowed) { v_cmd = v_cmd > 0.0f ? allowed : -allowed; }
         }
         float omega = 0.0f;
@@ -315,9 +409,15 @@ void chassis_step(uint32_t now_ms)
             omega = heading_control_step(&hold_control, &hold_config, heading.yaw_rad,
                                          heading.yaw_rate_rad_s, integral_allowed, now_ms);
         }
+        /* 低速收尾按当前线速度限幅纠偏角速度，防止内侧轮反向过零提前进入单轮制动甩偏。 */
+        const float max_omega_for_v =
+            (0.85f * fabsf(v_cmd) / (CHASSIS_TRACK_WIDTH_MM * 0.5f)) * CHASSIS_RAD_TO_DEG;
+        if (omega > max_omega_for_v) { omega = max_omega_for_v; }
+        else if (omega < -max_omega_for_v) { omega = -max_omega_for_v; }
         /* IMU 丢帧或失联时不掐停直行，降级为 ω=0 双轮等速闭环，恢复后无缝接管。 */
         (void)update_targets(v_cmd, omega);
         update_heading_status(&heading);
+        status.v_mm_s = v_cmd;
         status.omega_deg_s = omega;
         status.i_dps = hold_control.integral_dps;
         status.settled = hold_control.settled;
