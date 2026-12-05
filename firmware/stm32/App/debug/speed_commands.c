@@ -8,7 +8,6 @@
 #include "config/wheel_config.h"
 #include "cmsis_os2.h"
 
-#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,13 +56,53 @@ static uint8_t wheels(const char *text)
     return 0U;
 }
 
+static void format_u64(char *out, size_t capacity, uint64_t value)
+{
+    char digits[24];
+    size_t n = 0U;
+    do
+    {
+        digits[n++] = (char)('0' + (value % 10ULL));
+        value /= 10ULL;
+    } while (value != 0ULL && n < sizeof(digits));
+    size_t pos = 0U;
+    while (n > 0U && pos + 1U < capacity)
+    {
+        out[pos++] = digits[--n];
+    }
+    if (capacity > 0U)
+    {
+        out[pos] = '\0';
+    }
+}
+
+static void format_i64(char *out, size_t capacity, int64_t value)
+{
+    if (value < 0)
+    {
+        if (capacity > 1U)
+        {
+            out[0] = '-';
+            format_u64(out + 1, capacity - 1U, (uint64_t)(-(value + 1)) + 1ULL);
+        }
+        else if (capacity == 1U)
+        {
+            out[0] = '\0';
+        }
+        return;
+    }
+    format_u64(out, capacity, (uint64_t)value);
+}
+
 static void fixed(char *text, size_t capacity, float value)
 {
-    /* 保留滑块发送的六位小数，避免依赖嵌入式 printf 浮点配置。 */
+    /* 保留滑块发送的六位小数，不依赖嵌入式 printf 的浮点或 64 位整数格式。 */
     const bool negative = value < 0.0f;
     const uint64_t micro = (uint64_t)(fabs((double)value) * 1000000.0 + 0.5);
-    snprintf(text, capacity, "%s%" PRIu64 ".%06" PRIu64, negative ? "-" : "",
-             micro / 1000000U, micro % 1000000U);
+    char whole_str[15];
+    format_u64(whole_str, sizeof(whole_str), micro / 1000000ULL);
+    snprintf(text, capacity, "%s%s.%06lu", negative ? "-" : "",
+             whole_str, (unsigned long)(micro % 1000000ULL));
 }
 
 static void status_text(char *response, size_t capacity)
@@ -73,10 +112,12 @@ static void status_text(char *response, size_t capacity)
     wheel_io_get_status(&s);
     debug_uart_get_status(&uart);
     char target[2][24], ref[2][24], feedback[2][24], error[2][24], p[2][24], integral[2][24];
-    char free_output[2][24], kp[24], ki[24], ramp[24];
+    char free_output[2][24], total_str[2][24], kp[24], ki[24], ramp[24];
     fixed(kp, sizeof(kp), WHEEL_SPEED_KP);
     fixed(ki, sizeof(ki), WHEEL_SPEED_KI);
     fixed(ramp, sizeof(ramp), WHEEL_SPEED_RAMP_RPM_S);
+    format_i64(total_str[0], sizeof(total_str[0]), s.encoder.total_left);
+    format_i64(total_str[1], sizeof(total_str[1]), s.encoder.total_right);
     for (unsigned i = 0; i < 2U; i++)
     {
         fixed(target[i], sizeof(target[i]), s.target_rpm[i]);
@@ -91,9 +132,9 @@ static void status_text(char *response, size_t capacity)
              "OK speed session=%u claimed=%u stop_pending=%u running=%u selected=%u fault=%u reason=%u dt_us=%lu "
              "dropped=%lu timing_warns=%lu guard_trips=%lu motor_err=%lu\r\n"
              "OK left target=%s ref=%s rpm=%s error=%s p=%s i=%s free=%s req=%d out=%d "
-             "phase=%u saturated=%u delta=%ld total=%" PRId64 " kp=%s ki=%s limit=%d ramp=%s\r\n"
+             "phase=%u saturated=%u delta=%ld total=%s kp=%s ki=%s limit=%d ramp=%s\r\n"
              "OK right target=%s ref=%s rpm=%s error=%s p=%s i=%s free=%s req=%d out=%d "
-             "phase=%u saturated=%u delta=%ld total=%" PRId64 " kp=%s ki=%s limit=%d ramp=%s\r\n",
+             "phase=%u saturated=%u delta=%ld total=%s kp=%s ki=%s limit=%d ramp=%s\r\n",
              s.session, s.session_claimed, s.stop_pending, s.speed_running, s.selected, s.fault, s.stop_reason,
              (unsigned long)s.dt_us,
              (unsigned long)(dropped_waves + uart.sample_cancelled_count),
@@ -101,10 +142,10 @@ static void status_text(char *response, size_t capacity)
              (unsigned long)s.motor_error_count,
              target[0], ref[0], feedback[0], error[0], p[0], integral[0], free_output[0],
              s.speed[0].requested, s.motor.applied_left, s.speed[0].phase, s.speed[0].saturated,
-             (long)s.encoder.delta_left, s.encoder.total_left, kp, ki, WHEEL_COMMAND_MAX_DUTY, ramp,
+             (long)s.encoder.delta_left, total_str[0], kp, ki, WHEEL_COMMAND_MAX_DUTY, ramp,
              target[1], ref[1], feedback[1], error[1], p[1], integral[1], free_output[1],
              s.speed[1].requested, s.motor.applied_right, s.speed[1].phase, s.speed[1].saturated,
-             (long)s.encoder.delta_right, s.encoder.total_right, kp, ki, WHEEL_COMMAND_MAX_DUTY, ramp);
+             (long)s.encoder.delta_right, total_str[1], kp, ki, WHEEL_COMMAND_MAX_DUTY, ramp);
 }
 
 bool speed_commands_execute(char *line, char *response, size_t capacity)

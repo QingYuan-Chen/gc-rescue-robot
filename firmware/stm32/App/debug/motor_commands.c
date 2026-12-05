@@ -3,28 +3,56 @@
 #include "runtime/wheel_io.h"
 #include "config/wheel_config.h"
 
-#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+
+static void format_i64(char *out, size_t capacity, int64_t value)
+{
+    char digits[24];
+    size_t n = 0U;
+    const bool neg = value < 0;
+    uint64_t mag = neg ? ((uint64_t)(-(value + 1)) + 1ULL) : (uint64_t)value;
+    do
+    {
+        digits[n++] = (char)('0' + (mag % 10ULL));
+        mag /= 10ULL;
+    } while (mag != 0ULL && n < sizeof(digits));
+    size_t pos = 0U;
+    if (neg && pos + 1U < capacity)
+    {
+        out[pos++] = '-';
+    }
+    while (n > 0U && pos + 1U < capacity)
+    {
+        out[pos++] = digits[--n];
+    }
+    if (capacity > 0U)
+    {
+        out[pos] = '\0';
+    }
+}
 
 void motor_commands_status(char *response, size_t capacity)
 {
     /* 只读取一个完整周期快照，不在格式化时重新访问编码器或执行器。 */
     wheel_io_status_t status;
     wheel_io_get_status(&status);
+    char total_left_str[24];
+    char total_right_str[24];
+    format_i64(total_left_str, sizeof(total_left_str), status.encoder.total_left);
+    format_i64(total_right_str, sizeof(total_right_str), status.encoder.total_right);
     snprintf(response, capacity,
              "OK motor ready=%u fault=%u left=M2 right=M1 request_left=%d request_right=%d "
              "applied_left=%d applied_right=%d phase_left=%u phase_right=%u remaining_ms=%lu "
              "sample_ms=%lu interval_ms=%lu counter_left=%u counter_right=%u "
-             "delta_left=%ld delta_right=%ld total_left=%" PRId64 " total_right=%" PRId64 "\r\n",
+             "delta_left=%ld delta_right=%ld total_left=%s total_right=%s\r\n",
              status.ready ? 1U : 0U, status.fault ? 1U : 0U, status.requested_left,
              status.requested_right, status.motor.applied_left, status.motor.applied_right,
              (unsigned)status.motor.phase_left, (unsigned)status.motor.phase_right,
              (unsigned long)status.remaining_ms, (unsigned long)status.sample_ms,
              (unsigned long)status.interval_ms, status.encoder.counter_left,
              status.encoder.counter_right, (long)status.encoder.delta_left,
-             (long)status.encoder.delta_right, status.encoder.total_left,
-             status.encoder.total_right);
+             (long)status.encoder.delta_right, total_left_str, total_right_str);
 }
 
 /* 仅接受完整的十进制整数 token；拒绝单位后缀、十六进制和超长数值。

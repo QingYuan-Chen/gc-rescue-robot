@@ -67,12 +67,13 @@ target_compile_options(rescue.elf PRIVATE
     -ffunction-sections -fdata-sections -fno-common -fmessage-length=0
     $<$<COMPILE_LANGUAGE:ASM>:-x$<SEMICOLON>assembler-with-cpp>
     $<$<CONFIG:Debug>:-Og;-g>
-    $<$<CONFIG:Release>:-Ofast>
-    $<$<CONFIG:RelWithDebInfo>:-Ofast;-g>
+    $<$<CONFIG:Release>:-O2>
+    $<$<CONFIG:RelWithDebInfo>:-O2;-g>
     $<$<CONFIG:MinSizeRel>:-Os>
 )
 target_link_options(rescue.elf PRIVATE
     ${cpu_options}
+    --specs=nano.specs
     -Wl,--gc-sections,--print-memory-usage,-Map=${PROJECT_BINARY_DIR}/rescue.map
     -T${linker_script}
 )
