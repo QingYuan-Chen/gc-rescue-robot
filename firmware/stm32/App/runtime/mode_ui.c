@@ -5,6 +5,7 @@
 #include "bsp/soft_i2c.h"
 #include "bsp/ssd1306.h"
 #include "config/oled_config.h"
+#include "config/vision_calib_config.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
 
@@ -51,6 +52,23 @@ static const char *gimbal_short_text(servo_gimbal_pose_t pose)
     }
 }
 
+static long clamp_mm_display(float value)
+{
+    long v = round_to_long(value);
+    if (v > 9999L) { v = 9999L; }
+    if (v < -9999L) { v = -9999L; }
+    return v;
+}
+
+static void split_deg10(float deg, char *sign_out, unsigned *int_out, unsigned *frac_out)
+{
+    const long deg10 = round_to_long(deg * 10.0f);
+    *sign_out = (deg10 < 0L) ? '-' : '+';
+    const long abs_deg10 = (deg10 < 0L) ? -deg10 : deg10;
+    *int_out = (abs_deg10 / 10L > 99L) ? 99U : (unsigned)(abs_deg10 / 10L);
+    *frac_out = (unsigned)(abs_deg10 % 10L);
+}
+
 static void format_screen(uint32_t now_ms, robot_mode_t mode,
                           char out_lines[MODE_UI_LINE_COUNT][MODE_UI_LINE_CAPACITY])
 {
@@ -58,15 +76,33 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     servo_get_status(&servo);
     vision_obs_get_snapshot(now_ms, &ui_vision_snap);
 
+    const bool team_is_red = (mode == ROBOT_MODE_RED);
     vision_geo_primary_t primary;
-    const bool has_primary = vision_geo_select_primary(&ui_vision_snap, servo.gimbal_pose, &primary);
+    const bool has_primary = vision_geo_select_primary(
+        &ui_vision_snap, &servo, now_ms, VISION_MASK_ALL_OBJECTS,
+        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &primary);
+    const bool settling = (primary.geo.status == VISION_GEO_ERR_SETTLING);
 
-    const char *mode_short = (mode == ROBOT_MODE_RED) ? "RED " : "BLUE";
+    vision_base_nav_t base_nav;
+    memset(&base_nav, 0, sizeof(base_nav));
+    if (!has_primary && !primary.has_rejected && !settling)
+    {
+        vision_geo_eval_base_nav(&ui_vision_snap, &servo, now_ms, team_is_red,
+                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &base_nav);
+    }
+
+    const char *mode_short = team_is_red ? "RED " : "BLUE";
     const char *pose_short = gimbal_short_text(servo.gimbal_pose);
+    const unsigned age_ms =
+        (ui_vision_snap.obs_age_ms > 999U) ? 999U : (unsigned)ui_vision_snap.obs_age_ms;
 
-    /* 第 0 行（页 0）：队伍模式 + 云台档位 + 目标数/链路状态。 */
-    if (ui_vision_snap.link_state == VISION_LINK_OK_TARGETS ||
-        ui_vision_snap.link_state == VISION_LINK_OK_EMPTY)
+    /* 第 0 行（页 0）：队伍模式 + 云台档位 + 稳定/目标数/链路状态。 */
+    if (settling)
+    {
+        snprintf(out_lines[0], MODE_UI_LINE_CAPACITY, "%s %s STL ", mode_short, pose_short);
+    }
+    else if (ui_vision_snap.link_state == VISION_LINK_OK_TARGETS ||
+             ui_vision_snap.link_state == VISION_LINK_OK_EMPTY)
     {
         snprintf(out_lines[0], MODE_UI_LINE_CAPACITY, "%s %s N:%02u",
                  mode_short, pose_short, (unsigned)ui_vision_snap.detection.target_count);
@@ -84,8 +120,72 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
         snprintf(out_lines[0], MODE_UI_LINE_CAPACITY, "%s %s ERR ", mode_short, pose_short);
     }
 
+    /* 云台切档稳定期：屏蔽半路帧并提示等待稳定。 */
+    if (settling)
+    {
+        snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "GIMBAL SETTLING");
+        snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "WAIT SERVO %ums",
+                 (unsigned)VISION_GIMBAL_SETTLE_MS);
+        snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "AGE:%ums", age_ms);
+        return;
+    }
+
+    /* 仅检测到本方基地/贴地隔板（无有效/被拒物块）时，直接显示基地引导与 r 值。 */
+    if (!has_primary && !primary.has_rejected && base_nav.own_base_seen)
+    {
+        char b_sign = '+';
+        unsigned b_int = 0U, b_frac = 0U;
+        split_deg10(base_nav.own_base_bearing_deg, &b_sign, &b_int, &b_frac);
+
+        if (base_nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED)
+        {
+            if (base_nav.divider_rel_valid)
+            {
+                unsigned r_pct = (unsigned)round_to_long(base_nav.divider_rel_pos * 100.0f);
+                if (r_pct > 100U) { r_pct = 100U; }
+                snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "DIV %s r=%u.%02u",
+                         vision_geo_status_name(base_nav.divider_geo_status),
+                         r_pct / 100U, r_pct % 100U);
+            }
+            else
+            {
+                snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "DIV %s LR_CLIP",
+                         vision_geo_status_name(base_nav.divider_geo_status));
+            }
+            snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "X:%+ldmm Y:%+ldmm",
+                     clamp_mm_display(base_nav.divider_x_mm),
+                     clamp_mm_display(base_nav.divider_y_mm));
+            char d_sign = '+';
+            unsigned d_int = 0U, d_frac = 0U;
+            split_deg10(base_nav.divider_bearing_deg, &d_sign, &d_int, &d_frac);
+            snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "B:%c%u.%ud D:%c%u.%ud",
+                     b_sign, b_int, b_frac, d_sign, d_int, d_frac);
+        }
+        else
+        {
+            snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "OWN BASE COARSE");
+            snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "BASE ANG:%c%u.%ud",
+                     b_sign, b_int, b_frac);
+            if (base_nav.opp_base_seen)
+            {
+                char o_sign = '+';
+                unsigned o_int = 0U, o_frac = 0U;
+                split_deg10(base_nav.opp_base_bearing_deg, &o_sign, &o_int, &o_frac);
+                snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "OPP ANG:%c%u.%ud",
+                         o_sign, o_int, o_frac);
+            }
+            else
+            {
+                snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "SEARCH DIVIDER");
+            }
+        }
+        return;
+    }
+
+    const bool show_target = has_primary || primary.has_rejected;
+
     /* 第 1 行（页 2）：主目标类别、置信度与几何有效性。 */
-    if (has_primary)
+    if (show_target)
     {
         const unsigned conf_pct = (unsigned)((primary.target.score_permille + 5U) / 10U);
         snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "%-6s %3u%% %s",
@@ -112,13 +212,8 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     /* 第 2 行（页 4）：MCU 解算后的车体系真实地面坐标 (X, Y) mm。 */
     if (has_primary && vision_geo_is_valid(primary.geo.status))
     {
-        long x_mm = round_to_long(primary.geo.x_mm);
-        long y_mm = round_to_long(primary.geo.y_mm);
-        if (x_mm > 9999L) { x_mm = 9999L; }
-        if (x_mm < -9999L) { x_mm = -9999L; }
-        if (y_mm > 9999L) { y_mm = 9999L; }
-        if (y_mm < -9999L) { y_mm = -9999L; }
-        snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "X:%+ldmm Y:%+ldmm", x_mm, y_mm);
+        snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "X:%+ldmm Y:%+ldmm",
+                 clamp_mm_display(primary.geo.x_mm), clamp_mm_display(primary.geo.y_mm));
     }
     else if (servo.gimbal_pose == SERVO_GIMBAL_OFF)
     {
@@ -132,18 +227,15 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     /* 第 3 行（页 6）：底边参考像素与方位角（或无目标时的链路/年龄诊断）。 */
     const unsigned u_px = (primary.geo.contact_u_px > 999U) ? 999U : (unsigned)primary.geo.contact_u_px;
     const unsigned v_px = (primary.geo.contact_v_px > 999U) ? 999U : (unsigned)primary.geo.contact_v_px;
-    const unsigned age_ms = (ui_vision_snap.obs_age_ms > 999U) ? 999U : (unsigned)ui_vision_snap.obs_age_ms;
     if (has_primary && vision_geo_is_valid(primary.geo.status))
     {
-        const long deg10 = round_to_long(primary.geo.bearing_deg * 10.0f);
-        const char sign = (deg10 < 0L) ? '-' : '+';
-        const long abs_deg10 = (deg10 < 0L) ? -deg10 : deg10;
-        const unsigned deg_int = (abs_deg10 / 10L > 99L) ? 99U : (unsigned)(abs_deg10 / 10L);
-        const unsigned deg_frac = (unsigned)(abs_deg10 % 10L);
+        char sign = '+';
+        unsigned deg_int = 0U, deg_frac = 0U;
+        split_deg10(primary.geo.bearing_deg, &sign, &deg_int, &deg_frac);
         snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "UV:%u,%u A:%c%u.%ud",
                  u_px, v_px, sign, deg_int, deg_frac);
     }
-    else if (has_primary)
+    else if (show_target)
     {
         snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "UV:%u,%u AGE:%ums",
                  u_px, v_px, age_ms);

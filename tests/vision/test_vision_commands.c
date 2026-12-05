@@ -2,6 +2,7 @@
 #include "bsp/vision_uart.h"
 #include "debug/vision_commands.h"
 #include "perception/vision_obs.h"
+#include "runtime/mode_ui.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -12,12 +13,18 @@ static char output_buf[4096];
 static size_t output_len;
 static vision_uart_status_t stub_uart_status;
 static servo_status_t stub_servo_status;
+static robot_mode_t stub_mode = ROBOT_MODE_RED;
 static vision_set_config_t last_sent_cfg;
 static bool last_sent_ack;
 static unsigned sent_count;
 
 void test_enter(void) { critical++; }
 void test_exit(void) { assert(critical != 0U); critical--; }
+
+robot_mode_t mode_ui_get_mode(void)
+{
+    return stub_mode;
+}
 
 void servo_get_status(servo_status_t *status)
 {
@@ -88,8 +95,8 @@ int main(void)
             .score_permille = 900U,
             .cx = (uint16_t)(10U + i * 20U),
             .cy = 200U,
-            .w = 30U,
-            .h = 30U
+            .w = 50U,
+            .h = 50U
         };
     }
     assert(vision_obs_on_frame(1000U, &frame));
@@ -102,12 +109,47 @@ int main(void)
     assert(strstr(output_buf, "tgt[0] cls=0(green_cube)") != NULL);
     assert(strstr(output_buf, "geo=CLIP") != NULL);
     assert(strstr(output_buf, "geo=FINE x_mm=") != NULL);
+    assert(strstr(output_buf, "gw_mm=") != NULL);
     assert(strstr(output_buf, "tgt[23] cls=2(orange_cube)") != NULL);
+
+    /* 注入本方红基地 + 正中贴地隔板，验证 vision base 输出 stage=DIVIDER、r=0.500 与半区偏置点。 */
+    memset(&frame, 0, sizeof(frame));
+    frame.version = VISION_PROTO_VERSION;
+    frame.msg_type = VISION_MSG_DETECTION;
+    frame.session_id = 0x55U;
+    frame.seq = 43U;
+    frame.payload.detection.age_ms = 20U;
+    frame.payload.detection.img_w = 640U;
+    frame.payload.detection.img_h = 480U;
+    frame.payload.detection.model_ver = 6U;
+    frame.payload.detection.pose_id = 1U;
+    frame.payload.detection.status = VISION_STATUS_OK;
+    frame.payload.detection.target_count = 2U;
+    frame.payload.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_RED_BASE, .score_permille = 950U,
+        .cx = 320U, .cy = 190U, .w = 400U, .h = 100U};
+    frame.payload.detection.targets[1] = (vision_target_t){
+        .class_id = VISION_CLASS_BASE_DIVIDER, .score_permille = 920U,
+        .cx = 320U, .cy = 200U, .w = 18U, .h = 80U};
+    assert(vision_obs_on_frame(1020U, &frame));
+
+    reset_out();
+    char cmd_base[] = "vision base";
+    assert(vision_commands_execute(cmd_base, 1030U, capture_emit));
+    assert(strstr(output_buf, "OK vision base team=RED stage=DIVIDER") != NULL);
+    assert(strstr(output_buf, "r_v=1 r=0.500") != NULL);
+    assert(strstr(output_buf, "OK vision base slot supply=") != NULL);
+
+    reset_out();
+    char cmd_base_blue[] = "vision base blue";
+    assert(vision_commands_execute(cmd_base_blue, 1030U, capture_emit));
+    assert(strstr(output_buf, "OK vision base team=BLUE stage=NONE") != NULL);
+    assert(strstr(output_buf, "opp=1") != NULL);
 
     reset_out();
     char cmd_stat[] = "vision stat";
-    assert(vision_commands_execute(cmd_stat, 1010U, capture_emit));
-    assert(strstr(output_buf, "OK vision stat det=1") != NULL);
+    assert(vision_commands_execute(cmd_stat, 1030U, capture_emit));
+    assert(strstr(output_buf, "OK vision stat det=2") != NULL);
     assert(strstr(output_buf, "rx_bytes=1234") != NULL);
     assert(strstr(output_buf, "stack_free=980") != NULL);
 

@@ -30,6 +30,8 @@ typedef struct
     servo_gripper_state_t gripper_state;
     uint16_t gimbal_pulse_us;
     uint16_t gripper_pulse_us;
+    uint32_t gimbal_changed_ms;
+    uint32_t gripper_changed_ms;
     bool running;
 } servo_status_t;
 

@@ -145,9 +145,21 @@ int main(void)
     stub_servo = (servo_status_t){
         .gimbal_pose = SERVO_GIMBAL_SEARCH,
         .gimbal_pulse_us = SERVO_GIMBAL_SEARCH_US,
+        .gimbal_changed_ms = tick_ms,
         .running = true,
     };
-    inject_target_frame(1U, tick_ms, VISION_CLASS_GREEN_CUBE, 920U, 320U, 220U, 40U, 40U);
+    inject_target_frame(1U, tick_ms, VISION_CLASS_GREEN_CUBE, 920U, 320U, 210U, 60U, 60U);
+    /* 切档稳定期（< 400 ms）内 OLED 应显示 SETTLING 丢弃半路帧。 */
+    tick_ms += 100U;
+    mode_ui_step(tick_ms, false);
+    mode_ui_get_line(0U, line, sizeof(line));
+    assert(strcmp(line, "RED  P0:1300 STL ") == 0);
+    mode_ui_get_line(1U, line, sizeof(line));
+    assert(strcmp(line, "GIMBAL SETTLING") == 0);
+
+    /* 超过 400 ms 稳定期后恢复输出真实地面坐标。 */
+    tick_ms += 350U;
+    inject_target_frame(2U, tick_ms, VISION_CLASS_GREEN_CUBE, 920U, 320U, 210U, 60U, 60U);
     tick_ms += 100U;
     mode_ui_step(tick_ms, false);
 
@@ -166,10 +178,12 @@ int main(void)
     mode_ui_step(tick_ms, false);
     assert(data_write_count == writes_before);
 
-    /* 4. 切到 P1 (1000 μs) 俯瞰夹取档时，OLED 自动切换 H_P1 解算并输出近距地面坐标。 */
+    /* 4. 切到 P1 (1000 μs) 俯瞰夹取档时（过稳定期），OLED 自动切换 H_P1 解算近距坐标。 */
     stub_servo.gimbal_pose = SERVO_GIMBAL_OVERLOOK;
     stub_servo.gimbal_pulse_us = SERVO_GIMBAL_OVERLOOK_US;
-    inject_target_frame(2U, tick_ms, VISION_CLASS_ORANGE_CUBE, 850U, 320U, 220U, 40U, 40U);
+    stub_servo.gimbal_changed_ms = tick_ms;
+    tick_ms += 450U;
+    inject_target_frame(3U, tick_ms, VISION_CLASS_ORANGE_CUBE, 850U, 320U, 170U, 140U, 140U);
     tick_ms += 100U;
     mode_ui_step(tick_ms, false);
 
@@ -181,6 +195,37 @@ int main(void)
     assert(strcmp(line, "X:+156mm Y:-4mm") == 0);
     mode_ui_get_line(3U, line, sizeof(line));
     assert(strcmp(line, "UV:320,240 A:-1.5d") == 0);
+
+    /* 4b. 无物块仅见本方红基地与贴地隔板时，OLED 展示隔板坐标与 r 值。 */
+    stub_servo.gimbal_pose = SERVO_GIMBAL_SEARCH;
+    stub_servo.gimbal_pulse_us = SERVO_GIMBAL_SEARCH_US;
+    stub_servo.gimbal_changed_ms = tick_ms;
+    tick_ms += 450U;
+    vision_frame_t bframe;
+    memset(&bframe, 0, sizeof(bframe));
+    bframe.version = VISION_PROTO_VERSION;
+    bframe.msg_type = VISION_MSG_DETECTION;
+    bframe.session_id = 1U;
+    bframe.seq = 4U;
+    bframe.payload.detection.age_ms = 20U;
+    bframe.payload.detection.img_w = 640U;
+    bframe.payload.detection.img_h = 480U;
+    bframe.payload.detection.model_ver = 6U;
+    bframe.payload.detection.status = VISION_STATUS_OK;
+    bframe.payload.detection.target_count = 2U;
+    bframe.payload.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_RED_BASE, .score_permille = 950U,
+        .cx = 320U, .cy = 190U, .w = 400U, .h = 100U};
+    bframe.payload.detection.targets[1] = (vision_target_t){
+        .class_id = VISION_CLASS_BASE_DIVIDER, .score_permille = 920U,
+        .cx = 320U, .cy = 200U, .w = 18U, .h = 80U};
+    assert(vision_obs_on_frame(tick_ms, &bframe));
+    tick_ms += 100U;
+    mode_ui_step(tick_ms, false);
+    mode_ui_get_line(1U, line, sizeof(line));
+    assert(strcmp(line, "DIV FINE r=0.50") == 0);
+    mode_ui_get_line(2U, line, sizeof(line));
+    assert(strcmp(line, "X:+386mm Y:-24mm") == 0);
 
     /* 5. I2C 写失败后 250 ms 自动重连恢复到 0x3C。 */
     fail_next_data = true;

@@ -176,10 +176,12 @@ static void report_servo(void)
 {
     servo_status_t servo;
     servo_get_status(&servo);
+    const uint32_t now = HAL_GetTick();
     snprintf(response, sizeof(response),
-             "OK servo gimbal=%s gimbal_us=%u gripper=%s gripper_us=%u "
+             "OK servo gimbal=%s gimbal_us=%u gimbal_age_ms=%lu gripper=%s gripper_us=%u "
              "running=%u pc2_switches=%lu\r\n",
              gimbal_pose_text(servo.gimbal_pose), (unsigned)servo.gimbal_pulse_us,
+             (unsigned long)(now - servo.gimbal_changed_ms),
              gripper_state_text(servo.gripper_state), (unsigned)servo.gripper_pulse_us,
              servo.running ? 1U : 0U, (unsigned long)gimbal_switch_count());
     write_text(response);
@@ -266,8 +268,8 @@ static void execute_line(char *line)
                    "turn set/hold set <param> <value> | turn get | hold get | "
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
-                   "mode get | servo get | qspi get | vision get | vision stat | "
-                   "vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
+                   "mode get | servo get | qspi get | vision get | vision base [red|blue] | "
+                   "vision stat | vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {

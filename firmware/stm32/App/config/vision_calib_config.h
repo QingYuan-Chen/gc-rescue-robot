@@ -56,4 +56,33 @@
 #define VISION_GEO_MAX_ABS_Y_MM 2000.0f
 #define VISION_GEO_MIN_DENOM 1.0e-3f
 
+/* 云台切档机械稳定等待时间（ms），未满期间丢弃半路视觉帧；采图半曝光延迟初值（ms）。 */
+#define VISION_GIMBAL_SETTLE_MS 400U
+#define VISION_CAPTURE_EXP_HALF_MS 15U
+
+/* 主目标评选默认门限：置信度准入门槛与几何代价 range + k_y * |y| 权重。 */
+#define VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE 450U
+#define VISION_GEO_COST_Y_WEIGHT 0.5f
+
+/* 四类物块单帧合并框拦截门限（物理接地宽度 mm 与宽松像素宽高比 w/h）。
+ * 绿/蓝正方体 40×40×40、黑三棱锥边长 40、橙伤员 80×40×40；上板按 vision get gw_mm 可微调。 */
+#define VISION_GEO_CUBE_MIN_W_MM 18.0f
+#define VISION_GEO_CUBE_MAX_W_MM 72.0f
+#define VISION_GEO_CUBE_MIN_AR 0.55f
+#define VISION_GEO_CUBE_MAX_AR 1.65f
+#define VISION_GEO_ORANGE_MIN_W_MM 22.0f
+#define VISION_GEO_ORANGE_MAX_W_MM 105.0f
+#define VISION_GEO_ORANGE_MIN_AR 0.40f
+#define VISION_GEO_ORANGE_MAX_AR 2.75f
+#define VISION_GEO_PYRAMID_MIN_W_MM 18.0f
+#define VISION_GEO_PYRAMID_MAX_W_MM 68.0f
+#define VISION_GEO_PYRAMID_MIN_AR 0.55f
+#define VISION_GEO_PYRAMID_MAX_AR 1.75f
+
+/* 基地半区配置：按规则图 6，红/蓝双方从场地侧面向本方基地开口时，物资区均在隔板左侧（+Y）。 */
+#define VISION_BASE_RED_SUPPLY_SIDE VISION_BASE_SIDE_LEFT
+#define VISION_BASE_BLUE_SUPPLY_SIDE VISION_BASE_SIDE_LEFT
+#define VISION_BASE_SLOT_Y_SUPPLY_MM 155.0f
+#define VISION_BASE_SLOT_Y_CASUALTY_MM 155.0f
+
 #endif

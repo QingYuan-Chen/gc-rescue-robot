@@ -10,9 +10,15 @@
 typedef struct
 {
     float h[3][3];
-    float cam_x_mm;
-    float cam_y_mm;
 } vision_pose_calib_t;
+
+typedef struct
+{
+    float min_w_mm;
+    float max_w_mm;
+    float min_ar;
+    float max_ar;
+} vision_box_limits_t;
 
 static const vision_pose_calib_t p0_search_calib = {
     .h = {
@@ -20,8 +26,6 @@ static const vision_pose_calib_t p0_search_calib = {
         {VISION_CALIB_H_P0_10, VISION_CALIB_H_P0_11, VISION_CALIB_H_P0_12},
         {VISION_CALIB_H_P0_20, VISION_CALIB_H_P0_21, VISION_CALIB_H_P0_22},
     },
-    .cam_x_mm = VISION_CALIB_P0_CAM_X_MM,
-    .cam_y_mm = VISION_CALIB_P0_CAM_Y_MM,
 };
 
 static const vision_pose_calib_t p1_overlook_calib = {
@@ -30,20 +34,18 @@ static const vision_pose_calib_t p1_overlook_calib = {
         {VISION_CALIB_H_P1_10, VISION_CALIB_H_P1_11, VISION_CALIB_H_P1_12},
         {VISION_CALIB_H_P1_20, VISION_CALIB_H_P1_21, VISION_CALIB_H_P1_22},
     },
-    .cam_x_mm = VISION_CALIB_P1_CAM_X_MM,
-    .cam_y_mm = VISION_CALIB_P1_CAM_Y_MM,
 };
 
-/* 各类别沿相机-地面视线方向的接地半边长补偿 δ_class（单位 mm）；
- * 首版标定验真阶段保持 0.0f，直接输出框底边中点真实地面投影以便对照直尺实测补偿量。 */
-static const float class_delta_mm[VISION_CLASS_COUNT] = {
-    0.0f, /* 0: green_cube */
-    0.0f, /* 1: blue_cube */
-    0.0f, /* 2: orange_cube */
-    0.0f, /* 3: black_pyramid */
-    0.0f, /* 4: red_base */
-    0.0f, /* 5: blue_base */
-    0.0f  /* 6: base_divider */
+/* 四类物块的物理接地宽与宽松像素宽高比门限；基地与隔板类（4..6）不经过此合并框拦截。 */
+static const vision_box_limits_t object_box_limits[4] = {
+    {VISION_GEO_CUBE_MIN_W_MM, VISION_GEO_CUBE_MAX_W_MM, VISION_GEO_CUBE_MIN_AR,
+     VISION_GEO_CUBE_MAX_AR},
+    {VISION_GEO_CUBE_MIN_W_MM, VISION_GEO_CUBE_MAX_W_MM, VISION_GEO_CUBE_MIN_AR,
+     VISION_GEO_CUBE_MAX_AR},
+    {VISION_GEO_ORANGE_MIN_W_MM, VISION_GEO_ORANGE_MAX_W_MM, VISION_GEO_ORANGE_MIN_AR,
+     VISION_GEO_ORANGE_MAX_AR},
+    {VISION_GEO_PYRAMID_MIN_W_MM, VISION_GEO_PYRAMID_MAX_W_MM, VISION_GEO_PYRAMID_MIN_AR,
+     VISION_GEO_PYRAMID_MAX_AR},
 };
 
 static const vision_pose_calib_t *get_pose_calib(servo_gimbal_pose_t gimbal_pose)
@@ -106,6 +108,41 @@ static uint16_t clamp_u16(float value, uint16_t max_val)
         return max_val;
     }
     return (uint16_t)rounded;
+}
+
+static float clamp_f(float value, float low, float high)
+{
+    if (value < low)
+    {
+        return low;
+    }
+    if (value > high)
+    {
+        return high;
+    }
+    return value;
+}
+
+static bool compute_pixel_bearing_deg(float u_px, float v_px, float *out_deg)
+{
+    float xn = 0.0f;
+    float yn = 0.0f;
+    if (!undistort_to_normalized(u_px, v_px, &xn, &yn))
+    {
+        return false;
+    }
+    /* 像素向右为正，车体方位角向左为正，故水平去畸变方位角取 -atan2(x_n, 1)。 */
+    *out_deg = -atan2f(xn, 1.0f) * VISION_RAD_TO_DEG;
+    return isfinite(*out_deg);
+}
+
+bool vision_geo_is_settling(const servo_status_t *servo, uint32_t now_ms)
+{
+    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF)
+    {
+        return false;
+    }
+    return (uint32_t)(now_ms - servo->gimbal_changed_ms) < VISION_GIMBAL_SETTLE_MS;
 }
 
 vision_geo_status_t vision_geo_project_pixel(servo_gimbal_pose_t gimbal_pose, uint16_t img_w,
@@ -194,7 +231,8 @@ vision_geo_status_t vision_geo_project_target(servo_gimbal_pose_t gimbal_pose, u
         return out->status;
     }
 
-    if (left <= (int32_t)VISION_GEO_BORDER_MARGIN_PX ||
+    if (target->w == 0U || target->h == 0U ||
+        left <= (int32_t)VISION_GEO_BORDER_MARGIN_PX ||
         right >= (int32_t)img_w - (int32_t)VISION_GEO_BORDER_MARGIN_PX ||
         bottom >= (int32_t)img_h - (int32_t)VISION_GEO_BORDER_MARGIN_PX)
     {
@@ -209,80 +247,375 @@ vision_geo_status_t vision_geo_project_target(servo_gimbal_pose_t gimbal_pose, u
         return st;
     }
 
-    const float delta_mm =
-        (target->class_id < VISION_CLASS_COUNT) ? class_delta_mm[target->class_id] : 0.0f;
-    if (delta_mm != 0.0f)
+    if (is_object_class(target->class_id))
     {
-        const float dx = out->x_mm - calib->cam_x_mm;
-        const float dy = out->y_mm - calib->cam_y_mm;
-        const float dist = sqrtf(dx * dx + dy * dy);
-        if (dist > 1.0f)
+        /* 对底边左右角分别地面投影，得到跨距离/双档位的真实物理接地宽度，拦截双块合并宽框。 */
+        vision_geo_point_t pt_left;
+        vision_geo_point_t pt_right;
+        const float u_left = (float)target->cx - 0.5f * (float)target->w;
+        const float u_right = (float)target->cx + 0.5f * (float)target->w;
+        const vision_geo_status_t st_l =
+            vision_geo_project_pixel(gimbal_pose, img_w, img_h, u_left, v_px, &pt_left);
+        const vision_geo_status_t st_r =
+            vision_geo_project_pixel(gimbal_pose, img_w, img_h, u_right, v_px, &pt_right);
+        if (!vision_geo_is_valid(st_l) || !vision_geo_is_valid(st_r))
         {
-            out->x_mm += (dx / dist) * delta_mm;
-            out->y_mm += (dy / dist) * delta_mm;
-            out->range_mm = sqrtf(out->x_mm * out->x_mm + out->y_mm * out->y_mm);
-            out->bearing_deg = atan2f(out->y_mm, out->x_mm) * VISION_RAD_TO_DEG;
-            out->status = (out->x_mm <= VISION_GEO_FINE_MAX_X_MM) ? VISION_GEO_OK_FINE
-                                                                  : VISION_GEO_OK_COARSE;
+            out->status = VISION_GEO_ERR_MERGED_BOX;
+            return out->status;
+        }
+        const float dx = pt_right.x_mm - pt_left.x_mm;
+        const float dy = pt_right.y_mm - pt_left.y_mm;
+        const float gw_mm = sqrtf(dx * dx + dy * dy);
+        const float ar = (float)target->w / (float)target->h;
+        const vision_box_limits_t *lim = &object_box_limits[target->class_id];
+        out->ground_width_mm = gw_mm;
+        if (!isfinite(gw_mm) || gw_mm < lim->min_w_mm || gw_mm > lim->max_w_mm ||
+            ar < lim->min_ar || ar > lim->max_ar)
+        {
+            out->status = VISION_GEO_ERR_MERGED_BOX;
+            return out->status;
         }
     }
     return out->status;
 }
 
-bool vision_geo_select_primary(const vision_snapshot_t *snap, servo_gimbal_pose_t gimbal_pose,
-                               vision_geo_primary_t *out)
+bool vision_geo_select_primary(const vision_snapshot_t *snap, const servo_status_t *servo,
+                               uint32_t now_ms, uint8_t allowed_class_mask,
+                               uint16_t min_score_permille, vision_geo_primary_t *out)
 {
     if (out == NULL)
     {
         return false;
     }
     memset(out, 0, sizeof(*out));
+    out->geo.status = VISION_GEO_ERR_NOT_CALIBRATED;
 
+    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF)
+    {
+        return false;
+    }
+    if (vision_geo_is_settling(servo, now_ms))
+    {
+        out->geo.status = VISION_GEO_ERR_SETTLING;
+        return false;
+    }
     if (snap == NULL || snap->link_state != VISION_LINK_OK_TARGETS ||
         snap->detection.target_count == 0U)
     {
         return false;
     }
 
-    int best_rank = -1;
+    const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
+                              ? snap->detection.target_count
+                              : (uint8_t)VISION_MAX_TARGETS;
+
+    bool found_valid = false;
+    float best_cost = 0.0f;
     uint8_t best_idx = 0U;
     vision_geo_point_t best_geo;
     memset(&best_geo, 0, sizeof(best_geo));
 
-    const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
-                              ? snap->detection.target_count
-                              : (uint8_t)VISION_MAX_TARGETS;
+    bool found_rejected = false;
+    uint8_t rej_idx = 0U;
+    vision_geo_point_t rej_geo;
+    memset(&rej_geo, 0, sizeof(rej_geo));
+
     for (uint8_t i = 0U; i < count; i++)
     {
         const vision_target_t *t = &snap->detection.targets[i];
+        if (t->class_id >= VISION_CLASS_COUNT)
+        {
+            continue;
+        }
+        if ((allowed_class_mask & (uint8_t)(1U << t->class_id)) == 0U)
+        {
+            continue;
+        }
+        if (t->score_permille < min_score_permille)
+        {
+            continue;
+        }
+
         vision_geo_point_t geo;
         const vision_geo_status_t st = vision_geo_project_target(
-            gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &geo);
-        const bool obj = is_object_class(t->class_id);
-        const bool valid = vision_geo_is_valid(st);
-        const int rank = (obj ? 2 : 0) + (valid ? 1 : 0);
-        if (rank > best_rank)
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &geo);
+        if (vision_geo_is_valid(st))
         {
-            best_rank = rank;
-            best_idx = i;
-            best_geo = geo;
-            if (rank == 3)
+            const float cost = geo.range_mm + VISION_GEO_COST_Y_WEIGHT * fabsf(geo.y_mm);
+            if (!found_valid || cost < best_cost)
             {
-                break;
+                found_valid = true;
+                best_cost = cost;
+                best_idx = i;
+                best_geo = geo;
+            }
+        }
+        else if (!found_rejected)
+        {
+            found_rejected = true;
+            rej_idx = i;
+            rej_geo = geo;
+        }
+    }
+
+    if (found_valid)
+    {
+        out->has_target = true;
+        out->target_index = best_idx;
+        out->target = snap->detection.targets[best_idx];
+        out->geo = best_geo;
+        return true;
+    }
+
+    if (found_rejected)
+    {
+        out->has_rejected = true;
+        out->target_index = rej_idx;
+        out->target = snap->detection.targets[rej_idx];
+        out->geo = rej_geo;
+    }
+    return false;
+}
+
+void vision_geo_eval_base_nav(const vision_snapshot_t *snap, const servo_status_t *servo,
+                              uint32_t now_ms, bool team_is_red, uint16_t min_score_permille,
+                              vision_base_nav_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->stage = VISION_BASE_STAGE_NONE;
+    out->divider_geo_status = VISION_GEO_ERR_NOT_CALIBRATED;
+
+    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF)
+    {
+        return;
+    }
+    if (vision_geo_is_settling(servo, now_ms))
+    {
+        out->settling = true;
+        out->divider_geo_status = VISION_GEO_ERR_SETTLING;
+        return;
+    }
+    if (snap == NULL || snap->link_state != VISION_LINK_OK_TARGETS ||
+        snap->detection.target_count == 0U ||
+        snap->detection.img_w != VISION_CALIB_IMG_W ||
+        snap->detection.img_h != VISION_CALIB_IMG_H)
+    {
+        return;
+    }
+
+    const uint8_t own_cls = team_is_red ? VISION_CLASS_RED_BASE : VISION_CLASS_BLUE_BASE;
+    const uint8_t opp_cls = team_is_red ? VISION_CLASS_BLUE_BASE : VISION_CLASS_RED_BASE;
+    const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
+                              ? snap->detection.target_count
+                              : (uint8_t)VISION_MAX_TARGETS;
+
+    const vision_target_t *own_best = NULL;
+    uint32_t own_area = 0U;
+    const vision_target_t *opp_best = NULL;
+    uint32_t opp_area = 0U;
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (t->score_permille < min_score_permille || t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        const uint32_t area = (uint32_t)t->w * (uint32_t)t->h;
+        if (t->class_id == own_cls && area > own_area)
+        {
+            own_area = area;
+            own_best = t;
+        }
+        else if (t->class_id == opp_cls && area > opp_area)
+        {
+            opp_area = area;
+            opp_best = t;
+        }
+    }
+
+    if (opp_best != NULL)
+    {
+        float opp_deg = 0.0f;
+        if (compute_pixel_bearing_deg((float)opp_best->cx, (float)opp_best->cy, &opp_deg))
+        {
+            out->opp_base_seen = true;
+            out->opp_base_bearing_deg = opp_deg;
+            const int32_t opp_top = (int32_t)opp_best->cy - (int32_t)(opp_best->h / 2U);
+            const int32_t opp_bot = opp_top + (int32_t)opp_best->h;
+            if (opp_bot >= (int32_t)snap->detection.img_h - (int32_t)VISION_GEO_BORDER_MARGIN_PX)
+            {
+                out->opp_base_bottom_clipped = true;
+            }
+            else
+            {
+                vision_geo_point_t opp_pt;
+                const vision_geo_status_t st = vision_geo_project_pixel(
+                    servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
+                    (float)opp_best->cx, (float)opp_bot, &opp_pt);
+                if (vision_geo_is_valid(st))
+                {
+                    out->opp_base_dist_valid = true;
+                    out->opp_base_bottom_x_mm = opp_pt.x_mm;
+                }
             }
         }
     }
 
-    if (best_rank < 0)
+    if (own_best == NULL)
+    {
+        return;
+    }
+
+    float own_deg = 0.0f;
+    if (!compute_pixel_bearing_deg((float)own_best->cx, (float)own_best->cy, &own_deg))
+    {
+        return;
+    }
+
+    const int32_t base_l = (int32_t)own_best->cx - (int32_t)(own_best->w / 2U);
+    const int32_t base_r = base_l + (int32_t)own_best->w;
+    const int32_t base_t = (int32_t)own_best->cy - (int32_t)(own_best->h / 2U);
+    const int32_t base_b = base_t + (int32_t)own_best->h;
+
+    out->own_base_seen = true;
+    out->own_base_bearing_deg = own_deg;
+    out->own_base_lr_clipped =
+        (base_l <= (int32_t)VISION_GEO_BORDER_MARGIN_PX) ||
+        (base_r >= (int32_t)snap->detection.img_w - (int32_t)VISION_GEO_BORDER_MARGIN_PX);
+    out->stage = VISION_BASE_STAGE_COARSE_DIR;
+
+    /* 仅认落在本方颜色基地框内的贴地 base_divider，防认错对方基地隔板。 */
+    const vision_target_t *div_best = NULL;
+    uint16_t div_best_score = 0U;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (t->class_id != VISION_CLASS_BASE_DIVIDER || t->score_permille < min_score_permille ||
+            t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        const int32_t div_u = (int32_t)t->cx;
+        const int32_t div_v_mid = (int32_t)t->cy;
+        const int32_t div_v_bot = div_v_mid - (int32_t)(t->h / 2U) + (int32_t)t->h;
+        const bool in_x = (div_u >= base_l) && (div_u <= base_r);
+        const bool in_y = ((div_v_mid >= base_t) && (div_v_mid <= base_b)) ||
+                          ((div_v_bot >= base_t) && (div_v_bot <= base_b));
+        if (in_x && in_y && t->score_permille >= div_best_score)
+        {
+            div_best_score = t->score_permille;
+            div_best = t;
+        }
+    }
+
+    if (div_best == NULL)
+    {
+        return;
+    }
+
+    out->divider_seen = true;
+    if (!out->own_base_lr_clipped && own_best->w > 0U)
+    {
+        const float rel = ((float)div_best->cx - (float)base_l) / (float)own_best->w;
+        out->divider_rel_pos = clamp_f(rel, 0.0f, 1.0f);
+        out->divider_rel_valid = true;
+    }
+
+    vision_geo_point_t div_pt;
+    const vision_geo_status_t div_st = vision_geo_project_target(
+        servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, div_best, &div_pt);
+    out->divider_geo_status = div_st;
+    if (vision_geo_is_valid(div_st))
+    {
+        out->stage = VISION_BASE_STAGE_DIVIDER_GUIDED;
+        out->divider_x_mm = div_pt.x_mm;
+        out->divider_y_mm = div_pt.y_mm;
+        out->divider_bearing_deg = div_pt.bearing_deg;
+    }
+}
+
+bool vision_geo_calc_base_slot_target(const vision_base_nav_t *nav, vision_base_side_t side,
+                                      float y_offset_mm, float *out_x_mm, float *out_y_mm)
+{
+    if (nav == NULL || out_x_mm == NULL || out_y_mm == NULL ||
+        nav->stage != VISION_BASE_STAGE_DIVIDER_GUIDED ||
+        !vision_geo_is_valid(nav->divider_geo_status) ||
+        !isfinite(y_offset_mm) || y_offset_mm < 0.0f)
+    {
+        return false;
+    }
+    *out_x_mm = nav->divider_x_mm;
+    *out_y_mm = (side == VISION_BASE_SIDE_LEFT) ? (nav->divider_y_mm + y_offset_mm)
+                                                : (nav->divider_y_mm - y_offset_mm);
+    return true;
+}
+
+bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                    uint32_t now_ms, uint8_t hazard_class_mask,
+                                    uint16_t min_score_permille, float max_x_mm,
+                                    float half_width_y_mm, vision_geo_point_t *out_nearest)
+{
+    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF ||
+        vision_geo_is_settling(servo, now_ms) ||
+        snap == NULL || snap->link_state != VISION_LINK_OK_TARGETS ||
+        snap->detection.target_count == 0U ||
+        !isfinite(max_x_mm) || max_x_mm <= 0.0f ||
+        !isfinite(half_width_y_mm) || half_width_y_mm <= 0.0f)
     {
         return false;
     }
 
-    out->has_target = true;
-    out->target_index = best_idx;
-    out->target = snap->detection.targets[best_idx];
-    out->geo = best_geo;
-    return true;
+    const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
+                              ? snap->detection.target_count
+                              : (uint8_t)VISION_MAX_TARGETS;
+    bool found = false;
+    vision_geo_point_t nearest;
+    memset(&nearest, 0, sizeof(nearest));
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (t->class_id >= VISION_CLASS_COUNT ||
+            (hazard_class_mask & (uint8_t)(1U << t->class_id)) == 0U ||
+            t->score_permille < min_score_permille || t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+
+        const int32_t top = (int32_t)t->cy - (int32_t)(t->h / 2U);
+        const int32_t bot = top + (int32_t)t->h;
+        float v_px = (float)bot;
+        const float max_v = (snap->detection.img_h > 0U) ? (float)(snap->detection.img_h - 1U) : 0.0f;
+        if (v_px > max_v)
+        {
+            v_px = max_v;
+        }
+
+        vision_geo_point_t pt;
+        const vision_geo_status_t st = vision_geo_project_pixel(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
+            (float)t->cx, v_px, &pt);
+        if (vision_geo_is_valid(st) && pt.x_mm > 0.0f && pt.x_mm <= max_x_mm &&
+            fabsf(pt.y_mm) <= half_width_y_mm)
+        {
+            if (!found || pt.x_mm < nearest.x_mm)
+            {
+                found = true;
+                nearest = pt;
+            }
+        }
+    }
+
+    if (found && out_nearest != NULL)
+    {
+        *out_nearest = nearest;
+    }
+    return found;
 }
 
 bool vision_geo_is_valid(vision_geo_status_t status)
@@ -304,8 +637,26 @@ const char *vision_geo_status_name(vision_geo_status_t status)
         return "CLIP";
     case VISION_GEO_ERR_ABOVE_HORIZON:
         return "HORIZ";
+    case VISION_GEO_ERR_SETTLING:
+        return "SETTL";
+    case VISION_GEO_ERR_MERGED_BOX:
+        return "MERGED";
     default:
         return "ERR";
+    }
+}
+
+const char *vision_geo_base_stage_name(vision_base_stage_t stage)
+{
+    switch (stage)
+    {
+    case VISION_BASE_STAGE_COARSE_DIR:
+        return "COARSE";
+    case VISION_BASE_STAGE_DIVIDER_GUIDED:
+        return "DIVIDER";
+    case VISION_BASE_STAGE_NONE:
+    default:
+        return "NONE";
     }
 }
 

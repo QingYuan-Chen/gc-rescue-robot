@@ -14,6 +14,8 @@ static servo_gimbal_pose_t gimbal_pose;
 static servo_gripper_state_t gripper_state;
 static volatile uint16_t gimbal_pulse_us;
 static volatile uint16_t gripper_pulse_us;
+static uint32_t gimbal_changed_ms;
+static uint32_t gripper_changed_ms;
 static uint32_t frame_gimbal_us;
 static uint32_t frame_gripper_us;
 static uint8_t phase;
@@ -76,6 +78,8 @@ void servo_init(void)
     gripper_state = SERVO_GRIPPER_OFF;
     gimbal_pulse_us = 0U;
     gripper_pulse_us = 0U;
+    gimbal_changed_ms = 0U;
+    gripper_changed_ms = 0U;
     stop_timer_and_low();
 }
 
@@ -97,8 +101,13 @@ bool servo_set_gimbal(servo_gimbal_pose_t pose)
         return false;
     }
 
+    const uint32_t now_ms = HAL_GetTick();
     taskENTER_CRITICAL();
-    gimbal_pose = pose;
+    if (gimbal_pose != pose)
+    {
+        gimbal_pose = pose;
+        gimbal_changed_ms = now_ms;
+    }
     gimbal_pulse_us = pulse_us;
     sync_timer_state();
     taskEXIT_CRITICAL();
@@ -123,8 +132,13 @@ bool servo_set_gripper(servo_gripper_state_t state)
         return false;
     }
 
+    const uint32_t now_ms = HAL_GetTick();
     taskENTER_CRITICAL();
-    gripper_state = state;
+    if (gripper_state != state)
+    {
+        gripper_state = state;
+        gripper_changed_ms = now_ms;
+    }
     gripper_pulse_us = pulse_us;
     sync_timer_state();
     taskEXIT_CRITICAL();
@@ -133,9 +147,18 @@ bool servo_set_gripper(servo_gripper_state_t state)
 
 void servo_disable_all(void)
 {
+    const uint32_t now_ms = HAL_GetTick();
     taskENTER_CRITICAL();
-    gimbal_pose = SERVO_GIMBAL_OFF;
-    gripper_state = SERVO_GRIPPER_OFF;
+    if (gimbal_pose != SERVO_GIMBAL_OFF)
+    {
+        gimbal_pose = SERVO_GIMBAL_OFF;
+        gimbal_changed_ms = now_ms;
+    }
+    if (gripper_state != SERVO_GRIPPER_OFF)
+    {
+        gripper_state = SERVO_GRIPPER_OFF;
+        gripper_changed_ms = now_ms;
+    }
     gimbal_pulse_us = 0U;
     gripper_pulse_us = 0U;
     stop_timer_and_low();
@@ -153,6 +176,8 @@ void servo_get_status(servo_status_t *status)
     status->gripper_state = gripper_state;
     status->gimbal_pulse_us = gimbal_pulse_us;
     status->gripper_pulse_us = gripper_pulse_us;
+    status->gimbal_changed_ms = gimbal_changed_ms;
+    status->gripper_changed_ms = gripper_changed_ms;
     status->running = running;
     taskEXIT_CRITICAL();
 }
