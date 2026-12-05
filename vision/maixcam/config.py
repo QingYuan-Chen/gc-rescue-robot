@@ -4,11 +4,12 @@
 修改串口接口或波特率时，仅需调整本文件顶部常量，无需改动推理与协议逻辑。
 """
 
-from protocol import ALL_CLASSES_MASK, MAX_TARGETS, POSE_UNKNOWN
+from protocol import ALL_CLASSES_MASK, MAX_TARGETS, MODEL_VER_STAGE8_YOLO11N, POSE_UNKNOWN
 
 # ---------------- 模型配置 ----------------
-# 请将修正后的 stage6_yolo11n_640.mud 与 stage6_yolo11n_640.cvimodel 放在同一目录。
-MODEL_PATH = "/root/models/gc/stage6_yolo11n_640.mud"
+# 请将修正后的 stage8_yolo11n_640.mud 与 stage8_yolo11n_640.cvimodel 放在同一目录。
+MODEL_PATH = "/root/models/gc/stage8_yolo11n_640.mud"
+MODEL_VERSION = MODEL_VER_STAGE8_YOLO11N
 
 # ---------------- 串口硬件配置 ----------------
 # 支持两套板载串口预设：

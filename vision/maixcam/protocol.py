@@ -60,6 +60,7 @@ STATUS_INFER_ERR = 2
 STATUS_NOT_READY = 3
 
 MODEL_VER_STAGE6_YOLO11N = 6
+MODEL_VER_STAGE8_YOLO11N = 8
 CALIB_VER_NONE = 0
 
 ACK_OK = 0
@@ -68,7 +69,7 @@ ACK_INVALID_ARG = 1
 OPT_FLAG_HUD_UPDATE = 0x01
 OPT_FLAG_HUD_ENABLE = 0x02
 
-# 与 stage6_yolo11n_640.mud 中 labels 顺序严格一致，冻结不可随意重排。
+# 与 stage8_yolo11n_640.mud / stage6_yolo11n_640.mud 中 labels 顺序严格一致，冻结不可随意重排。
 CLASS_NAMES = (
     "green_cube",
     "blue_cube",

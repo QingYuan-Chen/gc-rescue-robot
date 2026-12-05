@@ -1,11 +1,11 @@
 # MaixCAM Pro 视觉部署程序
 
-本目录包含 **Stage 6 `YOLO11n` 七类视觉推理推流程序**与**数据集连拍采集程序**。通信协议完整定义见 [MaixCAM与STM32串口通信协议](../../docs/MaixCAM与STM32串口通信协议.md)。
+本目录包含 **Stage 8 V2 `YOLO11n` 七类视觉推理推流程序**与**数据集连拍采集程序**。通信协议完整定义见 [MaixCAM与STM32串口通信协议](../../docs/MaixCAM与STM32串口通信协议.md)。
 
-## 1. Stage 6 `YOLO11n` 视觉推流程序（`main.py`）
+## 1. Stage 8 V2 `YOLO11n` 视觉推流程序（`main.py`）
 
 ### 文件组成
-- `main.py`：加载 `stage6_yolo11n_640.mud` 在 `640×480` 原图实时推理，按 v1 二进制协议逐帧向 STM32 发送目标类别、置信度与像素坐标 `(cx, cy, w, h)`（单帧上限 `24` 个目标，零目标帧持续发送），支持屏幕 HUD 实时显示与长按 USER 键 3 秒退出。
+- `main.py`：加载 `stage8_yolo11n_640.mud` 在 `640×480` 原图实时推理，按 v1 二进制协议逐帧向 STM32 发送目标类别、置信度与像素坐标 `(cx, cy, w, h)`（单帧上限 `24` 个目标，零目标帧持续发送，`model_ver=8`），支持屏幕 HUD 实时显示与长按 USER 键 3 秒退出。
 - `protocol.py`：纯标准库二进制帧编解码与 CRC-16/CCITT-FALSE 流式解析器（与 STM32 端 `App/protocol/vision_protocol.c` 比特级一致）。
 - `config.py`：单点配置（模型路径、串口预设 `uart1`/`uart0`、波特率、置信度与目标上限）。
 
@@ -14,8 +14,8 @@
 
 ```text
 /root/models/gc/
-  stage6_yolo11n_640.mud
-  stage6_yolo11n_640.cvimodel
+  stage8_yolo11n_640.mud
+  stage8_yolo11n_640.cvimodel
 
 /root/gc_vision/
   main.py

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""MaixCAM Pro Stage 6 YOLO11n 视觉推理与 STM32 串口推流主程序。
+"""MaixCAM Pro Stage 8 V2 YOLO11n 视觉推理与 STM32 串口推流主程序。
 
 功能：
-1. 加载 Stage 6 七类 YOLO11n (.cvimodel / .mud) 在 640x480 原图上实时检测；
+1. 加载 Stage 8 V2 七类 YOLO11n (.cvimodel / .mud) 在 640x480 原图上实时检测；
 2. 每帧按 v1 二进制协议打包全部可见目标（上限 24 个，零目标帧亦持续发送）经 UART 发给 STM32；
 3. 周期发送 MSG_HELLO 心跳，非阻塞接收 STM32 下发的 MSG_SET_CONFIG（姿态/类别掩码/置信度/HUD）并回 ACK；
 4. 屏幕实时叠加 7 类彩色框、中心像素坐标与 FPS / 推理延迟 / 帧序号状态栏；
@@ -25,7 +25,6 @@ from protocol import (
     FLAG_NONE,
     FLAG_TRUNCATED,
     MAX_TARGETS,
-    MODEL_VER_STAGE6_YOLO11N,
     MSG_SET_CONFIG,
     OPT_FLAG_HUD_ENABLE,
     OPT_FLAG_HUD_UPDATE,
@@ -184,7 +183,7 @@ class VisionNode:
             session_id=self._session_id,
             seq=self._next_seq(),
             hello=HelloPayload(
-                model_ver=MODEL_VER_STAGE6_YOLO11N,
+                model_ver=config.MODEL_VERSION,
                 num_classes=CLASS_COUNT,
                 max_targets=MAX_TARGETS,
                 img_w=config.FRAME_WIDTH,
@@ -291,7 +290,7 @@ class VisionNode:
 
         trunc_mark = "!" if truncated else ""
         bar = (
-            f"YOLO11n {self._fps:4.1f}fps {age_ms}ms "
+            f"Y11n-v2 {self._fps:4.1f}fps {age_ms}ms "
             f"N={len(targets)}{trunc_mark} #{seq} "
             f"{POSE_NAMES.get(self._pose_id, '?')} {config.UART_PROFILE}"
         )
@@ -327,7 +326,7 @@ class VisionNode:
                             age_ms=0,
                             img_w=config.FRAME_WIDTH,
                             img_h=config.FRAME_HEIGHT,
-                            model_ver=MODEL_VER_STAGE6_YOLO11N,
+                            model_ver=config.MODEL_VERSION,
                             pose_id=self._pose_id,
                             status=self._fault_status,
                             targets=[],
@@ -348,7 +347,7 @@ class VisionNode:
                             age_ms=0,
                             img_w=config.FRAME_WIDTH,
                             img_h=config.FRAME_HEIGHT,
-                            model_ver=MODEL_VER_STAGE6_YOLO11N,
+                            model_ver=config.MODEL_VERSION,
                             pose_id=self._pose_id,
                             status=STATUS_CAMERA_ERR,
                             targets=[],
@@ -375,7 +374,7 @@ class VisionNode:
                         age_ms=age_ms,
                         img_w=img_w,
                         img_h=img_h,
-                        model_ver=MODEL_VER_STAGE6_YOLO11N,
+                        model_ver=config.MODEL_VERSION,
                         pose_id=self._pose_id,
                         status=STATUS_OK,
                         targets=targets,
