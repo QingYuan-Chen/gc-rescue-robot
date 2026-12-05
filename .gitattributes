@@ -16,6 +16,7 @@
 /firmware/stm32/CMakePresets.json text eol=lf
 /firmware/stm32/App/** text eol=lf
 /vision/** text eol=lf
+/vision/**/*.pdf binary
 /vision/**/*.png binary
 /vision/**/*.pt binary
 /vision/**/*.onnx binary
