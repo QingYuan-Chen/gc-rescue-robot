@@ -38,8 +38,8 @@
 #define MISSION_GRIPPER_OPEN_MS 250U
 #define MISSION_GRIPPER_CLOSE_MS 350U
 
-/* P1 开爪预检与短距进爪几何门限（mm / 帧数 / ms）。 */
-#define MISSION_CAPTURE_X_TARGET_MM 130.0f
+/* P1 开爪预检与短距进爪几何门限（mm / 帧数 / ms，M3 已实车验收固化）。 */
+#define MISSION_CAPTURE_X_TARGET_MM 100.0f
 #define MISSION_CAPTURE_X_MIN_MM 85.0f
 #define MISSION_CAPTURE_X_MAX_MM 300.0f
 #define MISSION_CAPTURE_Y_TOL_MM 40.0f
@@ -55,9 +55,9 @@
 #define MISSION_CAPTURE_COMPANION_HALF_Y_MM 55.0f
 #define MISSION_CAPTURE_REJECT_BACK_MM 180.0f
 
-/* P1 闭爪后椭圆环内复检空间窗口（mm）。 */
+/* P1 闭爪后椭圆环内复检空间窗口（mm，M3 已实车验收固化）。 */
 #define MISSION_CAPTURE_RING_X_MIN_MM 75.0f
-#define MISSION_CAPTURE_RING_X_MAX_MM 205.0f
-#define MISSION_CAPTURE_RING_Y_MAX_MM 75.0f
+#define MISSION_CAPTURE_RING_X_MAX_MM 185.0f
+#define MISSION_CAPTURE_RING_Y_MAX_MM 60.0f
 
 #endif
