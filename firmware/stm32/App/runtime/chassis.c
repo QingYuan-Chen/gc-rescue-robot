@@ -294,6 +294,20 @@ void chassis_stop(void)
     taskEXIT_CRITICAL();
 }
 
+void chassis_brake_stop(void)
+{
+    taskENTER_CRITICAL();
+    if (status.mode != CHASSIS_IDLE)
+    {
+        finish_brake(4U);
+    }
+    else
+    {
+        wheel_io_brake_stop();
+    }
+    taskEXIT_CRITICAL();
+}
+
 void chassis_step(uint32_t now_ms)
 {
     if (status.mode == CHASSIS_IDLE) { return; }

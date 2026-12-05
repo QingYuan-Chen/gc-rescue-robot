@@ -235,6 +235,21 @@ int main(void)
     }
     assert(braked && status.mode == CHASSIS_IDLE && status.stop_reason == 1U);
 
+    /* 放宽后的 5000 ms 超时上限 + 主动电制动急停 chassis_brake_stop() 验证。 */
+    tick = 60000U;
+    braked = false;
+    assert(chassis_start_straight(500.0f, 4500U, 1200.0f));
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_STRAIGHT && status.remaining_ms == 4500U);
+    chassis_brake_stop();
+    chassis_get_status(&status);
+    assert(braked && !claimed && status.mode == CHASSIS_IDLE && status.stop_reason == 4U);
+
+    /* 空闲态调用 chassis_brake_stop() 也应安全触发底层电制动而不改写模式。 */
+    braked = false;
+    chassis_brake_stop();
+    assert(braked);
+
     assert(critical == 0U);
     puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");
     return 0;

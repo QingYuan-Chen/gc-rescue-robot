@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.20)
+project(mission_check C)
+enable_testing()
+
+set(app_dir ../../firmware/stm32/App)
+set(stubs_dir ../chassis/stubs)
+
+add_executable(motion_history_check
+    test_motion_history.c
+    ${app_dir}/runtime/motion_history.c)
+target_include_directories(motion_history_check PRIVATE ${stubs_dir} ${app_dir})
+target_compile_features(motion_history_check PRIVATE c_std_11)
+target_compile_options(motion_history_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
+target_link_libraries(motion_history_check PRIVATE m)
+add_test(NAME motion_history_check COMMAND motion_history_check)
+
+add_executable(approach_p0_check
+    test_approach_p0.c
+    ${app_dir}/mission/approach_p0.c
+    ${app_dir}/debug/approach_commands.c
+    ${app_dir}/runtime/motion_history.c
+    ${app_dir}/runtime/chassis.c
+    ${app_dir}/control/chassis_kinematics.c
+    ${app_dir}/control/heading_control.c
+    ${app_dir}/perception/vision_geo.c
+    ${app_dir}/perception/vision_obs.c
+    ${app_dir}/protocol/vision_protocol.c)
+target_include_directories(approach_p0_check PRIVATE ${stubs_dir} ${app_dir})
+target_compile_features(approach_p0_check PRIVATE c_std_11)
+target_compile_definitions(approach_p0_check PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(approach_p0_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
+target_link_libraries(approach_p0_check PRIVATE m)
+add_test(NAME approach_p0_check COMMAND approach_p0_check)

@@ -1,0 +1,727 @@
+#include "bsp/servo.h"
+#include "config/chassis_config.h"
+#include "config/mission_config.h"
+#include "config/vision_calib_config.h"
+#include "config/wheel_config.h"
+#include "debug/approach_commands.h"
+#include "mission/approach_p0.h"
+#include "perception/vision_geo.h"
+#include "perception/vision_obs.h"
+#include "runtime/chassis.h"
+#include "runtime/heading.h"
+#include "runtime/mode_ui.h"
+#include "runtime/motion_history.h"
+#include "runtime/wheel_io.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define SIM_PI 3.14159265358979323846
+#define SIM_RAD_TO_DEG (180.0 / SIM_PI)
+
+/* ======================== 仿真桩与闭环运动学模型 ======================== */
+
+static uint32_t sim_ms;
+static unsigned critical;
+static robot_mode_t sim_mode = ROBOT_MODE_RED;
+static servo_status_t sim_servo;
+static heading_status_t sim_heading;
+static wheel_io_status_t sim_wheel;
+
+static bool sim_chassis_claimed;
+static float sim_cmd_rpm[2];
+static float sim_act_rpm[2];
+static bool sim_braking;
+static uint32_t sim_brake_quiet_ms;
+static unsigned sim_brake_stop_count;
+static unsigned sim_chassis_set_count;
+
+/* 机器人真实世界位姿（mm / rad）。 */
+static double sim_x_mm;
+static double sim_y_mm;
+static double sim_yaw_rad;
+static double sim_enc_left;
+static double sim_enc_right;
+static uint16_t sim_seq;
+
+void test_enter(void) { critical++; }
+void test_exit(void) { assert(critical != 0U); critical--; }
+uint32_t HAL_GetTick(void) { return sim_ms; }
+uint32_t osKernelGetTickCount(void) { return sim_ms; }
+
+robot_mode_t mode_ui_get_mode(void) { return sim_mode; }
+
+void servo_get_status(servo_status_t *status) { *status = sim_servo; }
+bool servo_set_gimbal(servo_gimbal_pose_t pose)
+{
+    if (pose != sim_servo.gimbal_pose)
+    {
+        sim_servo.gimbal_pose = pose;
+        sim_servo.gimbal_changed_ms = sim_ms;
+        sim_servo.gimbal_pulse_us =
+            (pose == SERVO_GIMBAL_SEARCH) ? SERVO_GIMBAL_SEARCH_US : SERVO_GIMBAL_OVERLOOK_US;
+        sim_servo.running = true;
+    }
+    return true;
+}
+
+void heading_get_status(heading_status_t *status) { *status = sim_heading; }
+bool heading_valid(void) { return sim_heading.valid; }
+
+bool wheel_io_chassis_set(float left_rpm, float right_rpm)
+{
+    if (sim_braking)
+    {
+        return false;
+    }
+    sim_chassis_claimed = true;
+    sim_cmd_rpm[0] = left_rpm;
+    sim_cmd_rpm[1] = right_rpm;
+    sim_chassis_set_count++;
+    if (left_rpm != 0.0f || right_rpm != 0.0f)
+    {
+        sim_wheel.stopped = false;
+        sim_wheel.motor.phase_left = MOTOR_RUNNING;
+        sim_wheel.motor.phase_right = MOTOR_RUNNING;
+    }
+    return true;
+}
+
+bool wheel_io_chassis_claimed(void) { return sim_chassis_claimed; }
+
+void wheel_io_stop(void)
+{
+    sim_chassis_claimed = false;
+    sim_cmd_rpm[0] = 0.0f;
+    sim_cmd_rpm[1] = 0.0f;
+    sim_wheel.stop_pending = true;
+}
+
+void wheel_io_brake_stop(void)
+{
+    sim_chassis_claimed = false;
+    sim_cmd_rpm[0] = 0.0f;
+    sim_cmd_rpm[1] = 0.0f;
+    sim_braking = true;
+    sim_brake_quiet_ms = 0U;
+    sim_brake_stop_count++;
+    sim_wheel.stopped = false;
+    sim_wheel.session_claimed = true;
+    sim_wheel.motor.phase_left = MOTOR_RUNNING;
+    sim_wheel.motor.phase_right = MOTOR_RUNNING;
+}
+
+bool wheel_io_is_stopped(void) { return sim_wheel.stopped; }
+void wheel_io_get_status(wheel_io_status_t *status) { *status = sim_wheel; }
+
+/* 10 ms 仿真车轮与车体运动学推进。 */
+static void sim_advance_plant_10ms(void)
+{
+    const float dt = 0.01f;
+    const float max_drpm = 250.0f * dt; /* 贴合实车 250 RPM/s 速度环斜坡 */
+    const float brake_drpm = 900.0f * dt;
+
+    sim_wheel.stop_pending = false;
+
+    for (unsigned i = 0U; i < 2U; i++)
+    {
+        if (sim_braking)
+        {
+            if (fabsf(sim_act_rpm[i]) <= brake_drpm) { sim_act_rpm[i] = 0.0f; }
+            else { sim_act_rpm[i] += (sim_act_rpm[i] > 0.0f) ? -brake_drpm : brake_drpm; }
+        }
+        else if (sim_chassis_claimed)
+        {
+            float diff = sim_cmd_rpm[i] - sim_act_rpm[i];
+            if (diff > max_drpm) { diff = max_drpm; }
+            if (diff < -max_drpm) { diff = -max_drpm; }
+            sim_act_rpm[i] += diff;
+        }
+        else
+        {
+            if (fabsf(sim_act_rpm[i]) <= max_drpm) { sim_act_rpm[i] = 0.0f; }
+            else { sim_act_rpm[i] += (sim_act_rpm[i] > 0.0f) ? -max_drpm : max_drpm; }
+        }
+        sim_wheel.speed[i].effective_rpm = sim_act_rpm[i];
+        sim_wheel.speed[i].feedback_rpm = sim_act_rpm[i];
+    }
+
+    const double mm_per_rpm = SIM_PI * (double)CHASSIS_WHEEL_DIAMETER_MM / 60.0;
+    const double cpm = (double)WHEEL_ENCODER_COUNTS_PER_REV /
+                       (SIM_PI * (double)CHASSIS_WHEEL_DIAMETER_MM);
+    const double v_l = (double)sim_act_rpm[0] * mm_per_rpm;
+    const double v_r = (double)sim_act_rpm[1] * mm_per_rpm;
+    const double d_l = v_l * (double)dt;
+    const double d_r = v_r * (double)dt;
+    const double ds = 0.5 * (d_l + d_r);
+    const double d_yaw = (d_r - d_l) / (double)CHASSIS_TRACK_WIDTH_MM;
+
+    const double yaw_mid = sim_yaw_rad + 0.5 * d_yaw;
+    sim_x_mm += ds * cos(yaw_mid);
+    sim_y_mm += ds * sin(yaw_mid);
+    sim_yaw_rad += d_yaw;
+
+    const int64_t prev_l = sim_wheel.encoder.total_left;
+    const int64_t prev_r = sim_wheel.encoder.total_right;
+    sim_enc_left += d_l * cpm;
+    sim_enc_right += d_r * cpm;
+    sim_wheel.encoder.total_left = (int64_t)llround(sim_enc_left);
+    sim_wheel.encoder.total_right = (int64_t)llround(sim_enc_right);
+    sim_wheel.encoder.delta_left = (int32_t)(sim_wheel.encoder.total_left - prev_l);
+    sim_wheel.encoder.delta_right = (int32_t)(sim_wheel.encoder.total_right - prev_r);
+
+    sim_heading.yaw_rad = (float)sim_yaw_rad;
+    sim_heading.yaw_rate_rad_s = (float)(d_yaw / (double)dt);
+    sim_heading.valid = true;
+    sim_heading.fresh = true;
+
+    if (sim_braking)
+    {
+        if (fabsf(sim_act_rpm[0]) < 0.5f && fabsf(sim_act_rpm[1]) < 0.5f)
+        {
+            sim_brake_quiet_ms += 10U;
+            if (sim_brake_quiet_ms >= 100U)
+            {
+                sim_braking = false;
+                sim_wheel.session_claimed = false;
+                sim_wheel.motor.phase_left = MOTOR_OFF;
+                sim_wheel.motor.phase_right = MOTOR_OFF;
+                sim_wheel.stopped = true;
+            }
+        }
+        else
+        {
+            sim_brake_quiet_ms = 0U;
+        }
+    }
+    else if (!sim_chassis_claimed && fabsf(sim_act_rpm[0]) < 0.5f && fabsf(sim_act_rpm[1]) < 0.5f)
+    {
+        sim_wheel.motor.phase_left = MOTOR_OFF;
+        sim_wheel.motor.phase_right = MOTOR_OFF;
+        sim_wheel.stopped = true;
+    }
+}
+
+/* 将 P0 车体地面点 (x_body, y_body) 逆投影为带真实 Brown-Conrady 畸变的像素坐标 (u, v)。 */
+static bool project_ground_to_p0_pixel(float x_mm, float y_mm, float *u_out, float *v_out)
+{
+    const double h[3][3] = {
+        {VISION_CALIB_H_P0_00, VISION_CALIB_H_P0_01, VISION_CALIB_H_P0_02},
+        {VISION_CALIB_H_P0_10, VISION_CALIB_H_P0_11, VISION_CALIB_H_P0_12},
+        {VISION_CALIB_H_P0_20, VISION_CALIB_H_P0_21, VISION_CALIB_H_P0_22}
+    };
+    const double det =
+        h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1]) -
+        h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0]) +
+        h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
+    if (fabs(det) < 1e-12) { return false; }
+
+    const double inv[3][3] = {
+        {(h[1][1] * h[2][2] - h[1][2] * h[2][1]) / det,
+         (h[0][2] * h[2][1] - h[0][1] * h[2][2]) / det,
+         (h[0][1] * h[1][2] - h[0][2] * h[1][1]) / det},
+        {(h[1][2] * h[2][0] - h[1][0] * h[2][2]) / det,
+         (h[0][0] * h[2][2] - h[0][2] * h[2][0]) / det,
+         (h[0][2] * h[1][0] - h[0][0] * h[1][2]) / det},
+        {(h[1][0] * h[2][1] - h[1][1] * h[2][0]) / det,
+         (h[0][1] * h[2][0] - h[0][0] * h[2][1]) / det,
+         (h[0][0] * h[1][1] - h[0][1] * h[1][0]) / det}
+    };
+
+    const double s = inv[2][0] * x_mm + inv[2][1] * y_mm + inv[2][2];
+    if (fabs(s) < 1e-9) { return false; }
+    const double xn = (inv[0][0] * x_mm + inv[0][1] * y_mm + inv[0][2]) / s;
+    const double yn = (inv[1][0] * x_mm + inv[1][1] * y_mm + inv[1][2]) / s;
+
+    const double r2 = xn * xn + yn * yn;
+    const double radial = 1.0 + (double)VISION_CALIB_K1 * r2 + (double)VISION_CALIB_K2 * r2 * r2;
+    const double xd = xn * radial + 2.0 * (double)VISION_CALIB_P1 * xn * yn +
+                      (double)VISION_CALIB_P2 * (r2 + 2.0 * xn * xn);
+    const double yd = yn * radial + (double)VISION_CALIB_P1 * (r2 + 2.0 * yn * yn) +
+                      2.0 * (double)VISION_CALIB_P2 * xn * yn;
+
+    *u_out = (float)(xd * (double)VISION_CALIB_FX + (double)VISION_CALIB_CX);
+    *v_out = (float)(yd * (double)VISION_CALIB_FY + (double)VISION_CALIB_CY);
+    return true;
+}
+
+/* 由车体地面坐标构造物理宽度 40 mm、宽高比约 1.0 的逼真目标框。 */
+static bool make_cube_target_body(uint8_t class_id, float x_body, float y_body,
+                                  vision_target_t *out)
+{
+    float u_c = 0.0f, v_c = 0.0f, u_l = 0.0f, v_l = 0.0f, u_r = 0.0f, v_r = 0.0f;
+    if (!project_ground_to_p0_pixel(x_body, y_body, &u_c, &v_c) ||
+        !project_ground_to_p0_pixel(x_body, y_body + 20.0f, &u_l, &v_l) ||
+        !project_ground_to_p0_pixel(x_body, y_body - 20.0f, &u_r, &v_r))
+    {
+        return false;
+    }
+    const float w_f = fabsf(u_r - u_l);
+    if (w_f < 10.0f || u_c - 0.5f * w_f < 2.0f || u_c + 0.5f * w_f > 637.0f ||
+        v_c < 20.0f || v_c > 477.0f)
+    {
+        return false;
+    }
+    const uint16_t w = (uint16_t)lroundf(w_f);
+    const uint16_t h = w;
+    const float cy_f = v_c - 0.5f * (float)h;
+    if (cy_f - 0.5f * (float)h < 2.0f)
+    {
+        return false;
+    }
+    *out = (vision_target_t){
+        .class_id = class_id,
+        .track_id = 1U,
+        .score_permille = 920U,
+        .cx = (uint16_t)lroundf(u_c),
+        .cy = (uint16_t)lroundf(cy_f),
+        .w = w,
+        .h = h
+    };
+    return true;
+}
+
+static bool make_cube_target_world(uint8_t class_id, double wx, double wy, vision_target_t *out)
+{
+    const double dx = wx - sim_x_mm;
+    const double dy = wy - sim_y_mm;
+    const float xb = (float)(dx * cos(sim_yaw_rad) + dy * sin(sim_yaw_rad));
+    const float yb = (float)(-dx * sin(sim_yaw_rad) + dy * cos(sim_yaw_rad));
+    if (xb < 210.0f) { return false; }
+    return make_cube_target_body(class_id, xb, yb, out);
+}
+
+static void inject_vision_frame(const vision_target_t *targets, uint8_t count, uint16_t age_ms)
+{
+    vision_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.version = VISION_PROTO_VERSION;
+    frame.msg_type = VISION_MSG_DETECTION;
+    frame.session_id = 1U;
+    frame.seq = ++sim_seq;
+    frame.payload.detection.age_ms = age_ms;
+    frame.payload.detection.img_w = 640U;
+    frame.payload.detection.img_h = 480U;
+    frame.payload.detection.model_ver = VISION_MODEL_VER_STAGE6_YOLO11N;
+    frame.payload.detection.pose_id = VISION_POSE_SEARCH;
+    frame.payload.detection.status = VISION_STATUS_OK;
+    frame.payload.detection.target_count = count;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        frame.payload.detection.targets[i] = targets[i];
+    }
+    assert(vision_obs_on_frame(sim_ms, &frame));
+}
+
+static void reset_sim(servo_gimbal_pose_t init_pose)
+{
+    sim_ms = 1000U;
+    sim_seq = 0U;
+    sim_mode = ROBOT_MODE_RED;
+    memset(&sim_servo, 0, sizeof(sim_servo));
+    sim_servo.gimbal_pose = init_pose;
+    sim_servo.gimbal_changed_ms = 0U;
+    sim_servo.running = true;
+
+    memset(&sim_heading, 0, sizeof(sim_heading));
+    sim_heading.valid = true;
+    sim_heading.fresh = true;
+
+    memset(&sim_wheel, 0, sizeof(sim_wheel));
+    sim_wheel.ready = true;
+    sim_wheel.stopped = true;
+
+    sim_chassis_claimed = false;
+    sim_cmd_rpm[0] = sim_cmd_rpm[1] = 0.0f;
+    sim_act_rpm[0] = sim_act_rpm[1] = 0.0f;
+    sim_braking = false;
+    sim_brake_quiet_ms = 0U;
+    sim_brake_stop_count = 0U;
+    sim_chassis_set_count = 0U;
+    sim_x_mm = 0.0;
+    sim_y_mm = 0.0;
+    sim_yaw_rad = 0.0;
+    sim_enc_left = 0.0;
+    sim_enc_right = 0.0;
+
+    vision_obs_init();
+    chassis_init();
+    motion_history_init();
+    approach_p0_init();
+
+    chassis_status_t ch;
+    chassis_get_status(&ch);
+    motion_history_step(sim_ms, &sim_wheel, &sim_heading, &ch);
+}
+
+static void step_10ms(void)
+{
+    sim_ms += 10U;
+    sim_advance_plant_10ms();
+    chassis_status_t ch;
+    chassis_get_status(&ch);
+    motion_history_step(sim_ms, &sim_wheel, &sim_heading, &ch);
+    approach_p0_step(sim_ms);
+    chassis_step(sim_ms);
+}
+
+/* ======================== 1. 完整闭环 + CLI 测试 ======================== */
+static void test_full_closed_loop_and_cli(void)
+{
+    reset_sim(SERVO_GIMBAL_OVERLOOK); /* 从 P1 开始，验证自动切 P0 + 等 400 ms 稳定 */
+
+    char resp[256];
+    char cmd_bad_blue[] = "approach start blue";
+    assert(approach_commands_execute(cmd_bad_blue, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR") != NULL);
+    assert(!approach_p0_is_active());
+
+    /* 直接接口也必须强制拒绝含蓝块的任何掩码。 */
+    assert(!approach_p0_start(VISION_MASK_BLUE_ONLY, 500.0f, true, sim_ms));
+    assert(!approach_p0_start(VISION_MASK_ALL_OBJECTS, 500.0f, true, sim_ms));
+
+    char cmd_start[] = "approach start green 500";
+    assert(approach_commands_execute(cmd_start, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK approach start mask=0x01 v=500 team=RED") != NULL);
+    assert(approach_p0_is_active());
+    assert(sim_servo.gimbal_pose == SERVO_GIMBAL_SEARCH);
+
+    /* 世界坐标目标绿块在 (750, +250)（r≈790.6 mm, θ≈+18.4°, S≈550.6 mm）。 */
+    const double tgt_wx = 750.0;
+    const double tgt_wy = 250.0;
+    unsigned lock_frame_idx = 0U;
+
+    for (unsigned step = 0U; step < 500U && approach_p0_is_active(); step++)
+    {
+        /* 每 40 ms（25 FPS）注入一帧观测。 */
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            double wx = tgt_wx;
+            double wy = tgt_wy;
+            /* 在稳定后第 2 帧故意加入 +60 mm 单帧毛刺，验证 3 帧中值锁点能滤除。 */
+            if (sim_ms >= 1400U && lock_frame_idx == 1U)
+            {
+                wx += 60.0;
+            }
+            if (sim_ms >= 1400U)
+            {
+                lock_frame_idx++;
+            }
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, wx, wy, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+            else
+            {
+                inject_vision_frame(NULL, 0U, 0U);
+            }
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE);
+    assert(st.result == APPROACH_P0_RES_OK);
+    assert(wheel_io_is_stopped());
+    assert(fabsf(st.locked_x_mm - 750.0f) < 10.0f);
+    assert(fabsf(st.locked_y_mm - 250.0f) < 10.0f);
+
+    /* 检查停稳后目标相对车体确实落在 P0/P1 重叠带（X ≈ 240 mm, |Y| < 30 mm）。 */
+    const double dx = tgt_wx - sim_x_mm;
+    const double dy = tgt_wy - sim_y_mm;
+    const double final_x = dx * cos(sim_yaw_rad) + dy * sin(sim_yaw_rad);
+    const double final_y = -dx * sin(sim_yaw_rad) + dy * cos(sim_yaw_rad);
+    assert(fabs(final_x - (double)MISSION_APPROACH_OVERLAP_X_MM) < 25.0);
+    assert(fabs(final_y) < 30.0);
+
+    char cmd_get[] = "approach get";
+    assert(approach_commands_execute(cmd_get, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK approach state=IDLE res=OK") != NULL);
+
+    char cmd_motion[] = "motion get";
+    assert(approach_commands_execute(cmd_motion, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK motion stopped=1 steady=1") != NULL);
+}
+
+/* ======================== 2. 已在重叠带（S <= 30 mm）直接完成 ======================== */
+static void test_already_in_overlap_band(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+
+    for (unsigned step = 0U; step < 30U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            assert(make_cube_target_body(VISION_CLASS_GREEN_CUBE, 255.0f, 0.0f, &t));
+            inject_vision_frame(&t, 1U, 0U);
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(sim_chassis_set_count == 0U); /* 无需发任何底盘命令 */
+}
+
+/* ======================== 3. 锁点期走廊蓝块直接拒绝 ======================== */
+static void test_lock_corridor_blue_rejected(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_SAFE_OBJECTS, 500.0f, true, sim_ms));
+
+    for (unsigned step = 0U; step < 30U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_cube_target_body(VISION_CLASS_GREEN_CUBE, 800.0f, 0.0f, &tgts[0]));
+            assert(make_cube_target_body(VISION_CLASS_BLUE_CUBE, 500.0f, 40.0f, &tgts[1]));
+            inject_vision_frame(tgts, 2U, 0U);
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+    assert(sim_chassis_set_count == 0U);
+}
+
+/* ======================== 4. 直冲途中蓝块侵入立即电制动 ======================== */
+static void test_driving_blue_intrusion_brakes(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    const double tgt_wx = 950.0;
+
+    bool injected_blue = false;
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, tgt_wx, 0.0, &tgts[n])) { n++; }
+            approach_p0_status_t cur;
+            approach_p0_get_status(&cur);
+            if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 120.0)
+            {
+                assert(make_cube_target_body(VISION_CLASS_BLUE_CUBE, 380.0f, -20.0f, &tgts[n]));
+                n++;
+                injected_blue = true;
+            }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(injected_blue);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+    assert(sim_brake_stop_count >= 1U);
+    assert(wheel_io_is_stopped());
+}
+
+/* ======================== 5. 直冲途中对方基地 < 480 mm 立即电制动 ======================== */
+static void test_driving_opp_base_brakes(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms)); /* 红方，对方=蓝基地 */
+    const double tgt_wx = 950.0;
+
+    bool injected_opp = false;
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, tgt_wx, 0.0, &tgts[n])) { n++; }
+            approach_p0_status_t cur;
+            approach_p0_get_status(&cur);
+            if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 100.0)
+            {
+                float u_b = 0.0f, v_b = 0.0f;
+                assert(project_ground_to_p0_pixel(420.0f, 0.0f, &u_b, &v_b));
+                tgts[n++] = (vision_target_t){
+                    .class_id = VISION_CLASS_BLUE_BASE,
+                    .score_permille = 950U,
+                    .cx = (uint16_t)lroundf(u_b),
+                    .cy = (uint16_t)lroundf(v_b - 50.0f),
+                    .w = 360U,
+                    .h = 100U
+                };
+                injected_opp = true;
+            }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(injected_opp);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OPP_BASE);
+    assert(sim_brake_stop_count >= 1U);
+}
+
+/* ======================== 6. 目标被撞飞（连 2 帧跳变 > 120 mm）立即电制动 ======================== */
+static void test_driving_target_knocked_jump_brakes(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    double tgt_wx = 1000.0;
+    double tgt_wy = 0.0;
+
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            approach_p0_status_t cur;
+            approach_p0_get_status(&cur);
+            if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 80.0)
+            {
+                /* 剩余约 680 mm > 320 mm，目标横向被撞飞 +220 mm（> 120 mm）。 */
+                tgt_wy = 220.0;
+            }
+            vision_target_t t;
+            assert(make_cube_target_world(VISION_CLASS_GREEN_CUBE, tgt_wx, tgt_wy, &t));
+            inject_vision_frame(&t, 1U, 0U);
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_TARGET_LOST);
+    assert(st.jump_frames >= MISSION_APPROACH_MAX_JUMP_FRAMES);
+    assert(sim_brake_stop_count >= 1U);
+}
+
+/* ======================== 7. 目标连续 5 帧消失（rem > 320 mm）立即电制动 ======================== */
+static void test_driving_target_vanished_brakes(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    const double tgt_wx = 1000.0;
+
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            approach_p0_status_t cur;
+            approach_p0_get_status(&cur);
+            if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 80.0)
+            {
+                inject_vision_frame(NULL, 0U, 0U);
+            }
+            else
+            {
+                vision_target_t t;
+                assert(make_cube_target_world(VISION_CLASS_GREEN_CUBE, tgt_wx, 0.0, &t));
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_TARGET_LOST);
+    assert(st.miss_frames >= MISSION_APPROACH_MAX_MISS_FRAMES);
+    assert(sim_brake_stop_count >= 1U);
+}
+
+/* ======================== 8. 剩余 <= 320 mm 出底边消失不误触发 ======================== */
+static void test_near_zone_disappear_no_false_trigger(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    const double tgt_wx = 520.0; /* planned_drive = 280 mm <= 320 mm */
+
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            approach_p0_status_t cur;
+            approach_p0_get_status(&cur);
+            if (cur.state == APPROACH_P0_DRIVING)
+            {
+                /* 模拟直冲最后 280 mm 目标全程移出 P0 近端盲区，不应误报丢失。 */
+                inject_vision_frame(NULL, 0U, 0U);
+            }
+            else
+            {
+                vision_target_t t;
+                assert(make_cube_target_world(VISION_CLASS_GREEN_CUBE, tgt_wx, 0.0, &t));
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+}
+
+/* ======================== 9. 外部 chassis stop 急停干净中止不重发 ======================== */
+static void test_external_stop_clean_abort(void)
+{
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    const double tgt_wx = 950.0;
+    bool stopped_externally = false;
+    unsigned sets_at_stop = 0U;
+
+    for (unsigned step = 0U; step < 150U; step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, tgt_wx, 0.0, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (!stopped_externally && cur.state == APPROACH_P0_DRIVING && sim_x_mm > 60.0)
+        {
+            chassis_stop();
+            stopped_externally = true;
+            sets_at_stop = sim_chassis_set_count;
+        }
+        step_10ms();
+    }
+
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(stopped_externally);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_ABORTED);
+    assert(sim_chassis_set_count == sets_at_stop); /* 急停后绝不重新发车 */
+}
+
+int main(void)
+{
+    test_full_closed_loop_and_cli();
+    test_already_in_overlap_band();
+    test_lock_corridor_blue_rejected();
+    test_driving_blue_intrusion_brakes();
+    test_driving_opp_base_brakes();
+    test_driving_target_knocked_jump_brakes();
+    test_driving_target_vanished_brakes();
+    test_near_zone_disappear_no_false_trigger();
+    test_external_stop_clean_abort();
+    assert(critical == 0U);
+    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, external stop, CLI)");
+    return 0;
+}

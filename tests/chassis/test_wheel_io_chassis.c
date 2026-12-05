@@ -165,11 +165,52 @@ int main(void)
     }
     wheel_io_get_status(&status);
     assert(status.speed[0].phase == WHEEL_SPEED_OFF && status.speed[1].phase == WHEEL_SPEED_OFF);
+    /* 超时释放制动但车轮仍在滚动（delta=40 > 34），stopped 必须保持 false。 */
+    assert(!wheel_io_is_stopped() && !status.stopped);
+
+    /* 车轮真正停稳满 100 ms（10 拍 delta=0）后，wheel_io_is_stopped() 置 true。 */
     mock_delta_left = 0;
     mock_delta_right = 0;
+    for (unsigned i = 0U; i < 9U; i++)
+    {
+        step();
+        assert(!wheel_io_is_stopped());
+    }
+    step();
+    wheel_io_get_status(&status);
+    assert(wheel_io_is_stopped() && status.stopped);
+
+    /* 外力轻推车轮（单拍 delta=40 > 34）立即清除 stopped，需再静止 100 ms 才恢复。 */
+    mock_delta_left = 40;
+    step();
+    assert(!wheel_io_is_stopped());
+    mock_delta_left = 0;
+    for (unsigned i = 0U; i < 10U; i++)
+    {
+        step();
+    }
+    assert(wheel_io_is_stopped());
+
+    /* 持续低速蠕动（10 counts/拍，7 拍累计 70 > 68）会打断停稳态且不会误判停稳。 */
+    mock_delta_left = 10;
+    mock_delta_right = 10;
+    for (unsigned i = 0U; i < 12U; i++)
+    {
+        step();
+    }
+    assert(!wheel_io_is_stopped());
+    mock_delta_left = 0;
+    mock_delta_right = 0;
+    for (unsigned i = 0U; i < 10U; i++)
+    {
+        step();
+    }
+    assert(wheel_io_is_stopped());
 
     /* 周期抖动（delay_error / dt_us=35000）仅限幅并计数，绝不永久锁死 fault。 */
     assert(wheel_io_chassis_set(20.0f, 20.0f));
+    /* 下发非零驱动请求瞬间立即清零 stopped，无需等到下一拍 step。 */
+    assert(!wheel_io_is_stopped());
     ticks += 35U;
     micros += 35000U;
     wheel_io_step(ticks, true);

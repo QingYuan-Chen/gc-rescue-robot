@@ -1,0 +1,65 @@
+#ifndef ROBOT_APPROACH_P0_H
+#define ROBOT_APPROACH_P0_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum
+{
+    APPROACH_P0_IDLE = 0U,
+    APPROACH_P0_LOCKING,   /* 等停稳与切档稳定，静止连采 3 帧新 seq 取中值锁点 */
+    APPROACH_P0_TURNING,   /* |θ| > 2° 时调 chassis_start_turn(θ) 以 200°/s 转正 */
+    APPROACH_P0_DRIVING,   /* chassis_start_straight(v, timeout, S) + 25 FPS 三道哨兵 */
+    APPROACH_P0_WAIT_STOP  /* 等待 wheel_io_is_stopped() 确认彻底停稳 */
+} approach_p0_state_t;
+
+typedef enum
+{
+    APPROACH_P0_RES_NONE = 0U,
+    APPROACH_P0_RES_OK,
+    APPROACH_P0_RES_ABORTED,
+    APPROACH_P0_RES_BLUE_HAZARD,
+    APPROACH_P0_RES_OPP_BASE,
+    APPROACH_P0_RES_TARGET_LOST,
+    APPROACH_P0_RES_LOCK_TIMEOUT,
+    APPROACH_P0_RES_CHASSIS_ERR
+} approach_p0_result_t;
+
+typedef struct
+{
+    approach_p0_state_t state;
+    approach_p0_result_t result;
+    uint8_t class_mask;
+    uint8_t locked_class_id;
+    bool team_is_red;
+    float cruise_v_mm_s;
+    uint8_t lock_samples;
+    float locked_x_mm;
+    float locked_y_mm;
+    float planned_turn_deg;
+    float planned_drive_mm;
+    float remaining_mm;
+    uint8_t miss_frames;
+    uint8_t jump_frames;
+    uint32_t state_enter_ms;
+    uint32_t elapsed_ms;
+} approach_p0_status_t;
+
+void approach_p0_init(void);
+
+/* 启动 P0 锁点高速直冲：强制屏蔽蓝块掩码，若云台不在 P0 则自动切换并等待稳定。 */
+bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms);
+
+/* 立即中止当前逼近任务，运动中触发双高主动电制动急停。 */
+void approach_p0_abort(void);
+
+/* 在 100 Hz 控制主循环中调用，位于 motion_history_step 之后、chassis_step 之前。 */
+void approach_p0_step(uint32_t now_ms);
+
+bool approach_p0_is_active(void);
+void approach_p0_get_status(approach_p0_status_t *out);
+
+const char *approach_p0_state_name(approach_p0_state_t state);
+const char *approach_p0_result_name(approach_p0_result_t result);
+
+#endif

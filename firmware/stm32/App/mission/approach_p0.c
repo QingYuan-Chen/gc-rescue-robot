@@ -1,0 +1,743 @@
+#include "approach_p0.h"
+
+#include "bsp/servo.h"
+#include "config/chassis_config.h"
+#include "config/mission_config.h"
+#include "config/vision_calib_config.h"
+#include "perception/vision_geo.h"
+#include "perception/vision_obs.h"
+#include "runtime/chassis.h"
+#include "runtime/heading.h"
+#include "runtime/motion_history.h"
+#include "runtime/wheel_io.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+#define APPROACH_PI 3.14159265358979323846f
+#define APPROACH_RAD_TO_DEG (180.0f / APPROACH_PI)
+#define APPROACH_DRIVE_MIN_TIMEOUT_MS 500U
+#define APPROACH_DRIVE_EXTRA_TIMEOUT_MS 1200U
+#define APPROACH_TURN_RELEASE_TIMEOUT_MS 300U
+
+typedef struct
+{
+    approach_p0_status_t status;
+    approach_p0_result_t pending_result;
+    bool abort_requested;
+    bool turn_waiting_release;
+    uint32_t turn_release_ms;
+    uint32_t start_ms;
+    bool has_last_frame;
+    uint8_t last_session_id;
+    uint16_t last_seq;
+    float lock_x[MISSION_APPROACH_LOCK_FRAMES];
+    float lock_y[MISSION_APPROACH_LOCK_FRAMES];
+} approach_p0_ctx_t;
+
+static approach_p0_ctx_t ctx;
+
+static float median3f(float a, float b, float c)
+{
+    if (a > b)
+    {
+        const float t = a;
+        a = b;
+        b = t;
+    }
+    if (b > c)
+    {
+        const float t = b;
+        b = c;
+        c = t;
+    }
+    if (a > b)
+    {
+        b = a;
+    }
+    return b;
+}
+
+static void publish_finish(approach_p0_result_t result, uint32_t now_ms)
+{
+    taskENTER_CRITICAL();
+    ctx.status.state = APPROACH_P0_IDLE;
+    ctx.status.result = result;
+    ctx.status.elapsed_ms = now_ms - ctx.start_ms;
+    ctx.pending_result = APPROACH_P0_RES_NONE;
+    ctx.abort_requested = false;
+    ctx.turn_waiting_release = false;
+    taskEXIT_CRITICAL();
+}
+
+static void enter_wait_stop(approach_p0_result_t result, uint32_t now_ms)
+{
+    taskENTER_CRITICAL();
+    ctx.status.state = APPROACH_P0_WAIT_STOP;
+    ctx.status.state_enter_ms = now_ms;
+    ctx.status.elapsed_ms = now_ms - ctx.start_ms;
+    ctx.pending_result = result;
+    ctx.abort_requested = false;
+    ctx.turn_waiting_release = false;
+    taskEXIT_CRITICAL();
+}
+
+static void trigger_brake_and_wait(approach_p0_result_t result, uint32_t now_ms)
+{
+    chassis_brake_stop();
+    enter_wait_stop(result, now_ms);
+}
+
+static void sync_last_frame(uint32_t now_ms)
+{
+    vision_snapshot_t snap;
+    vision_obs_get_snapshot(now_ms, &snap);
+    if (snap.link_state == VISION_LINK_OK_TARGETS || snap.link_state == VISION_LINK_OK_EMPTY)
+    {
+        ctx.has_last_frame = true;
+        ctx.last_session_id = snap.session_id;
+        ctx.last_seq = snap.seq;
+    }
+}
+
+/* 锁点阶段在转向之前，沿目标射线方向检查规划走廊内是否存在蓝块（跳过合并框剔除防漏报）。 */
+static bool has_ray_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                uint32_t now_ms, float ray_angle_rad, float max_x_mm,
+                                float half_width_y_mm)
+{
+    if (snap == NULL || servo == NULL || !snap->fresh ||
+        snap->link_state != VISION_LINK_OK_TARGETS ||
+        vision_geo_is_settling(servo, now_ms))
+    {
+        return false;
+    }
+
+    const uint16_t img_w = snap->detection.img_w;
+    const uint16_t img_h = snap->detection.img_h;
+    if (img_w == 0U || img_h == 0U)
+    {
+        return false;
+    }
+
+    const float c = cosf(ray_angle_rad);
+    const float s = sinf(ray_angle_rad);
+    const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
+                              ? snap->detection.target_count
+                              : VISION_MAX_TARGETS;
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *tgt = &snap->detection.targets[i];
+        if (tgt->class_id != VISION_CLASS_BLUE_CUBE ||
+            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+        {
+            continue;
+        }
+        const float u = (float)tgt->cx;
+        float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
+        const bool bottom_clipped = (v_bot >= (float)img_h - 4.0f);
+        if (v_bot > (float)(img_h - 1U))
+        {
+            v_bot = (float)(img_h - 1U);
+        }
+
+        vision_geo_point_t pt;
+        const vision_geo_status_t st =
+            vision_geo_project_pixel(servo->gimbal_pose, img_w, img_h, u, v_bot, &pt);
+        if (!vision_geo_is_valid(st))
+        {
+            continue;
+        }
+        /* 将蓝块旋到规划直冲走廊坐标系下做矩形包络判定。 */
+        const float corr_x = pt.x_mm * c + pt.y_mm * s;
+        const float corr_y = -pt.x_mm * s + pt.y_mm * c;
+        if (corr_x > 0.0f && (corr_x <= max_x_mm || bottom_clipped) &&
+            fabsf(corr_y) <= half_width_y_mm)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_opp_base_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                uint32_t now_ms, bool team_is_red)
+{
+    vision_base_nav_t nav;
+    vision_geo_eval_base_nav(snap, servo, now_ms, team_is_red,
+                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &nav);
+    if (!nav.opp_base_seen)
+    {
+        return false;
+    }
+    return nav.opp_base_bottom_clipped ||
+           (nav.opp_base_dist_valid &&
+            nav.opp_base_bottom_x_mm < MISSION_APPROACH_OPP_BASE_MIN_X_MM);
+}
+
+static void start_drive_phase(uint32_t now_ms)
+{
+    const float drive_mm = ctx.status.planned_drive_mm;
+    const float v_mm_s = ctx.status.cruise_v_mm_s;
+    const float cruise_ms = (drive_mm * 1000.0f) / v_mm_s;
+    const float decel_ms = (v_mm_s * 1000.0f) / CHASSIS_STRAIGHT_DECEL_MM_S2;
+    uint32_t timeout_ms = (uint32_t)(cruise_ms + decel_ms) + APPROACH_DRIVE_EXTRA_TIMEOUT_MS;
+    if (timeout_ms < APPROACH_DRIVE_MIN_TIMEOUT_MS)
+    {
+        timeout_ms = APPROACH_DRIVE_MIN_TIMEOUT_MS;
+    }
+    if (timeout_ms > CHASSIS_COMMAND_MAX_MS)
+    {
+        timeout_ms = CHASSIS_COMMAND_MAX_MS;
+    }
+
+    if (!chassis_start_straight(v_mm_s, timeout_ms, drive_mm))
+    {
+        publish_finish(APPROACH_P0_RES_CHASSIS_ERR, now_ms);
+        return;
+    }
+
+    sync_last_frame(now_ms);
+    taskENTER_CRITICAL();
+    ctx.status.state = APPROACH_P0_DRIVING;
+    ctx.status.state_enter_ms = now_ms;
+    ctx.status.remaining_mm = drive_mm;
+    ctx.status.miss_frames = 0U;
+    ctx.status.jump_frames = 0U;
+    ctx.turn_waiting_release = false;
+    taskEXIT_CRITICAL();
+}
+
+static void step_locking(uint32_t now_ms)
+{
+    if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_APPROACH_LOCK_TIMEOUT_MS)
+    {
+        publish_finish(APPROACH_P0_RES_LOCK_TIMEOUT, now_ms);
+        return;
+    }
+
+    if (!wheel_io_is_stopped())
+    {
+        return;
+    }
+
+    servo_status_t servo;
+    servo_get_status(&servo);
+    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH || vision_geo_is_settling(&servo, now_ms))
+    {
+        return;
+    }
+
+    vision_snapshot_t snap;
+    vision_obs_get_snapshot(now_ms, &snap);
+    if (!snap.fresh || snap.link_state != VISION_LINK_OK_TARGETS)
+    {
+        return;
+    }
+    if (vision_geo_is_settling(&servo, snap.rx_ms))
+    {
+        return;
+    }
+    if (ctx.has_last_frame && snap.session_id == ctx.last_session_id && snap.seq == ctx.last_seq)
+    {
+        return;
+    }
+    ctx.has_last_frame = true;
+    ctx.last_session_id = snap.session_id;
+    ctx.last_seq = snap.seq;
+
+    vision_geo_primary_t primary;
+    vision_geo_select_primary(&snap, &servo, now_ms, ctx.status.class_mask,
+                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &primary);
+    if (!primary.has_target)
+    {
+        return;
+    }
+
+    /* 若连采期间目标类别或空间位置剧烈跳变，清空前序样本重新连采，避免不同物块混求中值。 */
+    if (ctx.status.lock_samples > 0U)
+    {
+        const uint8_t prev = (uint8_t)(ctx.status.lock_samples - 1U);
+        const float jump = hypotf(primary.geo.x_mm - ctx.lock_x[prev],
+                                  primary.geo.y_mm - ctx.lock_y[prev]);
+        if (primary.target.class_id != ctx.status.locked_class_id ||
+            jump > MISSION_APPROACH_JUMP_MAX_MM)
+        {
+            ctx.status.lock_samples = 0U;
+        }
+    }
+
+    const uint8_t idx = ctx.status.lock_samples;
+    ctx.lock_x[idx] = primary.geo.x_mm;
+    ctx.lock_y[idx] = primary.geo.y_mm;
+    ctx.status.locked_class_id = primary.target.class_id;
+    ctx.status.lock_samples = (uint8_t)(idx + 1U);
+
+    if (ctx.status.lock_samples < MISSION_APPROACH_LOCK_FRAMES)
+    {
+        return;
+    }
+
+    const float x0 = median3f(ctx.lock_x[0], ctx.lock_x[1], ctx.lock_x[2]);
+    const float y0 = median3f(ctx.lock_y[0], ctx.lock_y[1], ctx.lock_y[2]);
+    const float r0 = hypotf(x0, y0);
+    const float turn_rad = atan2f(y0, x0);
+    const float turn_deg = turn_rad * APPROACH_RAD_TO_DEG;
+    const float raw_drive_mm = r0 - MISSION_APPROACH_OVERLAP_X_MM;
+    const float drive_mm = (raw_drive_mm > 0.0f) ? raw_drive_mm : 0.0f;
+
+    taskENTER_CRITICAL();
+    ctx.status.locked_x_mm = x0;
+    ctx.status.locked_y_mm = y0;
+    ctx.status.planned_turn_deg = turn_deg;
+    ctx.status.planned_drive_mm = drive_mm;
+    ctx.status.remaining_mm = drive_mm;
+    taskEXIT_CRITICAL();
+
+    /* 启动前安全预检：走廊蓝块或对方基地过近时直接拒绝发车。 */
+    if (drive_mm > MISSION_APPROACH_MIN_DRIVE_MM)
+    {
+        const float max_x = drive_mm + MISSION_APPROACH_CORRIDOR_EXTRA_X_MM;
+        const bool blue_hazard =
+            (fabsf(turn_deg) <= MISSION_APPROACH_TURN_DEADBAND_DEG)
+                ? vision_geo_has_corridor_hazard(&snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+                                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                                 max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL)
+                : has_ray_blue_hazard(&snap, &servo, now_ms, turn_rad, max_x,
+                                      MISSION_APPROACH_CORRIDOR_HALF_Y_MM);
+        if (blue_hazard)
+        {
+            publish_finish(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
+            return;
+        }
+        if (has_opp_base_hazard(&snap, &servo, now_ms, ctx.status.team_is_red))
+        {
+            publish_finish(APPROACH_P0_RES_OPP_BASE, now_ms);
+            return;
+        }
+    }
+
+    if (fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG)
+    {
+        if (!chassis_start_turn(turn_deg))
+        {
+            publish_finish(APPROACH_P0_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        taskENTER_CRITICAL();
+        ctx.status.state = APPROACH_P0_TURNING;
+        ctx.status.state_enter_ms = now_ms;
+        ctx.turn_waiting_release = false;
+        taskEXIT_CRITICAL();
+        return;
+    }
+
+    if (drive_mm <= MISSION_APPROACH_MIN_DRIVE_MM)
+    {
+        publish_finish(APPROACH_P0_RES_OK, now_ms);
+        return;
+    }
+
+    start_drive_phase(now_ms);
+}
+
+static void step_turning(uint32_t now_ms)
+{
+    chassis_status_t ch;
+    chassis_get_status(&ch);
+    if (ch.mode != CHASSIS_IDLE)
+    {
+        return;
+    }
+
+    if (ch.stop_reason == 4U || ch.stop_reason == 0U)
+    {
+        publish_finish(APPROACH_P0_RES_ABORTED, now_ms);
+        return;
+    }
+    if (ch.stop_reason != 1U)
+    {
+        publish_finish(APPROACH_P0_RES_CHASSIS_ERR, now_ms);
+        return;
+    }
+
+    if (ctx.status.planned_drive_mm <= MISSION_APPROACH_MIN_DRIVE_MM)
+    {
+        enter_wait_stop(APPROACH_P0_RES_OK, now_ms);
+        return;
+    }
+
+    /* chassis 转向收尾调用 wheel_io_stop() 后，需等下一控制拍清掉 stop_pending 再接管直行。 */
+    wheel_io_status_t wheel;
+    wheel_io_get_status(&wheel);
+    if (wheel.stop_pending || wheel.session_claimed ||
+        wheel.motor.phase_left != MOTOR_OFF || wheel.motor.phase_right != MOTOR_OFF)
+    {
+        if (!ctx.turn_waiting_release)
+        {
+            ctx.turn_waiting_release = true;
+            ctx.turn_release_ms = now_ms;
+        }
+        else if ((uint32_t)(now_ms - ctx.turn_release_ms) >= APPROACH_TURN_RELEASE_TIMEOUT_MS)
+        {
+            publish_finish(APPROACH_P0_RES_CHASSIS_ERR, now_ms);
+        }
+        return;
+    }
+
+    start_drive_phase(now_ms);
+}
+
+static void step_driving(uint32_t now_ms)
+{
+    chassis_status_t ch;
+    chassis_get_status(&ch);
+
+    float rem = ctx.status.planned_drive_mm - fabsf(ch.distance_mm);
+    if (rem < 0.0f)
+    {
+        rem = 0.0f;
+    }
+    taskENTER_CRITICAL();
+    ctx.status.remaining_mm = rem;
+    taskEXIT_CRITICAL();
+
+    if (ch.mode == CHASSIS_IDLE)
+    {
+        if (ch.stop_reason == 1U)
+        {
+            taskENTER_CRITICAL();
+            ctx.status.remaining_mm = 0.0f;
+            taskEXIT_CRITICAL();
+            enter_wait_stop(APPROACH_P0_RES_OK, now_ms);
+        }
+        else if (ch.stop_reason == 4U || ch.stop_reason == 0U)
+        {
+            publish_finish(APPROACH_P0_RES_ABORTED, now_ms);
+        }
+        else
+        {
+            enter_wait_stop(APPROACH_P0_RES_CHASSIS_ERR, now_ms);
+        }
+        return;
+    }
+
+    servo_status_t servo;
+    servo_get_status(&servo);
+    if (vision_geo_is_settling(&servo, now_ms))
+    {
+        return;
+    }
+
+    vision_snapshot_t snap;
+    vision_obs_get_snapshot(now_ms, &snap);
+    if (!snap.fresh ||
+        (snap.link_state != VISION_LINK_OK_TARGETS && snap.link_state != VISION_LINK_OK_EMPTY))
+    {
+        return;
+    }
+    if (vision_geo_is_settling(&servo, snap.rx_ms))
+    {
+        return;
+    }
+    if (ctx.has_last_frame && snap.session_id == ctx.last_session_id && snap.seq == ctx.last_seq)
+    {
+        return;
+    }
+    ctx.has_last_frame = true;
+    ctx.last_session_id = snap.session_id;
+    ctx.last_seq = snap.seq;
+
+    /* 哨兵 1：蓝块走廊侵入（跳过合并框剔除并含底边贴边蓝块）。 */
+    const float corridor_max_x = rem + MISSION_APPROACH_CORRIDOR_EXTRA_X_MM;
+    if (vision_geo_has_corridor_hazard(&snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+                                       VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                       corridor_max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL))
+    {
+        trigger_brake_and_wait(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
+        return;
+    }
+
+    /* 哨兵 2：对方基地近距逼近或底边贴边。 */
+    if (has_opp_base_hazard(&snap, &servo, now_ms, ctx.status.team_is_red))
+    {
+        trigger_brake_and_wait(APPROACH_P0_RES_OPP_BASE, now_ms);
+        return;
+    }
+
+    /* 哨兵 3：目标被撞飞/消失（仅在剩余距离 > 320 mm 时启用，避免出 P0 近端底边误报）。 */
+    if (rem <= MISSION_APPROACH_SENTINEL_MIN_REM_MM)
+    {
+        ctx.status.miss_frames = 0U;
+        ctx.status.jump_frames = 0U;
+        return;
+    }
+
+    const float exp_x = rem + MISSION_APPROACH_OVERLAP_X_MM;
+    const float exp_y = 0.0f;
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &snap);
+    const uint8_t count = snap.detection.target_count <= VISION_MAX_TARGETS
+                              ? snap.detection.target_count
+                              : VISION_MAX_TARGETS;
+
+    bool matched = false;
+    bool found_same_class = false;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *tgt = &snap.detection.targets[i];
+        if (tgt->class_id != ctx.status.locked_class_id ||
+            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+        {
+            continue;
+        }
+        vision_geo_point_t pt;
+        const vision_geo_status_t pt_st =
+            vision_geo_project_target(servo.gimbal_pose, snap.detection.img_w, snap.detection.img_h,
+                                      tgt, &pt);
+        if (!vision_geo_is_valid(pt_st))
+        {
+            continue;
+        }
+
+        float x_now = pt.x_mm;
+        float y_now = pt.y_mm;
+        (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm,
+                                              &x_now, &y_now);
+        found_same_class = true;
+        if (hypotf(x_now - exp_x, y_now - exp_y) <= MISSION_APPROACH_JUMP_MAX_MM)
+        {
+            matched = true;
+            break;
+        }
+    }
+
+    if (matched)
+    {
+        ctx.status.miss_frames = 0U;
+        ctx.status.jump_frames = 0U;
+    }
+    else if (found_same_class)
+    {
+        ctx.status.jump_frames++;
+        ctx.status.miss_frames++;
+    }
+    else
+    {
+        ctx.status.jump_frames = 0U;
+        ctx.status.miss_frames++;
+    }
+
+    if (ctx.status.jump_frames >= MISSION_APPROACH_MAX_JUMP_FRAMES ||
+        ctx.status.miss_frames >= MISSION_APPROACH_MAX_MISS_FRAMES)
+    {
+        trigger_brake_and_wait(APPROACH_P0_RES_TARGET_LOST, now_ms);
+    }
+}
+
+static void step_wait_stop(uint32_t now_ms)
+{
+    if (wheel_io_is_stopped() ||
+        (uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_APPROACH_WAIT_STOP_TIMEOUT_MS)
+    {
+        publish_finish(ctx.pending_result, now_ms);
+    }
+}
+
+void approach_p0_init(void)
+{
+    taskENTER_CRITICAL();
+    memset(&ctx, 0, sizeof(ctx));
+    taskEXIT_CRITICAL();
+}
+
+bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms)
+{
+    /* 安全硬约束：强制屏蔽蓝块，并拒绝非法掩码或超限速度。 */
+    if ((class_mask & VISION_MASK_BLUE_ONLY) != 0U ||
+        (class_mask & VISION_MASK_SAFE_OBJECTS) == 0U ||
+        (class_mask & ~VISION_MASK_SAFE_OBJECTS) != 0U)
+    {
+        return false;
+    }
+    if (!isfinite(v_mm_s) || v_mm_s < MISSION_V_APPROACH_MIN_MM_S ||
+        v_mm_s > MISSION_V_APPROACH_MAX_MM_S)
+    {
+        return false;
+    }
+    if (!heading_valid())
+    {
+        return false;
+    }
+
+    chassis_status_t ch;
+    chassis_get_status(&ch);
+    if (ch.mode != CHASSIS_IDLE)
+    {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    if (ctx.status.state != APPROACH_P0_IDLE)
+    {
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.status.state = APPROACH_P0_LOCKING;
+    ctx.status.result = APPROACH_P0_RES_NONE;
+    ctx.status.class_mask = class_mask;
+    ctx.status.team_is_red = team_is_red;
+    ctx.status.cruise_v_mm_s = v_mm_s;
+    ctx.status.state_enter_ms = now_ms;
+    ctx.start_ms = now_ms;
+    taskEXIT_CRITICAL();
+
+    /* 确保云台位于 P0 搜寻位；若发生切档，servo 时间戳自动触发 400 ms 稳定丢帧。 */
+    servo_status_t servo;
+    servo_get_status(&servo);
+    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
+    {
+        servo_set_gimbal(SERVO_GIMBAL_SEARCH);
+    }
+    return true;
+}
+
+void approach_p0_abort(void)
+{
+    bool need_brake = false;
+    taskENTER_CRITICAL();
+    if (ctx.status.state != APPROACH_P0_IDLE)
+    {
+        ctx.pending_result = APPROACH_P0_RES_ABORTED;
+        ctx.abort_requested = true;
+        need_brake = (ctx.status.state == APPROACH_P0_TURNING ||
+                      ctx.status.state == APPROACH_P0_DRIVING);
+    }
+    taskEXIT_CRITICAL();
+
+    if (need_brake)
+    {
+        chassis_brake_stop();
+    }
+}
+
+void approach_p0_step(uint32_t now_ms)
+{
+    taskENTER_CRITICAL();
+    const approach_p0_state_t state = ctx.status.state;
+    const bool abort_req = ctx.abort_requested;
+    if (state != APPROACH_P0_IDLE)
+    {
+        ctx.status.elapsed_ms = now_ms - ctx.start_ms;
+    }
+    taskEXIT_CRITICAL();
+
+    if (state == APPROACH_P0_IDLE)
+    {
+        return;
+    }
+
+    if (abort_req)
+    {
+        if (state == APPROACH_P0_LOCKING)
+        {
+            publish_finish(APPROACH_P0_RES_ABORTED, now_ms);
+        }
+        else if (state != APPROACH_P0_WAIT_STOP)
+        {
+            enter_wait_stop(APPROACH_P0_RES_ABORTED, now_ms);
+        }
+        else
+        {
+            taskENTER_CRITICAL();
+            ctx.abort_requested = false;
+            taskEXIT_CRITICAL();
+        }
+        return;
+    }
+
+    switch (state)
+    {
+    case APPROACH_P0_LOCKING:
+        step_locking(now_ms);
+        break;
+    case APPROACH_P0_TURNING:
+        step_turning(now_ms);
+        break;
+    case APPROACH_P0_DRIVING:
+        step_driving(now_ms);
+        break;
+    case APPROACH_P0_WAIT_STOP:
+        step_wait_stop(now_ms);
+        break;
+    default:
+        break;
+    }
+}
+
+bool approach_p0_is_active(void)
+{
+    taskENTER_CRITICAL();
+    const bool active = (ctx.status.state != APPROACH_P0_IDLE);
+    taskEXIT_CRITICAL();
+    return active;
+}
+
+void approach_p0_get_status(approach_p0_status_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    taskENTER_CRITICAL();
+    *out = ctx.status;
+    taskEXIT_CRITICAL();
+}
+
+const char *approach_p0_state_name(approach_p0_state_t state)
+{
+    switch (state)
+    {
+    case APPROACH_P0_IDLE:
+        return "IDLE";
+    case APPROACH_P0_LOCKING:
+        return "LOCKING";
+    case APPROACH_P0_TURNING:
+        return "TURNING";
+    case APPROACH_P0_DRIVING:
+        return "DRIVING";
+    case APPROACH_P0_WAIT_STOP:
+        return "WAIT_STOP";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+const char *approach_p0_result_name(approach_p0_result_t result)
+{
+    switch (result)
+    {
+    case APPROACH_P0_RES_NONE:
+        return "NONE";
+    case APPROACH_P0_RES_OK:
+        return "OK";
+    case APPROACH_P0_RES_ABORTED:
+        return "ABORTED";
+    case APPROACH_P0_RES_BLUE_HAZARD:
+        return "BLUE_HAZARD";
+    case APPROACH_P0_RES_OPP_BASE:
+        return "OPP_BASE";
+    case APPROACH_P0_RES_TARGET_LOST:
+        return "TARGET_LOST";
+    case APPROACH_P0_RES_LOCK_TIMEOUT:
+        return "LOCK_TIMEOUT";
+    case APPROACH_P0_RES_CHASSIS_ERR:
+        return "CHASSIS_ERR";
+    default:
+        return "UNKNOWN";
+    }
+}

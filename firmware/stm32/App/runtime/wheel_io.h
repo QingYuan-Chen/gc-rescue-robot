@@ -30,6 +30,7 @@ typedef struct
     bool session_claimed;
     bool stop_pending;
     bool speed_running;
+    bool stopped;
 } wheel_io_status_t;
 
 /* 唯一周期任务调用；init 仅在启动时调用一次，初始化编码器，电机保持关闭。 */
@@ -43,6 +44,8 @@ bool wheel_io_request(int16_t left, int16_t right, uint32_t duration_ms);
 void wheel_io_stop(void);
 /* 双轮同步切入 TB67H450 双高主动短路电制动，停稳后自动释放回双低待机。 */
 void wheel_io_brake_stop(void);
+/* 基于编码器真实静止窗口判稳：无有效驱动且双轮连续 100 ms 静止时返回 true。 */
+bool wheel_io_is_stopped(void);
 void wheel_io_get_status(wheel_io_status_t *status);
 
 /* 直接设置左右轮闭环目标 RPM，下一控制周期生效；非零目标会持续保持。 */

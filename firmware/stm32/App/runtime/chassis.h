@@ -43,6 +43,8 @@ bool chassis_start_vw(float v_mm_s, float omega_deg_s, uint32_t duration_ms);
 bool chassis_start_turn(float relative_deg);
 bool chassis_start_straight(float v_mm_s, uint32_t duration_ms, float distance_mm);
 void chassis_stop(void);
+/* 安全哨兵或任务急停：调用双高主动短路电制动停稳，避免高速双低滑行。 */
+void chassis_brake_stop(void);
 void chassis_step(uint32_t now_ms);
 void chassis_get_status(chassis_status_t *status);
 

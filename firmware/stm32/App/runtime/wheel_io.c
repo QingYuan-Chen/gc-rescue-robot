@@ -19,6 +19,7 @@ _Static_assert(WHEEL_SPEED_SAMPLE_PERIOD_MS >= WHEEL_SAMPLE_PERIOD_MS,
                "Speed sampling period must be at least one control period");
 
 #define WHEEL_SPEED_WINDOW_SLOTS (WHEEL_SPEED_SAMPLE_PERIOD_MS / WHEEL_SAMPLE_PERIOD_MS)
+#define WHEEL_STOP_QUIET_US 100000U
 
 static uint32_t clamp_u32(uint32_t value, uint32_t low, uint32_t high)
 {
@@ -47,7 +48,25 @@ static wheel_speed_t controllers[2];
 static float targets[2];
 static float chassis_targets[2];
 static bool chassis_claimed;
+static uint32_t stop_quiet_us;
+static uint32_t stop_quiet_counts[2];
+static bool stop_quiet_latched;
 static wheel_io_status_t published;
+
+static void reset_stop_quiet_locked(void)
+{
+    stop_quiet_us = 0U;
+    stop_quiet_counts[0] = 0U;
+    stop_quiet_counts[1] = 0U;
+    stop_quiet_latched = false;
+    published.stopped = false;
+}
+
+static bool compute_is_stopped_locked(void)
+{
+    return published.ready && published.stopped && !stop_pending && !brake_stop_pending &&
+           !session_claimed && !chassis_claimed && !speed_target_pending;
+}
 
 bool wheel_io_init(uint32_t now_ms)
 {
@@ -72,6 +91,9 @@ bool wheel_io_init(uint32_t now_ms)
     speed_window_dt_sum = 0U;
     speed_window_index = 0U;
     measured_rpm[0] = measured_rpm[1] = 0.0f;
+    stop_quiet_us = 0U;
+    stop_quiet_counts[0] = stop_quiet_counts[1] = 0U;
+    stop_quiet_latched = false;
     published.ready = true;
     return true;
 }
@@ -87,7 +109,14 @@ bool wheel_io_request(int16_t left, int16_t right, uint32_t duration_ms)
     taskENTER_CRITICAL();
     const bool accepted = published.ready && !stop_pending && !brake_stop_pending &&
                           !session_claimed && !chassis_claimed;
-    if (accepted) { request = (drive_request_t){left, right, osKernelGetTickCount(), duration_ms}; }
+    if (accepted)
+    {
+        request = (drive_request_t){left, right, osKernelGetTickCount(), duration_ms};
+        if (left != 0 || right != 0)
+        {
+            reset_stop_quiet_locked();
+        }
+    }
     taskEXIT_CRITICAL();
     return accepted;
 }
@@ -138,7 +167,11 @@ bool wheel_io_speed_target(float left_rpm, float right_rpm)
         pending_targets[0] = left_rpm;
         pending_targets[1] = right_rpm;
         speed_target_pending = true;
-        if (left_rpm != 0.0f || right_rpm != 0.0f) { session_claimed = true; }
+        if (left_rpm != 0.0f || right_rpm != 0.0f)
+        {
+            session_claimed = true;
+            reset_stop_quiet_locked();
+        }
     }
     taskEXIT_CRITICAL();
     return accepted;
@@ -161,6 +194,10 @@ bool wheel_io_chassis_set(float left_rpm, float right_rpm)
         chassis_claimed = true;
         chassis_targets[0] = left_rpm;
         chassis_targets[1] = right_rpm;
+        if (left_rpm != 0.0f || right_rpm != 0.0f)
+        {
+            reset_stop_quiet_locked();
+        }
     }
     taskEXIT_CRITICAL();
     return accepted;
@@ -377,9 +414,58 @@ void wheel_io_step(uint32_t now_ms, bool delay_error)
     next.speed[1] = controllers[1];
     next.target_rpm[0] = targets[0];
     next.target_rpm[1] = targets[1];
+
+    /* 维护独立于电制动阶段的真实静止窗口：无主动驱动且双轮连续 100 ms 静止才置位 stopped。 */
+    const bool active_drive =
+        next.requested_left != 0 || next.requested_right != 0 ||
+        next.motor.applied_left != 0 || next.motor.applied_right != 0 ||
+        (next.session && (targets[0] != 0.0f || targets[1] != 0.0f));
+    const bool motor_or_brake_active =
+        (next.session && next.speed_running) ||
+        next.motor.phase_left != MOTOR_OFF || next.motor.phase_right != MOTOR_OFF;
+    const uint32_t mag_left = next.encoder.delta_left < 0
+                                  ? (uint32_t)(-(int64_t)next.encoder.delta_left)
+                                  : (uint32_t)next.encoder.delta_left;
+    const uint32_t mag_right = next.encoder.delta_right < 0
+                                   ? (uint32_t)(-(int64_t)next.encoder.delta_right)
+                                   : (uint32_t)next.encoder.delta_right;
     taskENTER_CRITICAL();
+    if (active_drive ||
+        mag_left > WHEEL_BRAKE_QUIET_STEP_COUNTS ||
+        mag_right > WHEEL_BRAKE_QUIET_STEP_COUNTS ||
+        stop_quiet_counts[0] + mag_left > WHEEL_BRAKE_QUIET_TOTAL_COUNTS ||
+        stop_quiet_counts[1] + mag_right > WHEEL_BRAKE_QUIET_TOTAL_COUNTS)
+    {
+        stop_quiet_us = 0U;
+        stop_quiet_counts[0] = 0U;
+        stop_quiet_counts[1] = 0U;
+        stop_quiet_latched = false;
+    }
+    else
+    {
+        stop_quiet_counts[0] += mag_left;
+        stop_quiet_counts[1] += mag_right;
+        stop_quiet_us += control_dt_us;
+        if (stop_quiet_us >= WHEEL_STOP_QUIET_US)
+        {
+            stop_quiet_latched = true;
+            /* 进入下一轮 100 ms 滚动检验，既维持已停稳态又能及时检出持续低速蠕动。 */
+            stop_quiet_us = 0U;
+            stop_quiet_counts[0] = 0U;
+            stop_quiet_counts[1] = 0U;
+        }
+    }
+    next.stopped = stop_quiet_latched && !active_drive && !motor_or_brake_active;
     published = next;
     taskEXIT_CRITICAL();
+}
+
+bool wheel_io_is_stopped(void)
+{
+    taskENTER_CRITICAL();
+    const bool is_stopped = compute_is_stopped_locked();
+    taskEXIT_CRITICAL();
+    return is_stopped;
 }
 
 void wheel_io_get_status(wheel_io_status_t *status)
@@ -389,5 +475,6 @@ void wheel_io_get_status(wheel_io_status_t *status)
     status->session_claimed = session_claimed;
     status->stop_pending = stop_pending;
     status->guard_trip_count = motor_guard_trip_count();
+    status->stopped = compute_is_stopped_locked();
     taskEXIT_CRITICAL();
 }

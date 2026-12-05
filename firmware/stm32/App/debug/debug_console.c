@@ -1,4 +1,5 @@
 #include "debug_console.h"
+#include "approach_commands.h"
 #include "chassis_commands.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
@@ -257,6 +258,10 @@ static void execute_line(char *line)
     else if (vision_commands_execute(line, HAL_GetTick(), write_text))
     {
     }
+    else if (approach_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
+    {
+        write_text(response);
+    }
     else if (strcmp(line, "help") == 0)
     {
         write_text("OK help: ping | status | get report_ms | "
@@ -269,7 +274,9 @@ static void execute_line(char *line)
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
                    "mode get | servo get | qspi get | vision get | vision base [red|blue] | "
-                   "vision stat | vision cfg <pose> <mask_hex> <conf> [hud]\r\n");
+                   "vision stat | vision cfg <pose> <mask_hex> <conf> [hud] | "
+                   "approach start [safe|green|orange|black] [v_mm_s] | "
+                   "approach stop | approach get | motion get\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {
