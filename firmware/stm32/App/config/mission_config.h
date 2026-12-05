@@ -9,7 +9,7 @@
 #define MISSION_V_APPROACH_MAX_MM_S 600.0f
 
 /* P0/P1 视场重叠带留量（mm）：M2 实测取 265 mm 抵消高速制动过冲，停稳落点集中在 200～240 mm 目标区。 */
-#define MISSION_APPROACH_OVERLAP_X_MM 265.0f
+#define MISSION_APPROACH_OVERLAP_X_MM 260.0f
 /* 剩余行程不超过该值视为已在重叠带内，不再启动二次直冲。 */
 #define MISSION_APPROACH_MIN_DRIVE_MM 30.0f
 /* 航向偏角小于该死区时跳过原地转向，直接直冲。 */
@@ -59,5 +59,12 @@
 #define MISSION_CAPTURE_RING_X_MIN_MM 75.0f
 #define MISSION_CAPTURE_RING_X_MAX_MM 185.0f
 #define MISSION_CAPTURE_RING_Y_MAX_MM 60.0f
+
+/* P1 闭爪复检蓝块防抖与误检抑制门限（防单帧闪烁、爪缘小噪点框及同块阴影重叠误检）。 */
+#define MISSION_CAPTURE_BLUE_VERIFY_HITS 2U
+#define MISSION_CAPTURE_POST_BLUE_MIN_SCORE_PERMILLE 550U
+#define MISSION_CAPTURE_POST_MIN_BOX_PX 12U
+#define MISSION_CAPTURE_BLUE_OVERLAP_IOU 0.50f
+#define MISSION_CAPTURE_BLUE_SUPPRESS_MARGIN_PERMILLE 100U
 
 #endif

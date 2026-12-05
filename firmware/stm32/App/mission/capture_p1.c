@@ -8,6 +8,7 @@
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
 #include "runtime/heading.h"
+#include "runtime/motion_history.h"
 #include "runtime/wheel_io.h"
 
 #include "FreeRTOS.h"
@@ -43,6 +44,8 @@ typedef struct
     uint8_t vote_green;
     uint8_t vote_black;
     uint8_t vote_orange;
+    uint8_t vote_blue;
+    uint8_t blue_hit_frames;
 } capture_p1_ctx_t;
 
 static capture_p1_ctx_t ctx;
@@ -123,10 +126,87 @@ static void start_reject_sequence(capture_p1_result_t result, bool need_back, ui
     taskENTER_CRITICAL();
     ctx.status.state = CAPTURE_P1_REJECT_OPEN;
     ctx.status.state_enter_ms = now_ms;
-    ctx.status.load = (capture_p1_load_t){.type = CAPTURE_LOAD_NONE};
+    /* 仅将载荷类型置 NONE，保留触发拒收时的 g/k/o/b 诊断计数供 capture get 排查。 */
+    ctx.status.load.type = CAPTURE_LOAD_NONE;
     ctx.pending_result = result;
     ctx.reject_need_back = need_back;
     taskEXIT_CRITICAL();
+}
+
+static float object_min_width_mm(uint8_t class_id)
+{
+    if (class_id == VISION_CLASS_ORANGE_CUBE)
+    {
+        return VISION_GEO_ORANGE_MIN_W_MM;
+    }
+    if (class_id == VISION_CLASS_BLACK_PYRAMID)
+    {
+        return VISION_GEO_PYRAMID_MIN_W_MM;
+    }
+    return VISION_GEO_CUBE_MIN_W_MM;
+}
+
+static float bbox_iou(const vision_target_t *a, const vision_target_t *b)
+{
+    if (a == NULL || b == NULL || a->w == 0U || a->h == 0U || b->w == 0U || b->h == 0U)
+    {
+        return 0.0f;
+    }
+    const float ax1 = (float)a->cx - 0.5f * (float)a->w;
+    const float ay1 = (float)a->cy - 0.5f * (float)a->h;
+    const float ax2 = ax1 + (float)a->w;
+    const float ay2 = ay1 + (float)a->h;
+
+    const float bx1 = (float)b->cx - 0.5f * (float)b->w;
+    const float by1 = (float)b->cy - 0.5f * (float)b->h;
+    const float bx2 = bx1 + (float)b->w;
+    const float by2 = by1 + (float)b->h;
+
+    const float ix1 = (ax1 > bx1) ? ax1 : bx1;
+    const float iy1 = (ay1 > by1) ? ay1 : by1;
+    const float ix2 = (ax2 < bx2) ? ax2 : bx2;
+    const float iy2 = (ay2 < by2) ? ay2 : by2;
+    if (ix2 <= ix1 || iy2 <= iy1)
+    {
+        return 0.0f;
+    }
+
+    const float inter = (ix2 - ix1) * (iy2 - iy1);
+    const float uni = (float)a->w * (float)a->h + (float)b->w * (float)b->h - inter;
+    if (uni <= 0.0f)
+    {
+        return 0.0f;
+    }
+    return inter / uni;
+}
+
+/* 抑制 YOLO 按类 NMS 在同一绿/橙/黑物块阴影上叠加的低分蓝块鬼影框（真实并排蓝块 IoU 极低不会被抑制）。 */
+static bool is_overlapping_non_blue_ghost(const vision_snapshot_t *snap, uint8_t count,
+                                          uint8_t blue_idx)
+{
+    const vision_target_t *blue = &snap->detection.targets[blue_idx];
+    const uint32_t min_other_score =
+        (uint32_t)blue->score_permille + MISSION_CAPTURE_BLUE_SUPPRESS_MARGIN_PERMILLE;
+    for (uint8_t j = 0U; j < count; j++)
+    {
+        if (j == blue_idx)
+        {
+            continue;
+        }
+        const vision_target_t *other = &snap->detection.targets[j];
+        if (other->class_id > VISION_CLASS_BLACK_PYRAMID ||
+            other->class_id == VISION_CLASS_BLUE_CUBE ||
+            other->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+        {
+            continue;
+        }
+        if ((uint32_t)other->score_permille >= min_other_score &&
+            bbox_iou(blue, other) >= MISSION_CAPTURE_BLUE_OVERLAP_IOU)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* 将 P1 目标框底边中点直接投影至地面（跳过合并框剔除并钳位贴底边，防漏检危险块/多块）。 */
@@ -187,13 +267,25 @@ static bool has_p1_blue_hazard(const vision_snapshot_t *snap, const servo_status
     {
         const vision_target_t *tgt = &snap->detection.targets[i];
         if (tgt->class_id != VISION_CLASS_BLUE_CUBE ||
-            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE ||
+            tgt->w < MISSION_CAPTURE_POST_MIN_BOX_PX ||
+            tgt->h < MISSION_CAPTURE_POST_MIN_BOX_PX)
+        {
+            continue;
+        }
+        if (is_overlapping_non_blue_ghost(snap, count, i))
         {
             continue;
         }
         vision_geo_point_t pt;
+        bool gw_valid = false;
+        float gw_mm = 0.0f;
         if (!project_p1_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
-                                    servo->gimbal_pose, &pt, NULL, NULL))
+                                    servo->gimbal_pose, &pt, &gw_valid, &gw_mm))
+        {
+            continue;
+        }
+        if (!gw_valid || gw_mm < VISION_GEO_CUBE_MIN_W_MM)
         {
             continue;
         }
@@ -233,6 +325,10 @@ static bool has_pre_scan_companion_hazard(const vision_snapshot_t *snap,
         float gw_mm = 0.0f;
         if (!project_p1_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
                                     servo->gimbal_pose, &pt, &gw_valid, &gw_mm))
+        {
+            continue;
+        }
+        if (!gw_valid || gw_mm < object_min_width_mm(tgt->class_id))
         {
             continue;
         }
@@ -323,8 +419,9 @@ static void step_pre_scan(uint32_t now_ms)
     {
         return;
     }
-    if (vision_geo_is_settling(&servo, work_snap.rx_ms) ||
-        !is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_OPEN_MS, work_snap.rx_ms, now_ms))
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
+    if (!is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms) ||
+        !is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_OPEN_MS, capture_ms, now_ms))
     {
         return;
     }
@@ -589,6 +686,8 @@ static void step_closing(uint32_t now_ms)
     ctx.vote_green = 0U;
     ctx.vote_black = 0U;
     ctx.vote_orange = 0U;
+    ctx.vote_blue = 0U;
+    ctx.blue_hit_frames = 0U;
     taskEXIT_CRITICAL();
 }
 
@@ -596,6 +695,15 @@ static void step_post_verify(uint32_t now_ms)
 {
     if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_CAPTURE_SCAN_TIMEOUT_MS)
     {
+        taskENTER_CRITICAL();
+        ctx.status.load = (capture_p1_load_t){
+            .type = CAPTURE_LOAD_NONE,
+            .green_count = ctx.vote_green,
+            .black_count = ctx.vote_black,
+            .orange_count = ctx.vote_orange,
+            .blue_count = ctx.vote_blue
+        };
+        taskEXIT_CRITICAL();
         start_reject_sequence(CAPTURE_P1_RES_SCAN_TIMEOUT, false, now_ms);
         return;
     }
@@ -609,8 +717,10 @@ static void step_post_verify(uint32_t now_ms)
     {
         return;
     }
-    if (!is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS,
-                       work_snap.rx_ms, now_ms))
+    /* 扣除视觉管道延迟（推理+线上传输+曝光半宽），确保复检帧全部拍在夹爪彻底闭稳之后。 */
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
+    if (!is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms) ||
+        !is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS, capture_ms, now_ms))
     {
         return;
     }
@@ -635,7 +745,20 @@ static void step_post_verify(uint32_t now_ms)
     {
         const vision_target_t *tgt = &work_snap.detection.targets[i];
         if (tgt->class_id > VISION_CLASS_BLACK_PYRAMID ||
-            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+            tgt->w < MISSION_CAPTURE_POST_MIN_BOX_PX ||
+            tgt->h < MISSION_CAPTURE_POST_MIN_BOX_PX)
+        {
+            continue;
+        }
+        if (tgt->class_id == VISION_CLASS_BLUE_CUBE)
+        {
+            if (tgt->score_permille < MISSION_CAPTURE_POST_BLUE_MIN_SCORE_PERMILLE ||
+                is_overlapping_non_blue_ghost(&work_snap, count, i))
+            {
+                continue;
+            }
+        }
+        else if (tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
         {
             continue;
         }
@@ -644,6 +767,10 @@ static void step_post_verify(uint32_t now_ms)
         float gw_mm = 0.0f;
         if (!project_p1_raw_contact(tgt, work_snap.detection.img_w, work_snap.detection.img_h,
                                     servo.gimbal_pose, &pt, &gw_valid, &gw_mm))
+        {
+            continue;
+        }
+        if (!gw_valid || gw_mm < object_min_width_mm(tgt->class_id))
         {
             continue;
         }
@@ -661,37 +788,26 @@ static void step_post_verify(uint32_t now_ms)
         else if (tgt->class_id == VISION_CLASS_GREEN_CUBE)
         {
             /* 环内双绿块紧贴被合为一个超宽框时按 2 块计，防首趟多块漏判。 */
-            fg = (uint8_t)(fg + ((gw_valid && gw_mm > VISION_GEO_CUBE_MAX_W_MM) ? 2U : 1U));
+            fg = (uint8_t)(fg + ((gw_mm > VISION_GEO_CUBE_MAX_W_MM) ? 2U : 1U));
         }
         else if (tgt->class_id == VISION_CLASS_BLACK_PYRAMID)
         {
-            fk = (uint8_t)(fk + ((gw_valid && gw_mm > VISION_GEO_PYRAMID_MAX_W_MM) ? 2U : 1U));
+            fk = (uint8_t)(fk + ((gw_mm > VISION_GEO_PYRAMID_MAX_W_MM) ? 2U : 1U));
         }
         else if (tgt->class_id == VISION_CLASS_ORANGE_CUBE)
         {
-            fo = (uint8_t)(fo + ((gw_valid && gw_mm > VISION_GEO_ORANGE_MAX_W_MM) ? 2U : 1U));
+            fo = (uint8_t)(fo + ((gw_mm > VISION_GEO_ORANGE_MAX_W_MM) ? 2U : 1U));
         }
-    }
-
-    /* 闭爪复检零容忍蓝块：任一帧环内见蓝立刻松爪倒车 180 mm 脱离。 */
-    if (fb > 0U)
-    {
-        taskENTER_CRITICAL();
-        ctx.status.load = (capture_p1_load_t){
-            .type = CAPTURE_LOAD_NONE,
-            .green_count = fg,
-            .black_count = fk,
-            .orange_count = fo,
-            .blue_count = fb
-        };
-        taskEXIT_CRITICAL();
-        start_reject_sequence(CAPTURE_P1_RES_BLUE_REJECTED, true, now_ms);
-        return;
     }
 
     if (fg > ctx.vote_green) { ctx.vote_green = fg; }
     if (fk > ctx.vote_black) { ctx.vote_black = fk; }
     if (fo > ctx.vote_orange) { ctx.vote_orange = fo; }
+    if (fb > 0U)
+    {
+        ctx.blue_hit_frames++;
+        if (fb > ctx.vote_blue) { ctx.vote_blue = fb; }
+    }
     ctx.status.verify_samples++;
 
     if (ctx.status.verify_samples < MISSION_CAPTURE_VERIFY_FRAMES)
@@ -702,10 +818,33 @@ static void step_post_verify(uint32_t now_ms)
     const uint8_t g = ctx.vote_green;
     const uint8_t k = ctx.vote_black;
     const uint8_t o = ctx.vote_orange;
+    const uint8_t b = ctx.vote_blue;
     const uint8_t total = (uint8_t)(g + k + o);
+
+    /* 闭爪复检蓝块防抖：3 帧中至少 2 帧环内见有效蓝块才判 BLUE_REJECTED 并松爪倒车脱离。 */
+    if (ctx.blue_hit_frames >= MISSION_CAPTURE_BLUE_VERIFY_HITS)
+    {
+        taskENTER_CRITICAL();
+        ctx.status.load = (capture_p1_load_t){
+            .type = CAPTURE_LOAD_NONE,
+            .green_count = g,
+            .black_count = k,
+            .orange_count = o,
+            .blue_count = b
+        };
+        taskEXIT_CRITICAL();
+        start_reject_sequence(CAPTURE_P1_RES_BLUE_REJECTED, true, now_ms);
+        return;
+    }
 
     if (total == 0U)
     {
+        taskENTER_CRITICAL();
+        ctx.status.load = (capture_p1_load_t){
+            .type = CAPTURE_LOAD_NONE,
+            .blue_count = b
+        };
+        taskEXIT_CRITICAL();
         start_reject_sequence(CAPTURE_P1_RES_EMPTY, false, now_ms);
         return;
     }
@@ -724,6 +863,15 @@ static void step_post_verify(uint32_t now_ms)
         }
         else
         {
+            taskENTER_CRITICAL();
+            ctx.status.load = (capture_p1_load_t){
+                .type = CAPTURE_LOAD_NONE,
+                .green_count = g,
+                .black_count = k,
+                .orange_count = o,
+                .blue_count = b
+            };
+            taskEXIT_CRITICAL();
             start_reject_sequence(CAPTURE_P1_RES_FIRST_TRIP_INVALID, true, now_ms);
         }
         return;
@@ -754,6 +902,15 @@ static void step_post_verify(uint32_t now_ms)
         return;
     }
 
+    taskENTER_CRITICAL();
+    ctx.status.load = (capture_p1_load_t){
+        .type = CAPTURE_LOAD_NONE,
+        .green_count = g,
+        .black_count = k,
+        .orange_count = o,
+        .blue_count = b
+    };
+    taskEXIT_CRITICAL();
     start_reject_sequence(CAPTURE_P1_RES_MIXED_REJECTED, true, now_ms);
 }
 

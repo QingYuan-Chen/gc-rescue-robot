@@ -332,7 +332,7 @@ static bool make_box_world(servo_gimbal_pose_t pose, uint8_t class_id, double wx
     return make_box_body(pose, class_id, xb, yb, width_mm, out);
 }
 
-static void inject_frame(const vision_target_t *targets, uint8_t count)
+static void inject_frame_age(const vision_target_t *targets, uint8_t count, uint16_t age_ms)
 {
     vision_frame_t frame;
     memset(&frame, 0, sizeof(frame));
@@ -340,7 +340,7 @@ static void inject_frame(const vision_target_t *targets, uint8_t count)
     frame.msg_type = VISION_MSG_DETECTION;
     frame.session_id = 1U;
     frame.seq = ++sim_seq;
-    frame.payload.detection.age_ms = 10U;
+    frame.payload.detection.age_ms = age_ms;
     frame.payload.detection.img_w = 640U;
     frame.payload.detection.img_h = 480U;
     frame.payload.detection.model_ver = VISION_MODEL_VER_STAGE6_YOLO11N;
@@ -353,6 +353,11 @@ static void inject_frame(const vision_target_t *targets, uint8_t count)
         frame.payload.detection.targets[i] = targets[i];
     }
     assert(vision_obs_on_frame(sim_ms, &frame));
+}
+
+static void inject_frame(const vision_target_t *targets, uint8_t count)
+{
+    inject_frame_age(targets, count, 10U);
 }
 
 static void reset_sim(servo_gimbal_pose_t init_pose, servo_gripper_state_t init_grip)
@@ -571,6 +576,8 @@ static void test_merged_double_green_post_verify(void)
     }
     capture_p1_get_status(&st);
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_FIRST_TRIP_INVALID);
+    assert(st.load.type == CAPTURE_LOAD_NONE && st.load.green_count == 2U &&
+           st.load.blue_count == 0U);
     assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
     assert((x_before_reject - sim_x_mm) > 160.0);
 }
@@ -656,8 +663,16 @@ static void test_blue_triple_safety_gates(void)
     }
     capture_p1_get_status(&st);
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_REJECTED);
+    assert(st.load.type == CAPTURE_LOAD_NONE && st.load.green_count == 1U &&
+           st.load.blue_count == 1U);
     assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
     assert((x_at_close - sim_x_mm) > 160.0);
+
+    char resp[256];
+    char cmd_get[] = "capture get";
+    assert(capture_commands_execute(cmd_get, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "res=BLUE_REJECTED") != NULL);
+    assert(strstr(resp, "load=NONE g=1 k=0 o=0 b=1") != NULL);
 }
 
 /* ======================== 6. 橙块混装退回、空抓松爪与外部急停 ======================== */
@@ -687,6 +702,8 @@ static void test_mixed_empty_and_external_stop(void)
     capture_p1_status_t st;
     capture_p1_get_status(&st);
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
+    assert(st.load.type == CAPTURE_LOAD_NONE && st.load.orange_count == 1U &&
+           st.load.green_count == 1U);
     assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
 
     /* 6b. 闭爪后环空 → 自动松爪报 EMPTY。 */
@@ -799,6 +816,143 @@ static void test_m2_m3_chained_capture_auto(void)
     assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
 }
 
+/* ======================== 8. 视觉管道延迟扣除、蓝块过滤/防抖与拒收诊断保留 ======================== */
+static void test_post_verify_delay_filter_debounce_and_diag(void)
+{
+    /* 8a. 管道延迟扣除：闭爪刚满 350 ms 时收到的滞后模糊帧（t_cap < changed + 350）
+     *     即便带高分蓝块误检也必须被丢弃，等真正闭稳后拍的帧才计入复检。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    const uint16_t pipe_age_ms = 60U; /* 60 + wire(~4) + exp_half(65) = ~129 ms 延迟 */
+    unsigned pre_settled_blue_injected = 0U;
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               205.0, 0.0, 40.0f, &tgts[n])) { n++; }
+            if (sim_servo.gripper_state == SERVO_GRIPPER_CLOSED &&
+                (sim_ms - sim_servo.gripper_changed_ms) < MISSION_GRIPPER_CLOSE_MS + 110U)
+            {
+                /* 仍在管道延迟窗口内：实际采图早于闭爪 350 ms 稳态，应被丢弃。 */
+                assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                     145.0f, 30.0f, 40.0f, &tgts[n]));
+                n++;
+                if ((sim_ms - sim_servo.gripper_changed_ms) >= MISSION_GRIPPER_CLOSE_MS)
+                {
+                    pre_settled_blue_injected++;
+                }
+            }
+            inject_frame_age(tgts, n, pipe_age_ms);
+        }
+        step_10ms();
+    }
+    capture_p1_status_t st;
+    capture_p1_get_status(&st);
+    assert(pre_settled_blue_injected >= 2U);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.type == CAPTURE_LOAD_SUPPLY && st.load.green_count == 1U &&
+           st.load.blue_count == 0U);
+
+    /* 8b. 合理过滤 + 防抖：爪缘小噪点框(<18mm)、低分蓝框(<550)、绿块同位阴影低分鬼影蓝框
+     *     全被过滤；且单帧偶发独立高分蓝块闪烁(1/3 < 2)经防抖不误拒。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool flicker_injected = false;
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[5];
+            uint8_t n = 0U;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               205.0, 0.0, 40.0f, &tgts[n]))
+            {
+                tgts[n].score_permille = 900U;
+                n++;
+            }
+            capture_p1_status_t cur;
+            capture_p1_get_status(&cur);
+            if (cur.state == CAPTURE_P1_POST_VERIFY && n >= 1U)
+            {
+                /* 1) 同位置低分鬼影蓝框（IoU=1.0, 900 >= 620 + 100）：应被抑制。 */
+                tgts[n] = tgts[0];
+                tgts[n].class_id = VISION_CLASS_BLUE_CUBE;
+                tgts[n].score_permille = 620U;
+                n++;
+                /* 2) 贴底边爪缘小噪点蓝框（gw_mm < 18 mm）：应被最小宽度过滤。 */
+                tgts[n] = (vision_target_t){
+                    .class_id = VISION_CLASS_BLUE_CUBE,
+                    .track_id = 2U,
+                    .score_permille = 820U,
+                    .cx = 304U,
+                    .cy = 468U,
+                    .w = 24U,
+                    .h = 14U
+                };
+                n++;
+                /* 3) 低于闭爪蓝块门槛(550)的独立蓝框：应被过滤。 */
+                assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                     145.0f, 35.0f, 40.0f, &tgts[n]));
+                tgts[n].score_permille = 500U;
+                n++;
+                /* 4) 在进入稳态后的第 1 帧注入 1 次独立高分蓝块闪烁（1/3 帧）：防抖应放行。 */
+                if (!flicker_injected &&
+                    (sim_ms - sim_servo.gripper_changed_ms) >= MISSION_GRIPPER_CLOSE_MS + 100U)
+                {
+                    assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                         145.0f, -35.0f, 40.0f, &tgts[n]));
+                    tgts[n].score_permille = 850U;
+                    n++;
+                    flicker_injected = true;
+                }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(flicker_injected);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.type == CAPTURE_LOAD_SUPPLY && st.load.green_count == 1U &&
+           st.load.blue_count == 0U);
+
+    /* 8c. 安全边界：重叠蓝/绿分差不足 100（如 620 vs 580 难分真伪）持续命中 >= 2 帧，
+     *     绝不误抑制，必须安全判 BLUE_REJECTED 并完整保留 g=1 b=1 诊断计数。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               205.0, 0.0, 40.0f, &tgts[n]))
+            {
+                tgts[n].score_permille = 620U;
+                n++;
+            }
+            if (sim_servo.gripper_state == SERVO_GRIPPER_CLOSED && n >= 1U)
+            {
+                tgts[n] = tgts[0];
+                tgts[n].class_id = VISION_CLASS_BLUE_CUBE;
+                tgts[n].score_permille = 580U;
+                n++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_REJECTED);
+    assert(st.load.type == CAPTURE_LOAD_NONE && st.load.green_count == 1U &&
+           st.load.blue_count == 1U);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+}
+
 int main(void)
 {
     test_first_trip_green_ok();
@@ -808,7 +962,8 @@ int main(void)
     test_blue_triple_safety_gates();
     test_mixed_empty_and_external_stop();
     test_m2_m3_chained_capture_auto();
+    test_post_verify_delay_filter_debounce_and_diag();
     assert(critical == 0U);
-    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto)");
+    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce)");
     return 0;
 }
