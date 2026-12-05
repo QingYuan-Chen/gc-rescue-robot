@@ -20,12 +20,15 @@ set(app_sources
     debug/capture_commands.c
     debug/chassis_commands.c
     debug/deliver_commands.c
+    debug/mission_commands.c
     debug/motor_commands.c
     debug/speed_commands.c
     debug/vision_commands.c
     mission/approach_p0.c
     mission/capture_p1.c
     mission/mission_deliver.c
+    mission/mission_opening.c
+    mission/mission_select.c
     perception/vision_geo.c
     perception/vision_obs.c
     protocol/vision_protocol.c
@@ -47,6 +50,14 @@ set_source_files_properties(${app_sources}
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
 )
 
+# 已验收的基础驱动与 CLI 解析在 Debug 下采用 -Os -g，为 M5/M6 任务状态机保留内部 Flash 余量。
+set_property(SOURCE
+    bsp/board_outputs.c bsp/debug_uart.c bsp/gimbal_key.c bsp/servo.c bsp/imu.c bsp/mode_key.c
+    bsp/vision_uart.c bsp/encoder.c bsp/motor.c bsp/qspi_flash.c bsp/soft_i2c.c bsp/ssd1306.c bsp/time_us.c
+    debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c
+    debug/mission_commands.c debug/motor_commands.c debug/speed_commands.c debug/vision_commands.c debug/debug_console.c
+    TARGET_DIRECTORY rescue.elf APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>")
+
 # 有限数校验必须在 Release 中保留 IEEE 浮点语义。
-set_property(SOURCE control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c perception/vision_geo.c runtime/wheel_io.c runtime/chassis.c runtime/motion_history.c mission/approach_p0.c mission/capture_p1.c mission/mission_deliver.c debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c debug/speed_commands.c
+set_property(SOURCE control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c perception/vision_geo.c runtime/wheel_io.c runtime/chassis.c runtime/motion_history.c mission/approach_p0.c mission/capture_p1.c mission/mission_deliver.c mission/mission_opening.c mission/mission_select.c debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c debug/mission_commands.c debug/speed_commands.c
     TARGET_DIRECTORY rescue.elf APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)

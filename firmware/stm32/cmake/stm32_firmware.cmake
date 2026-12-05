@@ -3,19 +3,7 @@ set(hal_dir Drivers/STM32H7xx_HAL_Driver)
 set(freertos_dir Middlewares/Third_Party/FreeRTOS/Source)
 set(linker_script ${CMAKE_CURRENT_SOURCE_DIR}/STM32H750VBTX_FLASH.ld)
 
-add_executable(rescue.elf
-    Core/Startup/startup_stm32h750vbtx.s
-    Core/Src/main.c
-    Core/Src/freertos.c
-    Core/Src/gpio.c
-    Core/Src/tim.c
-    Core/Src/usart.c
-    Core/Src/stm32h7xx_hal_msp.c
-    Core/Src/stm32h7xx_hal_timebase_tim.c
-    Core/Src/stm32h7xx_it.c
-    Core/Src/syscalls.c
-    Core/Src/sysmem.c
-    Core/Src/system_stm32h7xx.c
+set(vendor_sources
     ${hal_dir}/Src/stm32h7xx_hal.c
     ${hal_dir}/Src/stm32h7xx_hal_cortex.c
     ${hal_dir}/Src/stm32h7xx_hal_gpio.c
@@ -40,7 +28,33 @@ add_executable(rescue.elf
     ${freertos_dir}/CMSIS_RTOS_V2/cmsis_os2.c
     ${freertos_dir}/portable/GCC/ARM_CM4F/port.c
     ${freertos_dir}/portable/MemMang/heap_4.c
+)
+
+set(generated_core_sources
+    Core/Src/main.c
+    Core/Src/freertos.c
+    Core/Src/gpio.c
+    Core/Src/tim.c
+    Core/Src/usart.c
+    Core/Src/stm32h7xx_hal_msp.c
+    Core/Src/stm32h7xx_hal_timebase_tim.c
+    Core/Src/stm32h7xx_it.c
+    Core/Src/syscalls.c
+    Core/Src/sysmem.c
+    Core/Src/system_stm32h7xx.c
+)
+
+add_executable(rescue.elf
+    Core/Startup/startup_stm32h750vbtx.s
+    ${generated_core_sources}
+    ${vendor_sources}
     ${linker_script}
+)
+
+# Debug 预设保留核心任务代码调试体验，其余基础驱动/HAL/FreeRTOS 使用 -Os -g 控制内部 128 KB Flash 占用。
+set_source_files_properties(${generated_core_sources} ${vendor_sources}
+    TARGET_DIRECTORY rescue.elf
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>"
 )
 
 set_target_properties(rescue.elf PROPERTIES

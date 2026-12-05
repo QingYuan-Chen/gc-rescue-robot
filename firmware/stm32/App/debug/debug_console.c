@@ -3,6 +3,7 @@
 #include "capture_commands.h"
 #include "chassis_commands.h"
 #include "deliver_commands.h"
+#include "mission_commands.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
 #include "vision_commands.h"
@@ -15,6 +16,7 @@
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
+#include "mission/mission_opening.h"
 #include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
@@ -145,8 +147,10 @@ static void report_mode(void)
     mode_ui_status_t mode;
     mode_ui_get_status(&mode);
     snprintf(response, sizeof(response),
-             "OK mode value=%s display_ready=%u addr=0x%02x switches=%lu errors=%lu\r\n",
+             "OK mode value=%s corner=%s ui=%s display_ready=%u addr=0x%02x switches=%lu errors=%lu\r\n",
              mode.mode == ROBOT_MODE_RED ? "RED" : "BLUE",
+             mode_ui_corner_name(mode.corner),
+             mode_ui_state_name(mode.ui_state),
              mode.display_ready ? 1U : 0U, (unsigned)mode.i2c_address,
              (unsigned long)mode.switch_count, (unsigned long)mode.write_error_count);
     write_text(response);
@@ -197,8 +201,9 @@ static void report_servo(void)
 
 static void execute_servo_command(const char *args)
 {
-    if (approach_p0_is_active() || capture_p1_is_active() || mission_deliver_is_active() ||
-        capture_commands_auto_active() || deliver_commands_auto_active())
+    if (mission_opening_is_active() || approach_p0_is_active() || capture_p1_is_active() ||
+        mission_deliver_is_active() || capture_commands_auto_active() ||
+        deliver_commands_auto_active())
     {
         write_text("ERR servo busy (mission active)\r\n");
         return;
@@ -326,6 +331,20 @@ static void execute_line(char *line)
     else if (vision_commands_execute(line, HAL_GetTick(), write_text))
     {
     }
+    else if (mission_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
+    {
+        write_text(response);
+    }
+    else if (mission_opening_is_active() &&
+             (strncmp(line, "approach start", 14U) == 0 ||
+              strncmp(line, "capture start", 13U) == 0 ||
+              strncmp(line, "capture auto", 12U) == 0 ||
+              strncmp(line, "deliver start", 13U) == 0 ||
+              strncmp(line, "deliver push", 12U) == 0 ||
+              strncmp(line, "deliver auto", 12U) == 0))
+    {
+        write_text("ERR rejected (mission active)\r\n");
+    }
     else if (approach_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
     {
         write_text(response);
@@ -361,7 +380,9 @@ static void execute_line(char *line)
                    "capture stop | capture get | "
                    "deliver start/push [supply|pyramid|casualty] [first|unlock] [turn|noturn] | "
                    "deliver auto [safe|green|orange|black] [v] [first|unlock] [turn|noturn] | "
-                   "deliver stop/get/cfg | deliver set <param> <val> | deliver anchor [clear]\r\n");
+                   "deliver stop/get/cfg | deliver set <param> <val> | deliver anchor [clear] | "
+                   "mission first [auto|s1|s2|s3|s4] [nobump] | mission corner <auto|s1..s4> | "
+                   "mission stop/get/cfg | mission set <param> <val>\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {

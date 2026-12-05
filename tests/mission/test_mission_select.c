@@ -1,0 +1,210 @@
+#include "bsp/servo.h"
+#include "config/vision_calib_config.h"
+#include "mission/mission_select.h"
+#include "perception/vision_obs.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static unsigned critical;
+void test_enter(void) { critical++; }
+void test_exit(void) { assert(critical != 0U); critical--; }
+
+static bool project_ground_to_pixel(float x_mm, float y_mm, float *u_out, float *v_out)
+{
+    const float h[9] = {
+        VISION_CALIB_H_P0_00, VISION_CALIB_H_P0_01, VISION_CALIB_H_P0_02,
+        VISION_CALIB_H_P0_10, VISION_CALIB_H_P0_11, VISION_CALIB_H_P0_12,
+        VISION_CALIB_H_P0_20, VISION_CALIB_H_P0_21, VISION_CALIB_H_P0_22
+    };
+    const double det =
+        (double)h[0] * ((double)h[4] * h[8] - (double)h[5] * h[7]) -
+        (double)h[1] * ((double)h[3] * h[8] - (double)h[5] * h[6]) +
+        (double)h[2] * ((double)h[3] * h[7] - (double)h[4] * h[6]);
+    if (fabs(det) < 1e-12) { return false; }
+
+    const double inv[9] = {
+        ((double)h[4] * h[8] - (double)h[5] * h[7]) / det,
+        ((double)h[2] * h[7] - (double)h[1] * h[8]) / det,
+        ((double)h[1] * h[5] - (double)h[2] * h[4]) / det,
+        ((double)h[5] * h[6] - (double)h[3] * h[8]) / det,
+        ((double)h[0] * h[8] - (double)h[2] * h[6]) / det,
+        ((double)h[2] * h[3] - (double)h[0] * h[5]) / det,
+        ((double)h[3] * h[7] - (double)h[4] * h[6]) / det,
+        ((double)h[1] * h[6] - (double)h[0] * h[7]) / det,
+        ((double)h[0] * h[4] - (double)h[1] * h[3]) / det
+    };
+    const double den = inv[6] * x_mm + inv[7] * y_mm + inv[8];
+    if (fabs(den) < 1e-9) { return false; }
+    const double xn = (inv[0] * x_mm + inv[1] * y_mm + inv[2]) / den;
+    const double yn = (inv[3] * x_mm + inv[4] * y_mm + inv[5]) / den;
+    const double r2 = xn * xn + yn * yn;
+    const double rad = 1.0 + (double)VISION_CALIB_K1 * r2 + (double)VISION_CALIB_K2 * r2 * r2;
+    const double xd = xn * rad + 2.0 * VISION_CALIB_P1 * xn * yn + VISION_CALIB_P2 * (r2 + 2.0 * xn * xn);
+    const double yd = yn * rad + VISION_CALIB_P1 * (r2 + 2.0 * yn * yn) + 2.0 * VISION_CALIB_P2 * xn * yn;
+    *u_out = (float)(VISION_CALIB_FX * xd + VISION_CALIB_CX);
+    *v_out = (float)(VISION_CALIB_FY * yd + VISION_CALIB_CY);
+    return true;
+}
+
+static vision_target_t make_obj(uint8_t cls, float x_mm, float y_mm, float w_mm)
+{
+    float uc = 0.0f, vc = 0.0f, ul = 0.0f, vl = 0.0f, ur = 0.0f, vr = 0.0f;
+    assert(project_ground_to_pixel(x_mm, y_mm, &uc, &vc));
+    assert(project_ground_to_pixel(x_mm, y_mm + 0.5f * w_mm, &ul, &vl));
+    assert(project_ground_to_pixel(x_mm, y_mm - 0.5f * w_mm, &ur, &vr));
+    const uint16_t w = (uint16_t)lroundf(fabsf(ur - ul));
+    const uint16_t h = w >= 12U ? w : 12U;
+    return (vision_target_t){
+        .class_id = cls,
+        .score_permille = 920U,
+        .cx = (uint16_t)lroundf(uc),
+        .cy = (uint16_t)lroundf(vc - 0.5f * (float)h),
+        .w = w,
+        .h = h
+    };
+}
+
+static vision_snapshot_t make_snap(const vision_target_t *tgts, uint8_t n)
+{
+    vision_snapshot_t s;
+    memset(&s, 0, sizeof(s));
+    s.link_state = VISION_LINK_OK_TARGETS;
+    s.fresh = true;
+    s.detection.img_w = 640U;
+    s.detection.img_h = 480U;
+    s.detection.target_count = n;
+    for (uint8_t i = 0U; i < n; i++) { s.detection.targets[i] = tgts[i]; }
+    return s;
+}
+
+int main(void)
+{
+    const servo_status_t servo_p0 = {
+        .gimbal_pose = SERVO_GIMBAL_SEARCH,
+        .gripper_state = SERVO_GRIPPER_OPEN,
+        .gimbal_changed_ms = 100U,
+        .gripper_changed_ms = 100U,
+        .running = true
+    };
+    const uint32_t now_ms = 1000U;
+    mission_select_result_t res;
+
+    /* 1. 两个孤立绿块：选综合代价更小的近块。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 750.0f, 120.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 520.0f, -20.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.target_index == 1U && res.reason == MISSION_SELECT_OK);
+    }
+
+    /* 2. 近处合并宽绿块（85 mm）必须被单块宽度门限拦截，改选远处单绿块。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 450.0f, 0.0f, 85.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 720.0f, 140.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.target_index == 1U);
+    }
+
+    /* 3. 100 mm 邻域内有其他目标（如黑锥 70 mm 处）-> 隔离淘汰。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 560.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 580.0f, 65.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_ISOLATION && res.rejected_isolation == 1U);
+    }
+
+    /* 4. 蓝块距候选绿块 < 140 mm -> 蓝块淘汰。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 620.0f, 120.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_BLUE && res.rejected_blue == 1U);
+    }
+
+    /* 5. 蓝块挡在接近走廊内（X=380, Y=+120 位于到 (780, 0) 的 180 mm 半宽走廊内）-> 拦截；
+     *    若蓝块在走廊外侧（Y=+250 > 180 且距绿块 > 140）-> 正常放行。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 780.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 380.0f, 120.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_BLUE);
+
+        tgts[1] = make_obj(VISION_CLASS_BLUE_CUBE, 400.0f, 240.0f, 40.0f);
+        snap = make_snap(tgts, 2U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.target_index == 0U);
+    }
+
+    /* 6. 落在本方红基地内与对方蓝基地外扩 15% 内的绿块必须剔除。 */
+    {
+        vision_target_t g_in_own = make_obj(VISION_CLASS_GREEN_CUBE, 680.0f, 0.0f, 40.0f);
+        vision_target_t own_base = {
+            .class_id = VISION_CLASS_RED_BASE, .score_permille = 940U,
+            .cx = g_in_own.cx, .cy = g_in_own.cy, .w = 240U, .h = 90U
+        };
+        vision_target_t tgts[2] = {own_base, g_in_own};
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_BASE_ZONE && res.rejected_base_zone == 1U);
+
+        /* 对方蓝基地外扩 15% 缓冲区内的绿块也必须剔除。 */
+        vision_target_t opp_base = {
+            .class_id = VISION_CLASS_BLUE_BASE, .score_permille = 940U,
+            .cx = (uint16_t)(g_in_own.cx + 115U), .cy = g_in_own.cy, .w = 200U, .h = 90U
+        };
+        tgts[0] = opp_base;
+        snap = make_snap(tgts, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_BASE_ZONE);
+    }
+
+    /* 7. 开局前向中心簇早停哨兵：能检出合并大簇，忽略远于 max_x 或走廊外的目标。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 490.0f, 50.0f, 120.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 820.0f, 0.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        float min_x = 0.0f;
+        assert(mission_select_has_forward_cluster(&snap, &servo_p0, now_ms,
+                                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                                  540.0f, 220.0f, &min_x));
+        assert(min_x > 460.0f && min_x < 520.0f);
+
+        tgts[0] = make_obj(VISION_CLASS_GREEN_CUBE, 490.0f, 290.0f, 40.0f);
+        snap = make_snap(tgts, 2U);
+        assert(!mission_select_has_forward_cluster(&snap, &servo_p0, now_ms,
+                                                   VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                                   540.0f, 220.0f, &min_x));
+    }
+
+    assert(critical == 0U);
+    puts("PASS: mission_select (first-trip isolated green, merged/iso/blue/corridor/base guards, cluster sentinel)");
+    return 0;
+}

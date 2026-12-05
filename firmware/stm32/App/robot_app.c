@@ -1,32 +1,84 @@
 #include "robot_app.h"
 
+#include "bsp/gimbal_key.h"
+#include "bsp/imu.h"
+#include "bsp/mode_key.h"
+#include "bsp/motor.h"
+#include "bsp/qspi_flash.h"
+#include "bsp/servo.h"
+#include "config/wheel_config.h"
 #include "debug/capture_commands.h"
 #include "debug/deliver_commands.h"
+#include "main.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
+#include "mission/mission_opening.h"
+#include "perception/vision_obs.h"
 #include "runtime/chassis.h"
-#include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
+#include "runtime/mode_ui.h"
 #include "runtime/motion_history.h"
 #include "runtime/runtime_monitor.h"
-#include "bsp/gimbal_key.h"
-#include "bsp/imu.h"
-#include "bsp/servo.h"
-#include "bsp/motor.h"
-#include "bsp/qspi_flash.h"
 #include "runtime/wheel_io.h"
-#include "config/wheel_config.h"
-#include "main.h"
 
-#include "cmsis_os2.h"
 #include "FreeRTOS.h"
+#include "cmsis_os2.h"
 #include "task.h"
+
+#define ROBOT_APP_RAD_TO_DEG 57.2957795f
 
 /* 仅由 robot_task 单线程读写，静态复用以避免常驻任务栈帧。 */
 static wheel_io_status_t wheel_snap;
 static heading_status_t heading_snap;
 static chassis_status_t chassis_snap;
+static vision_snapshot_t vision_snap;
+static mode_ui_run_info_t ui_run_info;
+
+static void toggle_debug_gimbal(void)
+{
+    servo_status_t servo;
+    servo_get_status(&servo);
+    const servo_gimbal_pose_t next =
+        (servo.gimbal_pose == SERVO_GIMBAL_OVERLOOK) ? SERVO_GIMBAL_SEARCH : SERVO_GIMBAL_OVERLOOK;
+    (void)servo_set_gimbal(next);
+}
+
+static bool any_mission_active(void)
+{
+    return mission_opening_is_active() || approach_p0_is_active() || capture_p1_is_active() ||
+           mission_deliver_is_active() || capture_commands_auto_active() ||
+           deliver_commands_auto_active();
+}
+
+static const char *active_mission_state_name(void)
+{
+    if (mission_opening_is_active())
+    {
+        mission_opening_status_t st;
+        mission_opening_get_status(&st);
+        return mission_opening_state_name(st.state);
+    }
+    if (mission_deliver_is_active())
+    {
+        mission_deliver_status_t st;
+        mission_deliver_get_status(&st);
+        return mission_deliver_state_name(st.state);
+    }
+    if (capture_p1_is_active())
+    {
+        capture_p1_status_t st;
+        capture_p1_get_status(&st);
+        return capture_p1_state_name(st.state);
+    }
+    if (approach_p0_is_active())
+    {
+        approach_p0_status_t st;
+        approach_p0_get_status(&st);
+        return approach_p0_state_name(st.state);
+    }
+    return "IDLE";
+}
 
 void robot_app_run(void)
 {
@@ -41,9 +93,11 @@ void robot_app_run(void)
     approach_p0_init();
     capture_p1_init();
     mission_deliver_init();
+    mission_opening_init();
     capture_commands_init();
     deliver_commands_init();
     servo_init();
+    mode_key_init();
     gimbal_key_init();
     /* 外设初始化偶发失败时保持输出关闭并周期重试，不进入死循环锁死整车。 */
     while (!wheel_io_init(next_tick))
@@ -51,7 +105,8 @@ void robot_app_run(void)
         osDelay(100U);
         next_tick = osKernelGetTickCount();
     }
-    gimbal_switch_init(HAL_GetTick(), gimbal_key_pressed());
+    mode_ui_keys_init(HAL_GetTick(), mode_key_pressed(), gimbal_key_pressed());
+
     for (;;)
     {
         /* 按绝对时刻推进，避免把每轮处理耗时叠加进采样周期。 */
@@ -64,12 +119,7 @@ void robot_app_run(void)
         }
         const uint32_t hal_ms = HAL_GetTick();
         imu_poll_recover(hal_ms);
-        if (!approach_p0_is_active() && !capture_p1_is_active() &&
-            !mission_deliver_is_active() && !capture_commands_auto_active() &&
-            !deliver_commands_auto_active())
-        {
-            (void)gimbal_switch_step(hal_ms, gimbal_key_pressed());
-        }
+
         /* 所有正常电机输出均由该任务执行；无有效命令时保持双低。 */
         wheel_io_step(tick, delayed);
         heading_update(hal_ms);
@@ -77,12 +127,67 @@ void robot_app_run(void)
         heading_get_status(&heading_snap);
         chassis_get_status(&chassis_snap);
         motion_history_step(hal_ms, &wheel_snap, &heading_snap, &chassis_snap);
+
+        /* 100 Hz 统一采样 PC1/PC2 双键：CONFIG 选队色/出发角/长按武装，ARMED PC2 一键发车，RUNNING 任一键急停。 */
+        vision_obs_get_snapshot(hal_ms, &vision_snap);
+        const bool vis_ok = (vision_snap.link_state == VISION_LINK_OK_TARGETS ||
+                             vision_snap.link_state == VISION_LINK_OK_EMPTY);
+        const bool self_check_ok = heading_snap.valid && vis_ok;
+        const mode_ui_event_t ui_evt =
+            mode_ui_poll_keys(hal_ms, mode_key_pressed(), gimbal_key_pressed(), self_check_ok);
+
+        if (ui_evt == MODE_UI_EVT_LAUNCH)
+        {
+            const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
+            const robot_start_corner_t corner = mode_ui_get_corner();
+            if (any_mission_active() || !mission_opening_start(team_is_red, corner, false, hal_ms))
+            {
+                mode_ui_set_running(false);
+            }
+        }
+        else if (ui_evt == MODE_UI_EVT_ESTOP)
+        {
+            mission_opening_abort();
+            approach_p0_abort();
+            capture_p1_abort();
+            mission_deliver_abort();
+            chassis_brake_stop();
+        }
+        else if (ui_evt == MODE_UI_EVT_GIMBAL_TOGGLE && !any_mission_active())
+        {
+            toggle_debug_gimbal();
+        }
+
         approach_p0_step(hal_ms);
         capture_p1_step(hal_ms);
         mission_deliver_step(hal_ms);
+        mission_opening_step(hal_ms);
         capture_commands_step(hal_ms);
         deliver_commands_step(hal_ms);
         chassis_step(tick);
+
+        const bool busy = any_mission_active();
+        if (!busy && mode_ui_get_ui_state() == ROBOT_UI_RUNNING)
+        {
+            mode_ui_set_running(false);
+        }
+
+        float anc_rad = 0.0f;
+        const bool anc_ok = motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL);
+        mission_opening_status_t open_st;
+        mission_opening_get_status(&open_st);
+        ui_run_info = (mode_ui_run_info_t){
+            .imu_valid = heading_snap.valid,
+            .vision_ok = vis_ok,
+            .anchor_valid = anc_ok,
+            .unlocked = open_st.unlocked,
+            .retries = open_st.retries,
+            .anchor_deg = anc_rad * ROBOT_APP_RAD_TO_DEG,
+            .yaw_deg = heading_snap.yaw_rad * ROBOT_APP_RAD_TO_DEG,
+            .state_name = active_mission_state_name()
+        };
+        mode_ui_update_run_info(&ui_run_info);
+
         runtime_monitor_sample(tick, delayed);
         taskENTER_CRITICAL();
         motor_guard_complete(HAL_GetTick());
