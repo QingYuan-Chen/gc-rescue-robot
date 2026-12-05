@@ -274,7 +274,8 @@ static void execute_line(char *line)
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
                    "mode get | servo get | qspi get | vision get | vision base [red|blue] | "
-                   "vision stat | vision cfg <pose> <mask_hex> <conf> [hud] | "
+                   "vision stream on [ms]|off | vision stat | "
+                   "vision cfg <pose> <mask_hex> <conf> [hud] | "
                    "approach start [safe|green|orange|black] [v_mm_s] | "
                    "approach stop | approach get | motion get\r\n");
     }
@@ -411,6 +412,13 @@ void debug_console_run(void)
             if (length != 0U || !debug_uart_try_sample(response, (uint16_t)strlen(response)))
             {
                 speed_commands_wave_dropped();
+            }
+        }
+        if (vision_commands_stream_due(HAL_GetTick(), response, sizeof(response)))
+        {
+            if (length == 0U)
+            {
+                (void)debug_uart_try_sample(response, (uint16_t)strlen(response));
             }
         }
         if (report_ms != 0U && tick - last_report_tick >= report_ms)

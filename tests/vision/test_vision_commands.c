@@ -1,8 +1,10 @@
 #include "bsp/servo.h"
 #include "bsp/vision_uart.h"
 #include "debug/vision_commands.h"
+#include "mission/approach_p0.h"
 #include "perception/vision_obs.h"
 #include "runtime/mode_ui.h"
+#include "runtime/motion_history.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -14,6 +16,8 @@ static size_t output_len;
 static vision_uart_status_t stub_uart_status;
 static servo_status_t stub_servo_status;
 static robot_mode_t stub_mode = ROBOT_MODE_RED;
+static approach_p0_status_t stub_app_status;
+static bool stub_comp_ok = true;
 static vision_set_config_t last_sent_cfg;
 static bool last_sent_ack;
 static unsigned sent_count;
@@ -42,6 +46,42 @@ bool vision_uart_send_config(const vision_set_config_t *cfg, bool need_ack)
 void vision_uart_get_status(vision_uart_status_t *status)
 {
     *status = stub_uart_status;
+}
+
+uint32_t motion_history_estimate_capture_ms(uint32_t now_ms, const vision_snapshot_t *snap)
+{
+    (void)snap;
+    return now_ms - 40U;
+}
+
+bool motion_history_compensate_point(uint32_t capture_ms, uint32_t now_ms,
+                                     float x_cap_mm, float y_cap_mm,
+                                     float *out_x_now_mm, float *out_y_now_mm)
+{
+    (void)capture_ms;
+    (void)now_ms;
+    if (!stub_comp_ok)
+    {
+        return false;
+    }
+    *out_x_now_mm = x_cap_mm - 20.0f;
+    *out_y_now_mm = y_cap_mm;
+    return true;
+}
+
+void approach_p0_get_status(approach_p0_status_t *out)
+{
+    *out = stub_app_status;
+}
+
+const char *approach_p0_state_name(approach_p0_state_t state)
+{
+    return (state == APPROACH_P0_DRIVING) ? "DRIVING" : "IDLE";
+}
+
+const char *approach_p0_result_name(approach_p0_result_t result)
+{
+    return (result == APPROACH_P0_RES_OK) ? "OK" : "NONE";
 }
 
 static void reset_out(void)
@@ -167,6 +207,57 @@ int main(void)
     char cmd_bad[] = "vision cfg 9 0x0F 400";
     assert(vision_commands_execute(cmd_bad, 1010U, capture_emit));
     assert(strstr(output_buf, "ERR vision cfg") != NULL);
+
+    /* 实时视觉测距流：默认关闭，支持 vision stream on [40..2000] / off，单行长度 <= 192 B。 */
+    char stream_line[256];
+    assert(!vision_commands_stream_due(1030U, stream_line, sizeof(stream_line)));
+
+    reset_out();
+    char cmd_stream_bad[] = "vision stream on 10";
+    assert(vision_commands_execute(cmd_stream_bad, 1030U, capture_emit));
+    assert(strstr(output_buf, "ERR vision stream") != NULL);
+
+    reset_out();
+    char cmd_stream_on[] = "vision stream on 50";
+    assert(vision_commands_execute(cmd_stream_on, 1030U, capture_emit));
+    assert(strstr(output_buf, "OK vision stream on period_ms=50") != NULL);
+
+    /* 当前帧为本方红基地 + 贴地隔板，首次触发应立即输出 DIV 引导行，周期内节流。 */
+    stub_app_status.state = APPROACH_P0_DRIVING;
+    stub_app_status.remaining_mm = 310.0f;
+    assert(vision_commands_stream_due(1030U, stream_line, sizeof(stream_line)));
+    assert(strlen(stream_line) <= 192U);
+    assert(strstr(stream_line, "VIS t=1030 s=43 P0 DIV ") != NULL);
+    assert(strstr(stream_line, "r=0.50") != NULL);
+    assert(!vision_commands_stream_due(1060U, stream_line, sizeof(stream_line)));
+
+    /* 注入绿块帧，周期到达后输出原始坐标 (x, y, r, a, gw) 与延迟补偿坐标 (cx, cy) 及 approach 进度。 */
+    memset(&frame, 0, sizeof(frame));
+    frame.version = VISION_PROTO_VERSION;
+    frame.msg_type = VISION_MSG_DETECTION;
+    frame.session_id = 0x55U;
+    frame.seq = 44U;
+    frame.payload.detection.age_ms = 20U;
+    frame.payload.detection.img_w = 640U;
+    frame.payload.detection.img_h = 480U;
+    frame.payload.detection.model_ver = 6U;
+    frame.payload.detection.pose_id = 1U;
+    frame.payload.detection.status = VISION_STATUS_OK;
+    frame.payload.detection.target_count = 1U;
+    frame.payload.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 920U,
+        .cx = 320U, .cy = 210U, .w = 60U, .h = 60U};
+    assert(vision_obs_on_frame(1080U, &frame));
+    assert(vision_commands_stream_due(1080U, stream_line, sizeof(stream_line)));
+    assert(strlen(stream_line) <= 192U);
+    assert(strstr(stream_line, "VIS t=1080 s=44 P0 G_CUBE(92%)") != NULL);
+    assert(strstr(stream_line, "cx=") != NULL && strstr(stream_line, "app=DRIVING rem=310") != NULL);
+
+    reset_out();
+    char cmd_stream_off[] = "vision stream off";
+    assert(vision_commands_execute(cmd_stream_off, 1100U, capture_emit));
+    assert(strstr(output_buf, "OK vision stream off") != NULL);
+    assert(!vision_commands_stream_due(1200U, stream_line, sizeof(stream_line)));
 
     char cmd_other[] = "imu get";
     assert(!vision_commands_execute(cmd_other, 1010U, capture_emit));
