@@ -31,6 +31,8 @@ static bool has_refreshed;
 
 /* 仅由 oled_task（或主机测试单线程）访问，静态复用以大幅降低任务栈占用。 */
 static vision_snapshot_t ui_vision_snap;
+static vision_geo_primary_t ui_primary;
+static vision_base_nav_t ui_base_nav;
 static char displayed_lines[MODE_UI_LINE_COUNT][MODE_UI_LINE_CAPACITY];
 static char pending_lines[MODE_UI_LINE_COUNT][MODE_UI_LINE_CAPACITY];
 
@@ -77,18 +79,16 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     vision_obs_get_snapshot(now_ms, &ui_vision_snap);
 
     const bool team_is_red = (mode == ROBOT_MODE_RED);
-    vision_geo_primary_t primary;
     const bool has_primary = vision_geo_select_primary(
         &ui_vision_snap, &servo, now_ms, VISION_MASK_ALL_OBJECTS,
-        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &primary);
-    const bool settling = (primary.geo.status == VISION_GEO_ERR_SETTLING);
+        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &ui_primary);
+    const bool settling = (ui_primary.geo.status == VISION_GEO_ERR_SETTLING);
 
-    vision_base_nav_t base_nav;
-    memset(&base_nav, 0, sizeof(base_nav));
-    if (!has_primary && !primary.has_rejected && !settling)
+    memset(&ui_base_nav, 0, sizeof(ui_base_nav));
+    if (!has_primary && !ui_primary.has_rejected && !settling)
     {
         vision_geo_eval_base_nav(&ui_vision_snap, &servo, now_ms, team_is_red,
-                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &base_nav);
+                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &ui_base_nav);
     }
 
     const char *mode_short = team_is_red ? "RED " : "BLUE";
@@ -131,33 +131,33 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     }
 
     /* 仅检测到本方基地/贴地隔板（无有效/被拒物块）时，直接显示基地引导与 r 值。 */
-    if (!has_primary && !primary.has_rejected && base_nav.own_base_seen)
+    if (!has_primary && !ui_primary.has_rejected && ui_base_nav.own_base_seen)
     {
         char b_sign = '+';
         unsigned b_int = 0U, b_frac = 0U;
-        split_deg10(base_nav.own_base_bearing_deg, &b_sign, &b_int, &b_frac);
+        split_deg10(ui_base_nav.own_base_bearing_deg, &b_sign, &b_int, &b_frac);
 
-        if (base_nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED)
+        if (ui_base_nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED)
         {
-            if (base_nav.divider_rel_valid)
+            if (ui_base_nav.divider_rel_valid)
             {
-                unsigned r_pct = (unsigned)round_to_long(base_nav.divider_rel_pos * 100.0f);
+                unsigned r_pct = (unsigned)round_to_long(ui_base_nav.divider_rel_pos * 100.0f);
                 if (r_pct > 100U) { r_pct = 100U; }
                 snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "DIV %s r=%u.%02u",
-                         vision_geo_status_name(base_nav.divider_geo_status),
+                         vision_geo_status_name(ui_base_nav.divider_geo_status),
                          r_pct / 100U, r_pct % 100U);
             }
             else
             {
                 snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "DIV %s LR_CLIP",
-                         vision_geo_status_name(base_nav.divider_geo_status));
+                         vision_geo_status_name(ui_base_nav.divider_geo_status));
             }
             snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "X:%+ldmm Y:%+ldmm",
-                     clamp_mm_display(base_nav.divider_x_mm),
-                     clamp_mm_display(base_nav.divider_y_mm));
+                     clamp_mm_display(ui_base_nav.divider_x_mm),
+                     clamp_mm_display(ui_base_nav.divider_y_mm));
             char d_sign = '+';
             unsigned d_int = 0U, d_frac = 0U;
-            split_deg10(base_nav.divider_bearing_deg, &d_sign, &d_int, &d_frac);
+            split_deg10(ui_base_nav.divider_bearing_deg, &d_sign, &d_int, &d_frac);
             snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "B:%c%u.%ud D:%c%u.%ud",
                      b_sign, b_int, b_frac, d_sign, d_int, d_frac);
         }
@@ -166,11 +166,11 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
             snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "OWN BASE COARSE");
             snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "BASE ANG:%c%u.%ud",
                      b_sign, b_int, b_frac);
-            if (base_nav.opp_base_seen)
+            if (ui_base_nav.opp_base_seen)
             {
                 char o_sign = '+';
                 unsigned o_int = 0U, o_frac = 0U;
-                split_deg10(base_nav.opp_base_bearing_deg, &o_sign, &o_int, &o_frac);
+                split_deg10(ui_base_nav.opp_base_bearing_deg, &o_sign, &o_int, &o_frac);
                 snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "OPP ANG:%c%u.%ud",
                          o_sign, o_int, o_frac);
             }
@@ -182,15 +182,15 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
         return;
     }
 
-    const bool show_target = has_primary || primary.has_rejected;
+    const bool show_target = has_primary || ui_primary.has_rejected;
 
     /* 第 1 行（页 2）：主目标类别、置信度与几何有效性。 */
     if (show_target)
     {
-        const unsigned conf_pct = (unsigned)((primary.target.score_permille + 5U) / 10U);
+        const unsigned conf_pct = (unsigned)((ui_primary.target.score_permille + 5U) / 10U);
         snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "%-6s %3u%% %s",
-                 vision_geo_class_short_name(primary.target.class_id), conf_pct,
-                 vision_geo_status_name(primary.geo.status));
+                 vision_geo_class_short_name(ui_primary.target.class_id), conf_pct,
+                 vision_geo_status_name(ui_primary.geo.status));
     }
     else if (ui_vision_snap.link_state == VISION_LINK_NEVER_SEEN)
     {
@@ -210,10 +210,10 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     }
 
     /* 第 2 行（页 4）：MCU 解算后的车体系真实地面坐标 (X, Y) mm。 */
-    if (has_primary && vision_geo_is_valid(primary.geo.status))
+    if (has_primary && vision_geo_is_valid(ui_primary.geo.status))
     {
         snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "X:%+ldmm Y:%+ldmm",
-                 clamp_mm_display(primary.geo.x_mm), clamp_mm_display(primary.geo.y_mm));
+                 clamp_mm_display(ui_primary.geo.x_mm), clamp_mm_display(ui_primary.geo.y_mm));
     }
     else if (servo.gimbal_pose == SERVO_GIMBAL_OFF)
     {
@@ -225,13 +225,15 @@ static void format_screen(uint32_t now_ms, robot_mode_t mode,
     }
 
     /* 第 3 行（页 6）：底边参考像素与方位角（或无目标时的链路/年龄诊断）。 */
-    const unsigned u_px = (primary.geo.contact_u_px > 999U) ? 999U : (unsigned)primary.geo.contact_u_px;
-    const unsigned v_px = (primary.geo.contact_v_px > 999U) ? 999U : (unsigned)primary.geo.contact_v_px;
-    if (has_primary && vision_geo_is_valid(primary.geo.status))
+    const unsigned u_px =
+        (ui_primary.geo.contact_u_px > 999U) ? 999U : (unsigned)ui_primary.geo.contact_u_px;
+    const unsigned v_px =
+        (ui_primary.geo.contact_v_px > 999U) ? 999U : (unsigned)ui_primary.geo.contact_v_px;
+    if (has_primary && vision_geo_is_valid(ui_primary.geo.status))
     {
         char sign = '+';
         unsigned deg_int = 0U, deg_frac = 0U;
-        split_deg10(primary.geo.bearing_deg, &sign, &deg_int, &deg_frac);
+        split_deg10(ui_primary.geo.bearing_deg, &sign, &deg_int, &deg_frac);
         snprintf(out_lines[3], MODE_UI_LINE_CAPACITY, "UV:%u,%u A:%c%u.%ud",
                  u_px, v_px, sign, deg_int, deg_frac);
     }

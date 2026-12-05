@@ -41,6 +41,15 @@ typedef struct
 
 static approach_p0_ctx_t ctx;
 
+/* 以下工作缓存仅由 robot_task 在 approach_p0_step() 调用链中单线程访问，
+ * 静态分配避免大结构体（尤其 vision_snapshot_t）撑爆控制任务栈；
+ * 跨任务入口 approach_p0_start() / abort() 禁止访问这些缓存。 */
+static vision_snapshot_t work_snap;
+static vision_geo_primary_t work_primary;
+static vision_base_nav_t work_base_nav;
+static wheel_io_status_t work_wheel;
+static chassis_status_t work_chassis;
+
 static float median3f(float a, float b, float c)
 {
     if (a > b)
@@ -94,13 +103,13 @@ static void trigger_brake_and_wait(approach_p0_result_t result, uint32_t now_ms)
 
 static void sync_last_frame(uint32_t now_ms)
 {
-    vision_snapshot_t snap;
-    vision_obs_get_snapshot(now_ms, &snap);
-    if (snap.link_state == VISION_LINK_OK_TARGETS || snap.link_state == VISION_LINK_OK_EMPTY)
+    vision_obs_get_snapshot(now_ms, &work_snap);
+    if (work_snap.link_state == VISION_LINK_OK_TARGETS ||
+        work_snap.link_state == VISION_LINK_OK_EMPTY)
     {
         ctx.has_last_frame = true;
-        ctx.last_session_id = snap.session_id;
-        ctx.last_seq = snap.seq;
+        ctx.last_session_id = work_snap.session_id;
+        ctx.last_seq = work_snap.seq;
     }
 }
 
@@ -167,16 +176,15 @@ static bool has_ray_blue_hazard(const vision_snapshot_t *snap, const servo_statu
 static bool has_opp_base_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                 uint32_t now_ms, bool team_is_red)
 {
-    vision_base_nav_t nav;
     vision_geo_eval_base_nav(snap, servo, now_ms, team_is_red,
-                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &nav);
-    if (!nav.opp_base_seen)
+                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_base_nav);
+    if (!work_base_nav.opp_base_seen)
     {
         return false;
     }
-    return nav.opp_base_bottom_clipped ||
-           (nav.opp_base_dist_valid &&
-            nav.opp_base_bottom_x_mm < MISSION_APPROACH_OPP_BASE_MIN_X_MM);
+    return work_base_nav.opp_base_bottom_clipped ||
+           (work_base_nav.opp_base_dist_valid &&
+            work_base_nav.opp_base_bottom_x_mm < MISSION_APPROACH_OPP_BASE_MIN_X_MM);
 }
 
 static void start_drive_phase(uint32_t now_ms)
@@ -232,28 +240,27 @@ static void step_locking(uint32_t now_ms)
         return;
     }
 
-    vision_snapshot_t snap;
-    vision_obs_get_snapshot(now_ms, &snap);
-    if (!snap.fresh || snap.link_state != VISION_LINK_OK_TARGETS)
+    vision_obs_get_snapshot(now_ms, &work_snap);
+    if (!work_snap.fresh || work_snap.link_state != VISION_LINK_OK_TARGETS)
     {
         return;
     }
-    if (vision_geo_is_settling(&servo, snap.rx_ms))
+    if (vision_geo_is_settling(&servo, work_snap.rx_ms))
     {
         return;
     }
-    if (ctx.has_last_frame && snap.session_id == ctx.last_session_id && snap.seq == ctx.last_seq)
+    if (ctx.has_last_frame && work_snap.session_id == ctx.last_session_id &&
+        work_snap.seq == ctx.last_seq)
     {
         return;
     }
     ctx.has_last_frame = true;
-    ctx.last_session_id = snap.session_id;
-    ctx.last_seq = snap.seq;
+    ctx.last_session_id = work_snap.session_id;
+    ctx.last_seq = work_snap.seq;
 
-    vision_geo_primary_t primary;
-    vision_geo_select_primary(&snap, &servo, now_ms, ctx.status.class_mask,
-                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &primary);
-    if (!primary.has_target)
+    vision_geo_select_primary(&work_snap, &servo, now_ms, ctx.status.class_mask,
+                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_primary);
+    if (!work_primary.has_target)
     {
         return;
     }
@@ -262,9 +269,9 @@ static void step_locking(uint32_t now_ms)
     if (ctx.status.lock_samples > 0U)
     {
         const uint8_t prev = (uint8_t)(ctx.status.lock_samples - 1U);
-        const float jump = hypotf(primary.geo.x_mm - ctx.lock_x[prev],
-                                  primary.geo.y_mm - ctx.lock_y[prev]);
-        if (primary.target.class_id != ctx.status.locked_class_id ||
+        const float jump = hypotf(work_primary.geo.x_mm - ctx.lock_x[prev],
+                                  work_primary.geo.y_mm - ctx.lock_y[prev]);
+        if (work_primary.target.class_id != ctx.status.locked_class_id ||
             jump > MISSION_APPROACH_JUMP_MAX_MM)
         {
             ctx.status.lock_samples = 0U;
@@ -272,9 +279,9 @@ static void step_locking(uint32_t now_ms)
     }
 
     const uint8_t idx = ctx.status.lock_samples;
-    ctx.lock_x[idx] = primary.geo.x_mm;
-    ctx.lock_y[idx] = primary.geo.y_mm;
-    ctx.status.locked_class_id = primary.target.class_id;
+    ctx.lock_x[idx] = work_primary.geo.x_mm;
+    ctx.lock_y[idx] = work_primary.geo.y_mm;
+    ctx.status.locked_class_id = work_primary.target.class_id;
     ctx.status.lock_samples = (uint8_t)(idx + 1U);
 
     if (ctx.status.lock_samples < MISSION_APPROACH_LOCK_FRAMES)
@@ -304,17 +311,17 @@ static void step_locking(uint32_t now_ms)
         const float max_x = drive_mm + MISSION_APPROACH_CORRIDOR_EXTRA_X_MM;
         const bool blue_hazard =
             (fabsf(turn_deg) <= MISSION_APPROACH_TURN_DEADBAND_DEG)
-                ? vision_geo_has_corridor_hazard(&snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+                ? vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
                                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
                                                  max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL)
-                : has_ray_blue_hazard(&snap, &servo, now_ms, turn_rad, max_x,
+                : has_ray_blue_hazard(&work_snap, &servo, now_ms, turn_rad, max_x,
                                       MISSION_APPROACH_CORRIDOR_HALF_Y_MM);
         if (blue_hazard)
         {
             publish_finish(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
             return;
         }
-        if (has_opp_base_hazard(&snap, &servo, now_ms, ctx.status.team_is_red))
+        if (has_opp_base_hazard(&work_snap, &servo, now_ms, ctx.status.team_is_red))
         {
             publish_finish(APPROACH_P0_RES_OPP_BASE, now_ms);
             return;
@@ -347,19 +354,18 @@ static void step_locking(uint32_t now_ms)
 
 static void step_turning(uint32_t now_ms)
 {
-    chassis_status_t ch;
-    chassis_get_status(&ch);
-    if (ch.mode != CHASSIS_IDLE)
+    chassis_get_status(&work_chassis);
+    if (work_chassis.mode != CHASSIS_IDLE)
     {
         return;
     }
 
-    if (ch.stop_reason == 4U || ch.stop_reason == 0U)
+    if (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U)
     {
         publish_finish(APPROACH_P0_RES_ABORTED, now_ms);
         return;
     }
-    if (ch.stop_reason != 1U)
+    if (work_chassis.stop_reason != 1U)
     {
         publish_finish(APPROACH_P0_RES_CHASSIS_ERR, now_ms);
         return;
@@ -372,10 +378,9 @@ static void step_turning(uint32_t now_ms)
     }
 
     /* chassis 转向收尾调用 wheel_io_stop() 后，需等下一控制拍清掉 stop_pending 再接管直行。 */
-    wheel_io_status_t wheel;
-    wheel_io_get_status(&wheel);
-    if (wheel.stop_pending || wheel.session_claimed ||
-        wheel.motor.phase_left != MOTOR_OFF || wheel.motor.phase_right != MOTOR_OFF)
+    wheel_io_get_status(&work_wheel);
+    if (work_wheel.stop_pending || work_wheel.session_claimed ||
+        work_wheel.motor.phase_left != MOTOR_OFF || work_wheel.motor.phase_right != MOTOR_OFF)
     {
         if (!ctx.turn_waiting_release)
         {
@@ -394,10 +399,9 @@ static void step_turning(uint32_t now_ms)
 
 static void step_driving(uint32_t now_ms)
 {
-    chassis_status_t ch;
-    chassis_get_status(&ch);
+    chassis_get_status(&work_chassis);
 
-    float rem = ctx.status.planned_drive_mm - fabsf(ch.distance_mm);
+    float rem = ctx.status.planned_drive_mm - fabsf(work_chassis.distance_mm);
     if (rem < 0.0f)
     {
         rem = 0.0f;
@@ -406,16 +410,16 @@ static void step_driving(uint32_t now_ms)
     ctx.status.remaining_mm = rem;
     taskEXIT_CRITICAL();
 
-    if (ch.mode == CHASSIS_IDLE)
+    if (work_chassis.mode == CHASSIS_IDLE)
     {
-        if (ch.stop_reason == 1U)
+        if (work_chassis.stop_reason == 1U)
         {
             taskENTER_CRITICAL();
             ctx.status.remaining_mm = 0.0f;
             taskEXIT_CRITICAL();
             enter_wait_stop(APPROACH_P0_RES_OK, now_ms);
         }
-        else if (ch.stop_reason == 4U || ch.stop_reason == 0U)
+        else if (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U)
         {
             publish_finish(APPROACH_P0_RES_ABORTED, now_ms);
         }
@@ -433,28 +437,29 @@ static void step_driving(uint32_t now_ms)
         return;
     }
 
-    vision_snapshot_t snap;
-    vision_obs_get_snapshot(now_ms, &snap);
-    if (!snap.fresh ||
-        (snap.link_state != VISION_LINK_OK_TARGETS && snap.link_state != VISION_LINK_OK_EMPTY))
+    vision_obs_get_snapshot(now_ms, &work_snap);
+    if (!work_snap.fresh ||
+        (work_snap.link_state != VISION_LINK_OK_TARGETS &&
+         work_snap.link_state != VISION_LINK_OK_EMPTY))
     {
         return;
     }
-    if (vision_geo_is_settling(&servo, snap.rx_ms))
+    if (vision_geo_is_settling(&servo, work_snap.rx_ms))
     {
         return;
     }
-    if (ctx.has_last_frame && snap.session_id == ctx.last_session_id && snap.seq == ctx.last_seq)
+    if (ctx.has_last_frame && work_snap.session_id == ctx.last_session_id &&
+        work_snap.seq == ctx.last_seq)
     {
         return;
     }
     ctx.has_last_frame = true;
-    ctx.last_session_id = snap.session_id;
-    ctx.last_seq = snap.seq;
+    ctx.last_session_id = work_snap.session_id;
+    ctx.last_seq = work_snap.seq;
 
     /* 哨兵 1：蓝块走廊侵入（跳过合并框剔除并含底边贴边蓝块）。 */
     const float corridor_max_x = rem + MISSION_APPROACH_CORRIDOR_EXTRA_X_MM;
-    if (vision_geo_has_corridor_hazard(&snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+    if (vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
                                        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
                                        corridor_max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL))
     {
@@ -463,7 +468,7 @@ static void step_driving(uint32_t now_ms)
     }
 
     /* 哨兵 2：对方基地近距逼近或底边贴边。 */
-    if (has_opp_base_hazard(&snap, &servo, now_ms, ctx.status.team_is_red))
+    if (has_opp_base_hazard(&work_snap, &servo, now_ms, ctx.status.team_is_red))
     {
         trigger_brake_and_wait(APPROACH_P0_RES_OPP_BASE, now_ms);
         return;
@@ -479,16 +484,16 @@ static void step_driving(uint32_t now_ms)
 
     const float exp_x = rem + MISSION_APPROACH_OVERLAP_X_MM;
     const float exp_y = 0.0f;
-    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &snap);
-    const uint8_t count = snap.detection.target_count <= VISION_MAX_TARGETS
-                              ? snap.detection.target_count
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
+    const uint8_t count = work_snap.detection.target_count <= VISION_MAX_TARGETS
+                              ? work_snap.detection.target_count
                               : VISION_MAX_TARGETS;
 
     bool matched = false;
     bool found_same_class = false;
     for (uint8_t i = 0U; i < count; i++)
     {
-        const vision_target_t *tgt = &snap.detection.targets[i];
+        const vision_target_t *tgt = &work_snap.detection.targets[i];
         if (tgt->class_id != ctx.status.locked_class_id ||
             tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
         {
@@ -496,8 +501,8 @@ static void step_driving(uint32_t now_ms)
         }
         vision_geo_point_t pt;
         const vision_geo_status_t pt_st =
-            vision_geo_project_target(servo.gimbal_pose, snap.detection.img_w, snap.detection.img_h,
-                                      tgt, &pt);
+            vision_geo_project_target(servo.gimbal_pose, work_snap.detection.img_w,
+                                      work_snap.detection.img_h, tgt, &pt);
         if (!vision_geo_is_valid(pt_st))
         {
             continue;

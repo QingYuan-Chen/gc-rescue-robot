@@ -19,6 +19,11 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+/* 仅由 robot_task 单线程读写，静态复用以避免常驻任务栈帧。 */
+static wheel_io_status_t wheel_snap;
+static heading_status_t heading_snap;
+static chassis_status_t chassis_snap;
+
 void robot_app_run(void)
 {
     /* FreeRTOS 启动入口已校验 1 kHz tick，此处 ms 与 tick 一一对应。 */
@@ -58,9 +63,6 @@ void robot_app_run(void)
         /* 所有正常电机输出均由该任务执行；无有效命令时保持双低。 */
         wheel_io_step(tick, delayed);
         heading_update(hal_ms);
-        wheel_io_status_t wheel_snap;
-        heading_status_t heading_snap;
-        chassis_status_t chassis_snap;
         wheel_io_get_status(&wheel_snap);
         heading_get_status(&heading_snap);
         chassis_get_status(&chassis_snap);

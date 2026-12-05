@@ -54,7 +54,7 @@
 osThreadId_t robot_taskHandle;
 const osThreadAttr_t robot_task_attributes = {
   .name = "robot_task",
-  .stack_size = 256 * 4,
+  .stack_size = 768 * 4,
   .priority = (osPriority_t) osPriorityBelowNormal,
 };
 
@@ -78,7 +78,7 @@ const osThreadAttr_t vision_task_attributes = {
 osThreadId_t oled_taskHandle;
 const osThreadAttr_t oled_task_attributes = {
   .name = "oled_task",
-  .stack_size = 256 * 4,
+  .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityLow,
 };
 
