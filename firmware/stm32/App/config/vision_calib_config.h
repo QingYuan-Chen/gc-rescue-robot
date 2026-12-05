@@ -56,9 +56,9 @@
 #define VISION_GEO_MAX_ABS_Y_MM 2000.0f
 #define VISION_GEO_MIN_DENOM 1.0e-3f
 
-/* 云台切档机械稳定等待时间（ms），未满期间丢弃半路视觉帧；采图半曝光延迟初值（ms）。 */
+/* 云台切档机械稳定等待时间（ms），未满期间丢弃半路视觉帧；采图固定管道延迟实测值（ms，M1 已验收）。 */
 #define VISION_GIMBAL_SETTLE_MS 400U
-#define VISION_CAPTURE_EXP_HALF_MS 15U
+#define VISION_CAPTURE_EXP_HALF_MS 65U
 
 /* 主目标评选默认门限：置信度准入门槛与几何代价 range + k_y * |y| 权重。 */
 #define VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE 450U
