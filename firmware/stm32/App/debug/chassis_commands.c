@@ -100,6 +100,25 @@ static void report_heading_config(const char *tag, const chassis_hold_config_t *
              (unsigned long)config->settle_ms);
 }
 
+static void report_push(char *response, size_t capacity)
+{
+    chassis_push_metrics_t m;
+    chassis_get_push_metrics(&m);
+    const long target10 = (long)(m.target_trigger_mm * 10.0f + 0.5f);
+    const long actual10 = (long)(m.trigger_actual_mm * 10.0f + 0.5f);
+    const long slide10 = (long)(m.slide_mm * 10.0f + 0.5f);
+    const long total10 = (long)(m.total_mm * 10.0f + 0.5f);
+    snprintf(response, capacity,
+             "OK push valid=%u trig=%u settled=%u v=%ld target=%ld.%ld actual=%ld.%ld "
+             "slide=%ld.%ld total=%ld.%ld\r\n",
+             m.valid ? 1U : 0U, m.brake_triggered ? 1U : 0U, m.settled ? 1U : 0U,
+             (long)(m.cmd_v_mm_s + 0.5f),
+             target10 / 10L, target10 % 10L,
+             actual10 / 10L, actual10 % 10L,
+             slide10 / 10L, slide10 % 10L,
+             total10 / 10L, total10 % 10L);
+}
+
 static void report_turn(char *response, size_t capacity)
 {
     chassis_turn_config_t config;
@@ -193,6 +212,27 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
         if (!parse_number(first, &degrees) || !chassis_start_turn(degrees))
         {
             snprintf(response, capacity, "ERR chassis turn arguments or state\r\n");
+            return true;
+        }
+        report(response, capacity);
+        return true;
+    }
+    if (strcmp(action, "push") == 0 && first != NULL && strcmp(first, "get") == 0 &&
+        second == NULL)
+    {
+        report_push(response, capacity);
+        return true;
+    }
+    if (strcmp(action, "push") == 0 && first != NULL && second != NULL && third != NULL &&
+        fourth == NULL)
+    {
+        float v_mm_s, trigger_mm;
+        uint32_t duration_ms;
+        if (!parse_number(first, &v_mm_s) || !parse_duration(second, &duration_ms) ||
+            !parse_number(third, &trigger_mm) ||
+            !chassis_start_push(v_mm_s, duration_ms, trigger_mm))
+        {
+            snprintf(response, capacity, "ERR chassis push arguments or state\r\n");
             return true;
         }
         report(response, capacity);

@@ -81,8 +81,18 @@ int main(void)
     }
     char straight[] = "chassis straight 100 200 500";
     command(straight, "OK chassis mode=3");
+    char push[] = "chassis push 380 2000 350";
+    command(push, "OK chassis mode=4");
+    char push_get[] = "chassis push get";
+    command(push_get, "OK push valid=1 trig=0 settled=0 v=380 target=350.0");
     char stop[] = "chassis stop";
     command(stop, "OK chassis stop");
+    {
+        char push_bad[] = "chassis push 380 2000 0";
+        char response[1024];
+        assert(chassis_commands_execute(push_bad, response, sizeof(response)));
+        assert(strstr(response, "ERR chassis push") != NULL);
+    }
     char bad[] = "chassis vw 900 0 100";
     char response[1024];
     assert(chassis_commands_execute(bad, response, sizeof(response)));

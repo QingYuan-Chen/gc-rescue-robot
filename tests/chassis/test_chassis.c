@@ -250,6 +250,55 @@ int main(void)
     chassis_brake_stop();
     assert(braked);
 
+    /* M3 满速冲推 chassis_start_push()：校验参数拒收、从 STRAIGHT 无缝切入、不提前缓减速、
+     * 10 ms 周期精确触发双高电制动，以及自动统计 trigger/slide/total 滑行距。 */
+    tick = 70000U;
+    braked = false;
+    assert(!chassis_start_push(0.0f, 2000U, 300.0f));
+    assert(!chassis_start_push(700.0f, 2000U, 300.0f));
+    assert(!chassis_start_push(380.0f, 2000U, 0.0f));
+    assert(!chassis_start_push(380.0f, 2000U, 1600.0f));
+
+    /* 先以 V_ALIGN=220 mm/s 巡航，再不停车直接切入 380 mm/s 满速冲推 350 mm。 */
+    const double cpm = 68000.0 / (3.14159265358979323846 * 66.3);
+    wheel.encoder.total_left = 100000;
+    wheel.encoder.total_right = 100000;
+    wheel.stopped = false;
+    heading = (heading_status_t){.valid = true, .fresh = true, .yaw_rad = 0.0f};
+    assert(chassis_start_straight(220.0f, 2000U, 0.0f));
+    assert(chassis_start_push(380.0f, 2000U, 350.0f));
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_PUSH && fabsf(status.v_mm_s - 380.0f) < 0.1f);
+
+    /* 推到 340 mm（仅剩 10 mm）：20 ms 拍仍保持满速 380 mm/s（绝不提前缓减速）。 */
+    wheel.encoder.total_left = 100000 + (int64_t)llround(340.0 * cpm);
+    wheel.encoder.total_right = 100000 + (int64_t)llround(340.0 * cpm);
+    tick = 70020U;
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_PUSH && !braked && fabsf(status.v_mm_s - 380.0f) < 0.1f);
+
+    /* 仅过 10 ms（未满 20 ms 航向拍）里程达到 351 mm：100 Hz 立即触发双高电制动！ */
+    wheel.encoder.total_left = 100000 + (int64_t)llround(351.0 * cpm);
+    wheel.encoder.total_right = 100000 + (int64_t)llround(351.0 * cpm);
+    tick = 70030U;
+    chassis_step(tick);
+    chassis_get_status(&status);
+    assert(braked && !claimed && status.mode == CHASSIS_IDLE && status.stop_reason == 1U);
+
+    /* 模拟电制动滑行 54 mm 后停稳（total=405 mm），核对 push_metrics 实测滑行距。 */
+    wheel.encoder.total_left = 100000 + (int64_t)llround(405.0 * cpm);
+    wheel.encoder.total_right = 100000 + (int64_t)llround(405.0 * cpm);
+    wheel.stopped = true;
+    tick = 70130U;
+    chassis_step(tick);
+    chassis_push_metrics_t pm;
+    chassis_get_push_metrics(&pm);
+    assert(pm.valid && pm.brake_triggered && pm.settled);
+    assert(fabsf(pm.trigger_actual_mm - 351.0f) < 0.5f);
+    assert(fabsf(pm.slide_mm - 54.0f) < 0.5f);
+    assert(fabsf(pm.total_mm - 405.0f) < 0.5f);
+
     assert(critical == 0U);
     puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");
     return 0;

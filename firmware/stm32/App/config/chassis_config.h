@@ -13,6 +13,9 @@
 /* 直行保向减速收尾切入双轮同步电制动的低速门限（mm/s）与最长减速超时（ms）。 */
 #define CHASSIS_STRAIGHT_STOP_V_MM_S 20.0f
 #define CHASSIS_STRAIGHT_STOP_TIMEOUT_MS 2000U
+/* 满速冲推命令安全上限：必须指定有限触发里程，严禁无里程限制狂奔。 */
+#define CHASSIS_PUSH_MAX_SPEED_MM_S 600.0f
+#define CHASSIS_PUSH_MAX_DISTANCE_MM 1500.0f
 
 /* 原地转向环默认整定参数（按 B: 230→156 mm 等效放大 1.474×，wmax 贴紧 200°/s 校验上限）。
  * 转向环关闭积分，靠制动曲线避免超调；BRAKE 必须不大于 ACCEL，0 表示退回线性 P。 */

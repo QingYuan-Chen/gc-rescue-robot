@@ -25,6 +25,9 @@ static uint32_t started_ms, last_update_ms, duration_ms, stop_started_ms;
 static int64_t distance_start_left, distance_start_right;
 static float straight_target_v_mm_s, straight_stop_v_mm_s;
 static bool straight_stopping;
+static chassis_push_metrics_t push_metrics;
+static int64_t push_start_left, push_start_right;
+static bool push_tracking;
 
 static chassis_turn_config_t default_turn_config(void)
 {
@@ -125,6 +128,34 @@ static void update_heading_status(const heading_status_t *heading)
     status.imu_valid = heading->valid;
 }
 
+static void update_push_metrics(void)
+{
+    if (!push_tracking)
+    {
+        return;
+    }
+    wheel_io_status_t wheel;
+    wheel_io_get_status(&wheel);
+    const int64_t counts = ((wheel.encoder.total_left - push_start_left) +
+                            (wheel.encoder.total_right - push_start_right)) / 2;
+    const float total_mm = fabsf((float)counts * (CHASSIS_PI * CHASSIS_WHEEL_DIAMETER_MM) /
+                                 WHEEL_ENCODER_COUNTS_PER_REV);
+    taskENTER_CRITICAL();
+    push_metrics.total_mm = total_mm;
+    if (push_metrics.brake_triggered)
+    {
+        float slide = total_mm - push_metrics.trigger_actual_mm;
+        if (slide < 0.0f) { slide = 0.0f; }
+        push_metrics.slide_mm = slide;
+    }
+    if (status.mode == CHASSIS_IDLE && wheel.stopped)
+    {
+        push_metrics.settled = true;
+        push_tracking = false;
+    }
+    taskEXIT_CRITICAL();
+}
+
 static void update_distance(void)
 {
     wheel_io_status_t wheel;
@@ -163,6 +194,9 @@ void chassis_init(void)
     heading_control_init(&hold_control);
     started_ms = last_update_ms = duration_ms = 0U;
     distance_start_left = distance_start_right = 0;
+    push_metrics = (chassis_push_metrics_t){0};
+    push_start_left = push_start_right = 0;
+    push_tracking = false;
     reset_straight_stop_state();
 }
 
@@ -188,6 +222,7 @@ bool chassis_start_vw(float v_mm_s, float omega_deg_s, uint32_t duration_ms_arg)
     }
     started_ms = last_update_ms = osKernelGetTickCount();
     duration_ms = duration_ms_arg;
+    push_tracking = false;
     reset_straight_stop_state();
     status = (chassis_status_t){.mode = CHASSIS_VW,
                                 .v_mm_s = v_mm_s,
@@ -225,6 +260,7 @@ bool chassis_start_turn(float relative_deg)
     const uint32_t now_ms = osKernelGetTickCount();
     started_ms = last_update_ms = now_ms;
     duration_ms = CHASSIS_TURN_TIMEOUT_MS;
+    push_tracking = false;
     reset_straight_stop_state();
     heading_control_start(&turn_control, target_rad, now_ms);
     status = (chassis_status_t){.mode = CHASSIS_TURN,
@@ -266,6 +302,7 @@ bool chassis_start_straight(float v_mm_s, uint32_t duration_ms_arg, float distan
     const uint32_t now_ms = osKernelGetTickCount();
     started_ms = last_update_ms = now_ms;
     duration_ms = duration_ms_arg;
+    push_tracking = false;
     reset_straight_stop_state();
     straight_target_v_mm_s = v_mm_s;
     heading_control_start(&hold_control, heading.yaw_rad, now_ms);
@@ -284,11 +321,76 @@ bool chassis_start_straight(float v_mm_s, uint32_t duration_ms_arg, float distan
     return true;
 }
 
+bool chassis_start_push(float v_mm_s, uint32_t duration_ms_arg, float trigger_distance_mm)
+{
+    /* 满速冲推必须指定正向速度与有限触发里程，严禁无里程限制狂奔。 */
+    if (!isfinite(v_mm_s) || v_mm_s <= 0.0f || v_mm_s > CHASSIS_PUSH_MAX_SPEED_MM_S ||
+        duration_ms_arg < CHASSIS_COMMAND_MIN_MS ||
+        duration_ms_arg > CHASSIS_COMMAND_MAX_MS || !isfinite(trigger_distance_mm) ||
+        trigger_distance_mm <= 0.0f || trigger_distance_mm > CHASSIS_PUSH_MAX_DISTANCE_MM)
+    {
+        return false;
+    }
+    heading_status_t heading;
+    heading_get_status(&heading);
+    if (!heading.valid) { return false; }
+
+    wheel_io_status_t wheel;
+    wheel_io_get_status(&wheel);
+    chassis_wheel_targets_t targets;
+    chassis_kinematics(v_mm_s, 0.0f, &targets);
+
+    taskENTER_CRITICAL();
+    /* 仅允许从空闲或直行巡航（如 H2 V_ALIGN 220 mm/s）无缝切入满速冲推。 */
+    if (status.mode != CHASSIS_IDLE && status.mode != CHASSIS_STRAIGHT)
+    {
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    if (!wheel_io_chassis_set(targets.left_rpm, targets.right_rpm))
+    {
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    const uint32_t now_ms = osKernelGetTickCount();
+    started_ms = last_update_ms = now_ms;
+    duration_ms = duration_ms_arg;
+    reset_straight_stop_state();
+    straight_target_v_mm_s = v_mm_s;
+    heading_control_start(&hold_control, heading.yaw_rad, now_ms);
+    distance_start_left = wheel.encoder.total_left;
+    distance_start_right = wheel.encoder.total_right;
+    push_start_left = distance_start_left;
+    push_start_right = distance_start_right;
+    push_tracking = true;
+    push_metrics = (chassis_push_metrics_t){.valid = true,
+                                            .brake_triggered = false,
+                                            .settled = false,
+                                            .cmd_v_mm_s = v_mm_s,
+                                            .target_trigger_mm = trigger_distance_mm};
+    status = (chassis_status_t){.mode = CHASSIS_PUSH,
+                                .v_mm_s = v_mm_s,
+                                .left_rpm = targets.left_rpm,
+                                .right_rpm = targets.right_rpm,
+                                .target_yaw_deg = heading.yaw_rad * CHASSIS_RAD_TO_DEG,
+                                .distance_target_mm = trigger_distance_mm,
+                                .remaining_ms = duration_ms,
+                                .saturated = targets.saturated};
+    update_heading_status(&heading);
+    taskEXIT_CRITICAL();
+    return true;
+}
+
 void chassis_stop(void)
 {
     taskENTER_CRITICAL();
     if (status.mode != CHASSIS_IDLE)
     {
+        if (status.mode == CHASSIS_PUSH && !push_metrics.brake_triggered)
+        {
+            push_metrics.trigger_actual_mm = fabsf(status.distance_mm);
+            push_metrics.brake_triggered = true;
+        }
         finish(4U);
     }
     taskEXIT_CRITICAL();
@@ -299,6 +401,11 @@ void chassis_brake_stop(void)
     taskENTER_CRITICAL();
     if (status.mode != CHASSIS_IDLE)
     {
+        if (status.mode == CHASSIS_PUSH && !push_metrics.brake_triggered)
+        {
+            push_metrics.trigger_actual_mm = fabsf(status.distance_mm);
+            push_metrics.brake_triggered = true;
+        }
         finish_brake(4U);
     }
     else
@@ -310,12 +417,41 @@ void chassis_brake_stop(void)
 
 void chassis_step(uint32_t now_ms)
 {
-    if (status.mode == CHASSIS_IDLE) { return; }
+    if (status.mode == CHASSIS_IDLE)
+    {
+        update_push_metrics();
+        return;
+    }
     if (!wheel_io_chassis_claimed())
     {
         reset_straight_stop_state();
         status = (chassis_status_t){0};
+        update_push_metrics();
         return;
+    }
+
+    /* 满速冲推在 100 Hz (10 ms) 满频检查触发里程，将制动触发抖动较 20 ms 周期减半。 */
+    if (status.mode == CHASSIS_PUSH)
+    {
+        update_distance();
+        const uint32_t push_elapsed = now_ms - started_ms;
+        if (fabsf(status.distance_mm) >= status.distance_target_mm)
+        {
+            push_metrics.trigger_actual_mm = fabsf(status.distance_mm);
+            push_metrics.brake_triggered = true;
+            finish_brake(1U);
+            update_push_metrics();
+            return;
+        }
+        if (push_elapsed >= duration_ms)
+        {
+            push_metrics.trigger_actual_mm = fabsf(status.distance_mm);
+            push_metrics.brake_triggered = true;
+            finish_brake(2U);
+            update_push_metrics();
+            return;
+        }
+        update_push_metrics();
     }
     const uint32_t elapsed = now_ms - started_ms;
     if (elapsed >= duration_ms)
@@ -436,12 +572,43 @@ void chassis_step(uint32_t now_ms)
         status.i_dps = hold_control.integral_dps;
         status.settled = hold_control.settled;
     }
+    if (status.mode == CHASSIS_PUSH)
+    {
+        const float v_cmd = straight_target_v_mm_s;
+        float omega = 0.0f;
+        if (heading.valid && heading.fresh)
+        {
+            const bool integral_allowed = fabsf(v_cmd) >= CHASSIS_HOLD_I_MIN_V_MM_S &&
+                                          (now_ms - started_ms) >= CHASSIS_HOLD_I_DELAY_MS;
+            omega = heading_control_step(&hold_control, &hold_config, heading.yaw_rad,
+                                         heading.yaw_rate_rad_s, integral_allowed, now_ms);
+        }
+        const float max_omega_for_v =
+            (0.85f * fabsf(v_cmd) / (CHASSIS_TRACK_WIDTH_MM * 0.5f)) * CHASSIS_RAD_TO_DEG;
+        if (omega > max_omega_for_v) { omega = max_omega_for_v; }
+        else if (omega < -max_omega_for_v) { omega = -max_omega_for_v; }
+        (void)update_targets(v_cmd, omega);
+        update_heading_status(&heading);
+        status.v_mm_s = v_cmd;
+        status.omega_deg_s = omega;
+        status.i_dps = hold_control.integral_dps;
+        status.settled = hold_control.settled;
+        return;
+    }
 }
 
 void chassis_get_status(chassis_status_t *out)
 {
     taskENTER_CRITICAL();
     *out = status;
+    taskEXIT_CRITICAL();
+}
+
+void chassis_get_push_metrics(chassis_push_metrics_t *out)
+{
+    if (out == NULL) { return; }
+    taskENTER_CRITICAL();
+    *out = push_metrics;
     taskEXIT_CRITICAL();
 }
 
