@@ -222,6 +222,7 @@ int main(void)
     assert(nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED && nav.divider_seen);
     assert(nav.divider_rel_valid);
     assert_near(nav.divider_rel_pos, 0.50f, 0.01f);
+    assert_near(nav.divider_width_ratio, 18.0f / 400.0f, 0.002f);
     assert_near(nav.divider_x_mm, 386.39f, 0.25f);
     assert_near(nav.divider_y_mm, -23.62f, 0.25f);
 

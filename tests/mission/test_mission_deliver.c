@@ -406,13 +406,16 @@ static uint8_t append_base_and_divider(double base_x, double base_y, uint8_t bas
     if (dh < 18.0f) { dh = 18.0f; }
     if (dh > vf - 4.0f) { dh = vf - 4.0f; }
     const uint16_t h = (uint16_t)lroundf(dh);
+    /* 30 mm 宽×280 mm 长贴地隔板水平投影宽度：正对中轴为窄条（~18 px），侧翼斜视时随 |uf-ub| 明显拉宽。 */
+    float dw = fabsf(uf - ub) + 18.0f;
+    if (dw > 160.0f) { dw = 160.0f; }
     tgts[n++] = (vision_target_t){
         .class_id = VISION_CLASS_BASE_DIVIDER,
         .track_id = 11U,
         .score_permille = 910U,
         .cx = (uint16_t)lroundf(uf),
         .cy = (uint16_t)lroundf(vf - 0.5f * (float)h),
-        .w = 18U,
+        .w = (uint16_t)lroundf(dw),
         .h = h
     };
     return n;
@@ -531,9 +534,9 @@ static void test_full_h1_to_h4_first_trip_supply_unlock(void)
         if (!block_released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             block_released = true;
-            /* 实车闭爪环前端约 205~215 mm + 制动惯性，停稳释放落点约 sim_x + 210 mm（对应 x_stop=145）。 */
-            drop_wx = sim_x_mm + 210.0 * cos(sim_yaw_rad);
-            drop_wy = sim_y_mm + 210.0 * sin(sim_yaw_rad);
+            /* 实车 x_stop=185 时夹爪伸入刚过围栏 + 制动惯性，停稳释放落点约 sim_x + 250 mm。 */
+            drop_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
+            drop_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
         }
         if (step % 4U == 0U)
         {
@@ -589,9 +592,9 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
         if (!block_released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             block_released = true;
-            /* 实车闭爪环前端约 205~215 mm + 制动惯性，停稳释放落点约 sim_x + 210 mm（对应 x_stop=145）。 */
-            drop_wx = sim_x_mm + 210.0 * cos(sim_yaw_rad);
-            drop_wy = sim_y_mm + 210.0 * sin(sim_yaw_rad);
+            /* 实车 x_stop=185 时夹爪伸入刚过围栏 + 制动惯性，停稳释放落点约 sim_x + 250 mm。 */
+            drop_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
+            drop_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
         }
         if (step % 4U == 0U)
         {
@@ -630,6 +633,10 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
     assert(deliver_commands_execute(low_stop, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "x_stop=65") != NULL);
 
+    char repush_set[] = "deliver set repush_extra 50";
+    assert(deliver_commands_execute(repush_set, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "repush_extra=50") != NULL);
+
     char cmd_push[] = "deliver push pyramid";
     assert(deliver_commands_execute(cmd_push, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "OK deliver push prof=PYRAMID") != NULL);
@@ -656,13 +663,15 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
 /* ======================== 3. H4 门口残留单次闭爪补推 & 首趟未入区不解锁 ======================== */
 static void test_repush_on_residual_and_first_trip_verify_fail(void)
 {
-    /* 3a. 首次释放卡在紫色围栏带 (base_x - 5) -> 倒车复核触发闭爪补推 1 次 -> 二次入区解锁。 */
+    /* 3a. 首次释放卡在紫色围栏带 (base_x - 5) -> 倒车复核触发闭爪补推 1 次 -> 二次入区解锁，
+     *     且补推因附加 +45 mm 退让偏置停稳更靠外、速度封顶 <= 300 mm/s。 */
     const double base_x = 1450.0;
     reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
 
     unsigned release_count = 0U;
     bool prev_open = false;
+    double x_first_release = 0.0, x_repush_release = 0.0;
     double block_wx = 0.0, block_wy = 155.0;
     for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
     {
@@ -670,8 +679,16 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
         if (is_open && !prev_open)
         {
             release_count++;
-            /* 第 1 次释放故意停在围栏带残留区；第 2 次补推后稳落半区深处。 */
-            block_wx = (release_count == 1U) ? (base_x - 5.0) : (base_x + 110.0);
+            if (release_count == 1U)
+            {
+                x_first_release = sim_x_mm;
+                block_wx = base_x - 5.0;
+            }
+            else
+            {
+                x_repush_release = sim_x_mm;
+                block_wx = base_x + 110.0;
+            }
         }
         prev_open = is_open;
         if (step % 4U == 0U)
@@ -693,6 +710,8 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(st.repush_count == 1U && release_count == 2U);
     assert(st.first_trip_unlocked);
+    assert(x_repush_release < x_first_release - 30.0);
+    assert(st.push_metrics.cmd_v_mm_s <= MISSION_DELIVER_REPUSH_MAX_V_MM_S + 0.5f);
 
     /* 3b. 首趟倒车复核门口无残留但物资区未见绿块 -> 报 VERIFY_FAILED 且绝不解锁。 */
     reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
@@ -710,6 +729,56 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     mission_deliver_get_status(&st);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_VERIFY_FAILED);
     assert(!st.first_trip_unlocked);
+
+    /* 3c. 补推期间模拟门口残留块遮挡隔板底边，使隔板测距虚大 +120 mm：
+     *     先验上界钳位 + 退让偏置必须拦住过伸，补推停稳点仍严守首次停稳点（base_x - x_stop）以内。 */
+    reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
+    release_count = 0U;
+    prev_open = false;
+    x_repush_release = 0.0;
+    block_wx = 0.0;
+    for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        const bool is_open = (sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+        if (is_open && !prev_open)
+        {
+            release_count++;
+            if (release_count == 1U)
+            {
+                block_wx = base_x - 5.0;
+            }
+            else
+            {
+                x_repush_release = sim_x_mm;
+                block_wx = base_x + 110.0;
+            }
+        }
+        prev_open = is_open;
+        if (step % 4U == 0U)
+        {
+            const bool occlude_div =
+                (cur.repush_count > 0U && cur.state == DELIVER_ALIGN_DIVIDER);
+            const double render_base_x = occlude_div ? (base_x + 120.0) : base_x;
+            vision_target_t tgts[6];
+            uint8_t n = append_base_and_divider(render_base_x, 0.0, VISION_CLASS_RED_BASE,
+                                                true, tgts, 0U);
+            if (release_count > 0U &&
+                make_box_world(SERVO_GIMBAL_SEARCH, VISION_CLASS_GREEN_CUBE,
+                               block_wx, block_wy, 40.0f, &tgts[n]))
+            {
+                n++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(st.repush_count == 1U && release_count == 2U);
+    assert(x_repush_release < base_x - (double)MISSION_DELIVER_X_STOP_OFFSET_MM);
 }
 
 /* ======================== 4. 蓝块走廊哨兵、对方基地禁区与外部中止 ======================== */
@@ -826,8 +895,8 @@ static void test_m2_m3_m4_end_to_end_deliver_auto(void)
         if (captured && !released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             released = true;
-            blk_wx = sim_x_mm + 210.0 * cos(sim_yaw_rad);
-            blk_wy = sim_y_mm + 210.0 * sin(sim_yaw_rad);
+            blk_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
+            blk_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
         }
         if (step % 4U == 0U)
         {
@@ -955,6 +1024,105 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     mission_deliver_get_status(&st);
     assert(st.skew_retries >= 1U);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+
+    /* 6d. 现场单测 CLI：deliver anchor 写入当前航向 -> 半区近距（lr_clip=1）deliver push 100% 触发转正；
+     *     deliver anchor clear 清除锚点，IMU 无效时拒绝写锚。 */
+    reset_sim(880.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    char resp[256];
+    char cmd_anc[] = "deliver anchor";
+    assert(deliver_commands_execute(cmd_anc, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK deliver anchor set yaw=0") != NULL);
+    float anc_rad = 99.0f;
+    assert(motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL));
+    assert(fabsf(anc_rad) < 0.02f);
+
+    /* 人工在半区近距扭歪 -13° 后发 deliver push：依赖刚写入的锚点触发 SQUARE_TURN 摆正。 */
+    sim_yaw_rad = -0.22;
+    sim_heading.yaw_rad = (float)sim_yaw_rad;
+    char cmd_push[] = "deliver push supply";
+    assert(deliver_commands_execute(cmd_push, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK deliver push prof=SUPPLY") != NULL);
+    saw_square = false;
+    yaw_at_push_start = 999.0;
+    for (unsigned step = 0U; step < 1500U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_SQUARE_TURN) { saw_square = true; }
+        if (cur.state == DELIVER_PUSHING && yaw_at_push_start > 100.0)
+        {
+            yaw_at_push_start = sim_yaw_rad;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(saw_square);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabs(yaw_at_push_start) < 0.06);
+
+    char cmd_clr[] = "deliver anchor clear";
+    assert(deliver_commands_execute(cmd_clr, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK deliver anchor cleared") != NULL);
+    assert(!motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
+
+    sim_heading.valid = false;
+    char cmd_anc_bad[] = "deliver anchor";
+    assert(deliver_commands_execute(cmd_anc_bad, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR deliver anchor") != NULL);
+
+    /* 6e. 无锚点冷启动：在 RETURN_APPROACH 黄金窗口（700~1250 mm）放宽门槛（|bearing|<=6°）提前建锚，
+     *     进入 ALIGN_DIVIDER 之前就已建立准确的 yaw_own_base（≈0 rad）。 */
+    reset_sim(200.0, 0.0, -0.07, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    bool learned_in_approach = false;
+    for (unsigned step = 0U; step < 1200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_RETURN_APPROACH &&
+            motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL))
+        {
+            learned_in_approach = true;
+            break;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    assert(learned_in_approach);
+    assert(fabsf(atan2f(sinf(anc_rad), cosf(anc_rad))) < 0.08f);
+
+    /* 6f. 侧翼斜瞄防误锁：无锚点时从 (300, +380) 以 -20° 斜向正瞄隔板逼近基地，
+     *     隔板投影宽度超窄度门槛，RETURN_APPROACH 期间绝不得把 -20° 误锁为基地法线。 */
+    reset_sim(300.0, 380.0, -0.35, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    for (unsigned step = 0U; step < 300U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_ALIGN_DIVIDER)
+        {
+            break;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    assert(!motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
 }
 
 int main(void)

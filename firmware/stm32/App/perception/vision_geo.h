@@ -81,6 +81,7 @@ typedef struct
     float divider_y_mm;            /* 贴地 divider 底边中点地面横向坐标（mm） */
     float divider_bearing_deg;     /* divider 方位角（度） */
     float divider_rel_pos;         /* r = (u_div - u_left) / (u_right - u_left) */
+    float divider_width_ratio;     /* div_w / own_base_w（divider_rel_valid 为真时有效，判斜视宽度） */
 } vision_base_nav_t;
 
 /* 判断云台当前是否处于切档机械稳定等待窗内（支持 32 位 tick 回绕）。 */

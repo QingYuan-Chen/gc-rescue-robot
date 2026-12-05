@@ -361,7 +361,7 @@ static void execute_line(char *line)
                    "capture stop | capture get | "
                    "deliver start/push [supply|pyramid|casualty] [first|unlock] [turn|noturn] | "
                    "deliver auto [safe|green|orange|black] [v] [first|unlock] [turn|noturn] | "
-                   "deliver stop/get/cfg | deliver set <param> <val>\r\n");
+                   "deliver stop/get/cfg | deliver set <param> <val> | deliver anchor [clear]\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {

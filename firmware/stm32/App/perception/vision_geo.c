@@ -523,6 +523,7 @@ void vision_geo_eval_base_nav(const vision_snapshot_t *snap, const servo_status_
     {
         const float rel = ((float)div_best->cx - (float)base_l) / (float)own_best->w;
         out->divider_rel_pos = clamp_f(rel, 0.0f, 1.0f);
+        out->divider_width_ratio = (float)div_best->w / (float)own_best->w;
         out->divider_rel_valid = true;
     }
 

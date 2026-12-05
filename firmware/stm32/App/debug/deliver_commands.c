@@ -7,6 +7,7 @@
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
 #include "perception/vision_geo.h"
+#include "runtime/heading.h"
 #include "runtime/mode_ui.h"
 #include "runtime/motion_history.h"
 
@@ -194,12 +195,12 @@ static void report_config(char *response, size_t capacity)
     mission_deliver_get_config(&c);
     snprintf(response, capacity,
              "OK deliver cfg v=%ld/%ld/%ld d=%ld/%ld/%ld y_sup=%ld y_cas=%ld "
-             "x_start=%ld x_stop=%ld wheel_safe=%ld\r\n",
+             "x_start=%ld x_stop=%ld repush_extra=%ld wheel_safe=%ld\r\n",
              round_l(c.v_push_mm_s[0]), round_l(c.v_push_mm_s[1]), round_l(c.v_push_mm_s[2]),
              round_l(c.d_brake_mm[0]), round_l(c.d_brake_mm[1]), round_l(c.d_brake_mm[2]),
              round_l(c.y_supply_mm), round_l(c.y_casualty_mm),
              round_l(c.x_push_start_mm), round_l(c.x_stop_offset_mm),
-             round_l(c.wheel_safe_mm));
+             round_l(c.repush_extra_mm), round_l(c.wheel_safe_mm));
 }
 
 void deliver_commands_init(void)
@@ -381,7 +382,7 @@ static bool execute_set(const char *param, const char *val_str, char *response, 
     {
         snprintf(response, capacity,
                  "ERR deliver set; params: v_supply|v_pyramid|v_casualty|d_supply|d_pyramid|"
-                 "d_casualty|y_supply|y_casualty|x_start|x_stop|wheel_safe <val>\r\n");
+                 "d_casualty|y_supply|y_casualty|x_start|x_stop|repush_extra|wheel_safe <val>\r\n");
         return true;
     }
 
@@ -397,6 +398,7 @@ static bool execute_set(const char *param, const char *val_str, char *response, 
     else if (strcmp(param, "y_casualty") == 0) { c.y_casualty_mm = val; }
     else if (strcmp(param, "x_start") == 0) { c.x_push_start_mm = val; }
     else if (strcmp(param, "x_stop") == 0) { c.x_stop_offset_mm = val; }
+    else if (strcmp(param, "repush_extra") == 0) { c.repush_extra_mm = val; }
     else if (strcmp(param, "wheel_safe") == 0) { c.wheel_safe_mm = val; }
     else
     {
@@ -449,6 +451,32 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
     if (action != NULL && strcmp(action, "set") == 0 && arg3 == NULL)
     {
         return execute_set(arg1, arg2, response, capacity);
+    }
+
+    if (action != NULL && strcmp(action, "anchor") == 0 && arg2 == NULL)
+    {
+        if (arg1 == NULL)
+        {
+            heading_status_t h;
+            heading_get_status(&h);
+            if (!h.valid)
+            {
+                snprintf(response, capacity, "ERR deliver anchor (heading invalid)\r\n");
+                return true;
+            }
+            motion_history_set_base_yaw_anchor(h.yaw_rad, now_ms);
+            snprintf(response, capacity, "OK deliver anchor set yaw=%ld\r\n",
+                     round_l(h.yaw_rad * DELIVER_CMD_RAD_TO_DEG));
+            return true;
+        }
+        if (strcmp(arg1, "clear") == 0)
+        {
+            motion_history_clear_base_yaw_anchor();
+            snprintf(response, capacity, "OK deliver anchor cleared\r\n");
+            return true;
+        }
+        snprintf(response, capacity, "ERR deliver anchor; use: deliver anchor [clear]\r\n");
+        return true;
     }
 
     if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
@@ -549,6 +577,6 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
     }
 
     snprintf(response, capacity,
-             "ERR unknown deliver command; use: deliver start/push/auto/stop/get/cfg/set\r\n");
+             "ERR unknown deliver command; use: deliver start/push/auto/stop/get/cfg/set/anchor\r\n");
     return true;
 }
