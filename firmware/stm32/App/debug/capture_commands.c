@@ -1,8 +1,11 @@
 #include "capture_commands.h"
 
 #include "config/mission_config.h"
+#include "debug/cli_parse.h"
+#include "debug/deliver_commands.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
+#include "mission/mission_deliver.h"
 #include "perception/vision_geo.h"
 #include "runtime/mode_ui.h"
 
@@ -33,19 +36,7 @@ static long round_l(float value)
 
 static bool parse_float(const char *text, float *out)
 {
-    if (text == NULL || *text == '\0' || out == NULL)
-    {
-        return false;
-    }
-    char *end = NULL;
-    errno = 0;
-    const float value = strtof(text, &end);
-    if (errno != 0 || end == text || *end != '\0' || !isfinite(value))
-    {
-        return false;
-    }
-    *out = value;
-    return true;
+    return cli_parse_float(text, out);
 }
 
 static bool parse_target_mask(const char *name, uint8_t *out_mask)
@@ -330,7 +321,8 @@ bool capture_commands_execute(char *line, uint32_t now_ms, char *response, size_
             snprintf(response, capacity, "ERR capture auto first trip requires green mask\r\n");
             return true;
         }
-        if (capture_commands_auto_active() || capture_p1_is_active())
+        if (capture_commands_auto_active() || deliver_commands_auto_active() ||
+            capture_p1_is_active() || mission_deliver_is_active())
         {
             snprintf(response, capacity, "ERR capture auto rejected (busy)\r\n");
             return true;

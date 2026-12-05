@@ -1,6 +1,7 @@
 #include "approach_commands.h"
 
 #include "config/mission_config.h"
+#include "debug/cli_parse.h"
 #include "mission/approach_p0.h"
 #include "perception/vision_geo.h"
 #include "runtime/mode_ui.h"
@@ -22,19 +23,7 @@ static long round_l(float value)
 
 static bool parse_float(const char *text, float *out)
 {
-    if (text == NULL || *text == '\0' || out == NULL)
-    {
-        return false;
-    }
-    char *end = NULL;
-    errno = 0;
-    const float value = strtof(text, &end);
-    if (errno != 0 || end == text || *end != '\0' || !isfinite(value))
-    {
-        return false;
-    }
-    *out = value;
-    return true;
+    return cli_parse_float(text, out);
 }
 
 static bool parse_target_mask(const char *name, uint8_t *out_mask)

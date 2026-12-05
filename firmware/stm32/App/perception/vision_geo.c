@@ -618,6 +618,163 @@ bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_s
     return found;
 }
 
+void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                 uint32_t now_ms, bool team_is_red, vision_base_side_t slot_side,
+                                 float slot_y_offset_mm, uint8_t target_class_mask,
+                                 uint16_t min_score_permille, vision_drop_verify_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF ||
+        vision_geo_is_settling(servo, now_ms) ||
+        snap == NULL || snap->link_state != VISION_LINK_OK_TARGETS ||
+        snap->detection.target_count == 0U ||
+        snap->detection.img_w != VISION_CALIB_IMG_W ||
+        snap->detection.img_h != VISION_CALIB_IMG_H ||
+        !isfinite(slot_y_offset_mm) || slot_y_offset_mm < 0.0f)
+    {
+        return;
+    }
+
+    const uint8_t own_cls = team_is_red ? VISION_CLASS_RED_BASE : VISION_CLASS_BLUE_BASE;
+    const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
+                              ? snap->detection.target_count
+                              : (uint8_t)VISION_MAX_TARGETS;
+
+    const vision_target_t *own_best = NULL;
+    uint32_t own_area = 0U;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (t->class_id != own_cls || t->score_permille < min_score_permille ||
+            t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        const uint32_t area = (uint32_t)t->w * (uint32_t)t->h;
+        if (area > own_area)
+        {
+            own_area = area;
+            own_best = t;
+        }
+    }
+
+    int32_t base_l = 0, base_r = 0, base_t = 0, base_b = 0;
+    const vision_target_t *div_best = NULL;
+    if (own_best != NULL)
+    {
+        out->own_base_seen = true;
+        base_l = (int32_t)own_best->cx - (int32_t)(own_best->w / 2U);
+        base_r = base_l + (int32_t)own_best->w;
+        base_t = (int32_t)own_best->cy - (int32_t)(own_best->h / 2U);
+        base_b = base_t + (int32_t)own_best->h;
+
+        uint16_t div_best_score = 0U;
+        for (uint8_t i = 0U; i < count; i++)
+        {
+            const vision_target_t *t = &snap->detection.targets[i];
+            if (t->class_id != VISION_CLASS_BASE_DIVIDER || t->score_permille < min_score_permille ||
+                t->w == 0U || t->h == 0U)
+            {
+                continue;
+            }
+            const int32_t div_u = (int32_t)t->cx;
+            const int32_t div_v_mid = (int32_t)t->cy;
+            const int32_t div_v_bot = div_v_mid - (int32_t)(t->h / 2U) + (int32_t)t->h;
+            const bool in_x = (div_u >= base_l) && (div_u <= base_r);
+            const bool in_y = ((div_v_mid >= base_t) && (div_v_mid <= base_b)) ||
+                              ((div_v_bot >= base_t) && (div_v_bot <= base_b));
+            if (in_x && in_y && t->score_permille >= div_best_score)
+            {
+                div_best_score = t->score_permille;
+                div_best = t;
+            }
+        }
+    }
+
+    if (div_best != NULL)
+    {
+        vision_geo_point_t div_pt;
+        const vision_geo_status_t div_st = vision_geo_project_target(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, div_best, &div_pt);
+        if (vision_geo_is_valid(div_st))
+        {
+            out->divider_valid = true;
+            out->divider_x_mm = div_pt.x_mm;
+            out->divider_y_mm = div_pt.y_mm;
+        }
+    }
+
+    const float slot_y_mm =
+        (slot_side == VISION_BASE_SIDE_LEFT) ? (out->divider_y_mm + slot_y_offset_mm)
+                                             : (out->divider_y_mm - slot_y_offset_mm);
+    const float max_v = (float)(snap->detection.img_h - 1U);
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (!is_object_class(t->class_id) ||
+            (target_class_mask & (uint8_t)(1U << t->class_id)) == 0U ||
+            t->score_permille < min_score_permille || t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+
+        float v_bot = (float)t->cy + 0.5f * (float)t->h;
+        if (v_bot > max_v)
+        {
+            v_bot = max_v;
+        }
+        vision_geo_point_t pt;
+        const bool pt_ok = vision_geo_is_valid(vision_geo_project_pixel(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
+            (float)t->cx, v_bot, &pt));
+
+        /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）。 */
+        bool is_residual = false;
+        if (pt_ok)
+        {
+            if (out->divider_valid)
+            {
+                if (pt.x_mm <= out->divider_x_mm + 15.0f &&
+                    fabsf(pt.y_mm - slot_y_mm) <= 120.0f)
+                {
+                    is_residual = true;
+                }
+            }
+            else if (pt.x_mm <= 480.0f && fabsf(pt.y_mm) <= 140.0f)
+            {
+                is_residual = true;
+            }
+        }
+        if (is_residual)
+        {
+            out->residual_count++;
+            continue;
+        }
+
+        /* 2) 本方基地目标半区入区确认：框中心在本方基地框内且位于隔板目标侧。 */
+        if (out->own_base_seen && div_best != NULL)
+        {
+            const int32_t cx = (int32_t)t->cx;
+            const int32_t cy = (int32_t)t->cy;
+            const bool in_base = (cx >= base_l) && (cx <= base_r) &&
+                                 (cy >= base_t) && (cy <= base_b);
+            const bool on_side = (slot_side == VISION_BASE_SIDE_LEFT)
+                                     ? (cx < (int32_t)div_best->cx)
+                                     : (cx > (int32_t)div_best->cx);
+            if (in_base && on_side)
+            {
+                out->in_slot_count++;
+            }
+        }
+    }
+}
+
 bool vision_geo_is_valid(vision_geo_status_t status)
 {
     return status == VISION_GEO_OK_FINE || status == VISION_GEO_OK_COARSE;

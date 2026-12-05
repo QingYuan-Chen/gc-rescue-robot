@@ -4,6 +4,7 @@
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
 #include "mission/approach_p0.h"
+#include "mission/mission_deliver.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
@@ -1007,7 +1008,7 @@ bool capture_p1_start(uint8_t class_mask, bool first_trip, uint32_t now_ms)
     {
         return false;
     }
-    if (!heading_valid() || approach_p0_is_active())
+    if (!heading_valid() || approach_p0_is_active() || mission_deliver_is_active())
     {
         return false;
     }

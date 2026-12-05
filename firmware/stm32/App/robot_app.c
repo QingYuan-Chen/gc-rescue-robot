@@ -1,8 +1,10 @@
 #include "robot_app.h"
 
 #include "debug/capture_commands.h"
+#include "debug/deliver_commands.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
+#include "mission/mission_deliver.h"
 #include "runtime/chassis.h"
 #include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
@@ -38,7 +40,9 @@ void robot_app_run(void)
     motion_history_init();
     approach_p0_init();
     capture_p1_init();
+    mission_deliver_init();
     capture_commands_init();
+    deliver_commands_init();
     servo_init();
     gimbal_key_init();
     /* 外设初始化偶发失败时保持输出关闭并周期重试，不进入死循环锁死整车。 */
@@ -60,7 +64,9 @@ void robot_app_run(void)
         }
         const uint32_t hal_ms = HAL_GetTick();
         imu_poll_recover(hal_ms);
-        if (!approach_p0_is_active() && !capture_p1_is_active() && !capture_commands_auto_active())
+        if (!approach_p0_is_active() && !capture_p1_is_active() &&
+            !mission_deliver_is_active() && !capture_commands_auto_active() &&
+            !deliver_commands_auto_active())
         {
             (void)gimbal_switch_step(hal_ms, gimbal_key_pressed());
         }
@@ -73,7 +79,9 @@ void robot_app_run(void)
         motion_history_step(hal_ms, &wheel_snap, &heading_snap, &chassis_snap);
         approach_p0_step(hal_ms);
         capture_p1_step(hal_ms);
+        mission_deliver_step(hal_ms);
         capture_commands_step(hal_ms);
+        deliver_commands_step(hal_ms);
         chassis_step(tick);
         runtime_monitor_sample(tick, delayed);
         taskENTER_CRITICAL();

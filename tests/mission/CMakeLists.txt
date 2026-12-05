@@ -36,7 +36,9 @@ add_executable(capture_p1_check
     test_capture_p1.c
     ${app_dir}/mission/capture_p1.c
     ${app_dir}/mission/approach_p0.c
+    ${app_dir}/mission/mission_deliver.c
     ${app_dir}/debug/capture_commands.c
+    ${app_dir}/debug/deliver_commands.c
     ${app_dir}/runtime/motion_history.c
     ${app_dir}/runtime/chassis.c
     ${app_dir}/control/chassis_kinematics.c
@@ -50,3 +52,24 @@ target_compile_definitions(capture_p1_check PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(capture_p1_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
 target_link_libraries(capture_p1_check PRIVATE m)
 add_test(NAME capture_p1_check COMMAND capture_p1_check)
+
+add_executable(mission_deliver_check
+    test_mission_deliver.c
+    ${app_dir}/mission/mission_deliver.c
+    ${app_dir}/mission/capture_p1.c
+    ${app_dir}/mission/approach_p0.c
+    ${app_dir}/debug/deliver_commands.c
+    ${app_dir}/debug/capture_commands.c
+    ${app_dir}/runtime/motion_history.c
+    ${app_dir}/runtime/chassis.c
+    ${app_dir}/control/chassis_kinematics.c
+    ${app_dir}/control/heading_control.c
+    ${app_dir}/perception/vision_geo.c
+    ${app_dir}/perception/vision_obs.c
+    ${app_dir}/protocol/vision_protocol.c)
+target_include_directories(mission_deliver_check PRIVATE ${stubs_dir} ${app_dir})
+target_compile_features(mission_deliver_check PRIVATE c_std_11)
+target_compile_definitions(mission_deliver_check PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(mission_deliver_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
+target_link_libraries(mission_deliver_check PRIVATE m)
+add_test(NAME mission_deliver_check COMMAND mission_deliver_check)

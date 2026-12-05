@@ -67,7 +67,7 @@ target_compile_options(rescue.elf PRIVATE
     -ffunction-sections -fdata-sections -fno-common -fmessage-length=0
     $<$<COMPILE_LANGUAGE:ASM>:-x$<SEMICOLON>assembler-with-cpp>
     $<$<CONFIG:Debug>:-Og;-g>
-    $<$<CONFIG:Release>:-O2>
+    $<$<CONFIG:Release>:-Os>
     $<$<CONFIG:RelWithDebInfo>:-O2;-g>
     $<$<CONFIG:MinSizeRel>:-Os>
 )

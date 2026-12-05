@@ -265,6 +265,39 @@ int main(void)
                                           &haz));
     assert_near(haz.x_mm, 193.97f, 0.5f);
 
-    puts("PASS: vision_geo M1 (OpenCV parity, settling, merged-box, mask/cost, base nav, hazard)");
+    /* 7. M4 投递倒车复核：区左半区入区确认 + 门口/紫色围栏残留检测（含合并宽框）+ 异侧不误计。 */
+    snap.detection.target_count = 4U;
+    /* 红方基地框 [140..500, 120..260]，隔板底边中点在 (320, 220) -> P0 约 X=442 mm, Y=-18 mm */
+    snap.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_RED_BASE, .score_permille = 920U,
+        .cx = 320U, .cy = 190U, .w = 360U, .h = 140U};
+    snap.detection.targets[1] = (vision_target_t){
+        .class_id = VISION_CLASS_BASE_DIVIDER, .score_permille = 880U,
+        .cx = 320U, .cy = 195U, .w = 18U, .h = 50U};
+    /* 绿块 A：位于隔板左侧基地框内深处（v_bot=185 -> X > 540 mm > div_x+15），应计入 in_slot_count */
+    snap.detection.targets[2] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
+        .cx = 230U, .cy = 170U, .w = 36U, .h = 30U};
+    /* 绿块 B：位于隔板右侧伤员半区深处，检查物资左半区时不应计入 in_slot_count */
+    snap.detection.targets[3] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
+        .cx = 410U, .cy = 170U, .w = 36U, .h = 30U};
+    vision_drop_verify_t dv;
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                VISION_MASK_GREEN_ONLY, VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
+
+    /* 在左侧物资入口前加一个合并双绿块卡坡残留（v_bot=260 -> X≈347 mm <= div_x+15, y≈+140 mm） */
+    snap.detection.target_count = 4U;
+    snap.detection.targets[3] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 850U,
+        .cx = 190U, .cy = 240U, .w = 110U, .h = 40U};
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                VISION_MASK_GREEN_ONLY, VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.in_slot_count == 1U && dv.residual_count == 1U);
+
+    puts("PASS: vision_geo M1+M4 (OpenCV parity, settling, merged-box, mask/cost, base nav, hazard, drop verify)");
     return 0;
 }

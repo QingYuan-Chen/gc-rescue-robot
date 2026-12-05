@@ -2,6 +2,7 @@
 #include "approach_commands.h"
 #include "capture_commands.h"
 #include "chassis_commands.h"
+#include "deliver_commands.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
 #include "vision_commands.h"
@@ -13,6 +14,7 @@
 #include "bsp/board_outputs.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
+#include "mission/mission_deliver.h"
 #include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
@@ -195,7 +197,8 @@ static void report_servo(void)
 
 static void execute_servo_command(const char *args)
 {
-    if (approach_p0_is_active() || capture_p1_is_active() || capture_commands_auto_active())
+    if (approach_p0_is_active() || capture_p1_is_active() || mission_deliver_is_active() ||
+        capture_commands_auto_active() || deliver_commands_auto_active())
     {
         write_text("ERR servo busy (mission active)\r\n");
         return;
@@ -331,6 +334,10 @@ static void execute_line(char *line)
     {
         write_text(response);
     }
+    else if (deliver_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
+    {
+        write_text(response);
+    }
     else if (strcmp(line, "help") == 0)
     {
         write_text("OK help: ping | status | get report_ms | "
@@ -351,7 +358,10 @@ static void execute_line(char *line)
                    "approach stop | approach get | motion get | "
                    "capture start [safe|green|orange|black] [first|unlock] | "
                    "capture auto [safe|green|orange|black] [v] [first|unlock] | "
-                   "capture stop | capture get\r\n");
+                   "capture stop | capture get | "
+                   "deliver start/push [supply|pyramid|casualty] [first|unlock] [turn|noturn] | "
+                   "deliver auto [safe|green|orange|black] [v] [first|unlock] [turn|noturn] | "
+                   "deliver stop/get/cfg | deliver set <param> <val>\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {

@@ -1,5 +1,6 @@
 #include "chassis_commands.h"
 
+#include "debug/cli_parse.h"
 #include "runtime/chassis.h"
 
 #include <errno.h>
@@ -10,15 +11,7 @@
 
 static bool parse_number(const char *text, float *value)
 {
-    char *end = NULL;
-    errno = 0;
-    const float number = strtof(text, &end);
-    if (errno != 0 || end == text || *end != '\0' || !isfinite(number))
-    {
-        return false;
-    }
-    *value = number;
-    return true;
+    return cli_parse_float(text, value);
 }
 
 static bool parse_duration(const char *text, uint32_t *value)
