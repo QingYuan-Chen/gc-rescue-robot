@@ -637,6 +637,10 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
     assert(deliver_commands_execute(repush_set, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "repush_extra=50") != NULL);
 
+    char resid_set[] = "deliver set resid_x -12";
+    assert(deliver_commands_execute(resid_set, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "resid_x=-12") != NULL);
+
     char cmd_push[] = "deliver push pyramid";
     assert(deliver_commands_execute(cmd_push, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "OK deliver push prof=PYRAMID") != NULL);
@@ -663,7 +667,7 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
 /* ======================== 3. H4 门口残留单次闭爪补推 & 首趟未入区不解锁 ======================== */
 static void test_repush_on_residual_and_first_trip_verify_fail(void)
 {
-    /* 3a. 首次释放卡在紫色围栏带 (base_x - 5) -> 倒车复核触发闭爪补推 1 次 -> 二次入区解锁，
+    /* 3a. 首次释放卡在 30 mm 紫色斜坡上（底边前缘 base_x - 18）-> 倒车复核触发闭爪补推 1 次 -> 二次入区解锁，
      *     且补推因附加 +45 mm 退让偏置停稳更靠外、速度封顶 <= 300 mm/s。 */
     const double base_x = 1450.0;
     reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
@@ -682,7 +686,7 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
             if (release_count == 1U)
             {
                 x_first_release = sim_x_mm;
-                block_wx = base_x - 5.0;
+                block_wx = base_x - 18.0;
             }
             else
             {
@@ -748,7 +752,7 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
             release_count++;
             if (release_count == 1U)
             {
-                block_wx = base_x - 5.0;
+                block_wx = base_x - 18.0;
             }
             else
             {
@@ -779,6 +783,46 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(st.repush_count == 1U && release_count == 2U);
     assert(x_repush_release < base_x - (double)MISSION_DELIVER_X_STOP_OFFSET_MM);
+
+    /* 3d. 浅推入区防误补推：绿块刚越过 30 mm 紫坡停在基地前内沿（底边前缘 base_x + 5 mm），
+     *     即便紫色前边框导致隔板略微遮挡偏远 +10 mm，也不得误判残留触发补推，应首趟直接入区解锁。 */
+    reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
+    release_count = 0U;
+    prev_open = false;
+    block_wx = base_x + 5.0;
+    for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        const bool is_open = (sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+        if (is_open && !prev_open)
+        {
+            release_count++;
+        }
+        prev_open = is_open;
+        if (step % 4U == 0U)
+        {
+            /* 复核期模拟 20 mm 紫边框略遮隔板底边（隔板测距偏远 +10 mm），但物块已完全入区。 */
+            const double render_base_x =
+                (cur.state == DELIVER_VERIFY_DROP) ? (base_x + 10.0) : base_x;
+            vision_target_t tgts[6];
+            uint8_t n = append_base_and_divider(render_base_x, 0.0, VISION_CLASS_RED_BASE,
+                                                true, tgts, 0U);
+            if (release_count > 0U &&
+                make_box_world(SERVO_GIMBAL_SEARCH, VISION_CLASS_GREEN_CUBE,
+                               block_wx, block_wy, 40.0f, &tgts[n]))
+            {
+                n++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(st.repush_count == 0U && release_count == 1U);
+    assert(st.first_trip_unlocked);
 }
 
 /* ======================== 4. 蓝块走廊哨兵、对方基地禁区与外部中止 ======================== */

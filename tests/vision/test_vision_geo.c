@@ -285,17 +285,30 @@ int main(void)
         .cx = 410U, .cy = 170U, .w = 36U, .h = 30U};
     vision_drop_verify_t dv;
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                VISION_MASK_GREEN_ONLY, VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+                                -8.0f, 120.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
 
-    /* 在左侧物资入口前加一个合并双绿块卡坡残留（v_bot=260 -> X≈347 mm <= div_x+15, y≈+140 mm） */
+    /* 浅入区校验：绿块刚越过 30 mm 紫色斜坡停在隔板前内沿附近（v_bot=218 -> X≈446 mm ∈ [div_x, div_x+15]），
+     * 收紧残留上界（-8 mm）+ 基地前下沿纯框辅判必须将其归为 in_slot 而非误判残留。 */
+    snap.detection.targets[2] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
+        .cx = 230U, .cy = 203U, .w = 36U, .h = 30U};
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                -8.0f, 120.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
+
+    /* 在左侧物资入口前加一个合并双绿块卡坡残留（v_bot=260 -> X≈347 mm <= div_x-8, y≈+140 mm） */
     snap.detection.target_count = 4U;
     snap.detection.targets[3] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 850U,
         .cx = 190U, .cy = 240U, .w = 110U, .h = 40U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                VISION_MASK_GREEN_ONLY, VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+                                -8.0f, 120.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 1U);
 

@@ -60,6 +60,7 @@ typedef struct
     float x_push_start_mm;
     float x_stop_offset_mm;
     float repush_extra_mm;
+    float residual_extra_x_mm;
     float wheel_safe_mm;
 } mission_deliver_config_t;
 

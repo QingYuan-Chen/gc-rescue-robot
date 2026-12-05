@@ -195,12 +195,13 @@ static void report_config(char *response, size_t capacity)
     mission_deliver_get_config(&c);
     snprintf(response, capacity,
              "OK deliver cfg v=%ld/%ld/%ld d=%ld/%ld/%ld y_sup=%ld y_cas=%ld "
-             "x_start=%ld x_stop=%ld repush_extra=%ld wheel_safe=%ld\r\n",
+             "x_start=%ld x_stop=%ld repush_extra=%ld resid_x=%ld wheel_safe=%ld\r\n",
              round_l(c.v_push_mm_s[0]), round_l(c.v_push_mm_s[1]), round_l(c.v_push_mm_s[2]),
              round_l(c.d_brake_mm[0]), round_l(c.d_brake_mm[1]), round_l(c.d_brake_mm[2]),
              round_l(c.y_supply_mm), round_l(c.y_casualty_mm),
              round_l(c.x_push_start_mm), round_l(c.x_stop_offset_mm),
-             round_l(c.repush_extra_mm), round_l(c.wheel_safe_mm));
+             round_l(c.repush_extra_mm), round_l(c.residual_extra_x_mm),
+             round_l(c.wheel_safe_mm));
 }
 
 void deliver_commands_init(void)
@@ -382,7 +383,7 @@ static bool execute_set(const char *param, const char *val_str, char *response, 
     {
         snprintf(response, capacity,
                  "ERR deliver set; params: v_supply|v_pyramid|v_casualty|d_supply|d_pyramid|"
-                 "d_casualty|y_supply|y_casualty|x_start|x_stop|repush_extra|wheel_safe <val>\r\n");
+                 "d_casualty|y_supply|y_casualty|x_start|x_stop|repush_extra|resid_x|wheel_safe <val>\r\n");
         return true;
     }
 
@@ -399,6 +400,7 @@ static bool execute_set(const char *param, const char *val_str, char *response, 
     else if (strcmp(param, "x_start") == 0) { c.x_push_start_mm = val; }
     else if (strcmp(param, "x_stop") == 0) { c.x_stop_offset_mm = val; }
     else if (strcmp(param, "repush_extra") == 0) { c.repush_extra_mm = val; }
+    else if (strcmp(param, "resid_x") == 0) { c.residual_extra_x_mm = val; }
     else if (strcmp(param, "wheel_safe") == 0) { c.wheel_safe_mm = val; }
     else
     {

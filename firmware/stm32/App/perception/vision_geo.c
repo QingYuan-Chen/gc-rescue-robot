@@ -621,7 +621,8 @@ bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_s
 
 void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_status_t *servo,
                                  uint32_t now_ms, bool team_is_red, vision_base_side_t slot_side,
-                                 float slot_y_offset_mm, uint8_t target_class_mask,
+                                 float slot_y_offset_mm, float residual_extra_x_mm,
+                                 float residual_half_y_mm, uint8_t target_class_mask,
                                  uint16_t min_score_permille, vision_drop_verify_t *out)
 {
     if (out == NULL)
@@ -636,7 +637,9 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         snap->detection.target_count == 0U ||
         snap->detection.img_w != VISION_CALIB_IMG_W ||
         snap->detection.img_h != VISION_CALIB_IMG_H ||
-        !isfinite(slot_y_offset_mm) || slot_y_offset_mm < 0.0f)
+        !isfinite(slot_y_offset_mm) || slot_y_offset_mm < 0.0f ||
+        !isfinite(residual_extra_x_mm) ||
+        !isfinite(residual_half_y_mm) || residual_half_y_mm <= 0.0f)
     {
         return;
     }
@@ -735,19 +738,42 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
             (float)t->cx, v_bot, &pt));
 
-        /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）。 */
+        /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）。
+         *    divider_x 已位于斜坡内沿，默认 residual_extra_x_mm <= 0 时叠加纯框下沿辅判：
+         *    物块下沿须不高于隔板前底沿且贴近基地框前外沿带（base_b - 16..24 px），
+         *    防止 20 mm 紫边框遮挡隔板底边致测距偏远时把浅入区物块误判为残留。 */
+        bool near_base_front = true;
+        if (residual_extra_x_mm <= 0.0f)
+        {
+            if (div_best != NULL)
+            {
+                const float div_v_bot = (float)div_best->cy + 0.5f * (float)div_best->h;
+                if (v_bot < div_v_bot)
+                {
+                    near_base_front = false;
+                }
+            }
+            if (out->own_base_seen)
+            {
+                const float bottom_band_px = clamp_f(0.25f * (float)own_best->h, 16.0f, 24.0f);
+                if (v_bot < (float)base_b - bottom_band_px)
+                {
+                    near_base_front = false;
+                }
+            }
+        }
         bool is_residual = false;
-        if (pt_ok)
+        if (pt_ok && near_base_front)
         {
             if (out->divider_valid)
             {
-                if (pt.x_mm <= out->divider_x_mm + 15.0f &&
-                    fabsf(pt.y_mm - slot_y_mm) <= 120.0f)
+                if (pt.x_mm <= out->divider_x_mm + residual_extra_x_mm &&
+                    fabsf(pt.y_mm - slot_y_mm) <= residual_half_y_mm)
                 {
                     is_residual = true;
                 }
             }
-            else if (pt.x_mm <= 480.0f && fabsf(pt.y_mm) <= 140.0f)
+            else if (pt.x_mm <= 480.0f && fabsf(pt.y_mm) <= residual_half_y_mm + 20.0f)
             {
                 is_residual = true;
             }

@@ -129,11 +129,13 @@ typedef struct
     uint8_t residual_count; /* 停留在基地门口或 30 mm 紫色围栏带上的本趟类别物块数 */
 } vision_drop_verify_t;
 
-/* 投递倒车复核：纯框+地面投影双判据统计目标半区内入区数与门口/围栏带残留数。
+/* 投递倒车复核：纯框+地面投影双判据统计目标半区内入区数与门口/30 mm 紫色斜坡残留数。
+ * residual_extra_x_mm 为相对隔板底边前缘的残留判定上界偏置（默认 -8 mm，<=0 时叠加基地前下沿纯框辅判）；
  * 残留判定跳过合并框剔除以防两块卡坡漏报；入区判定要求框中心落在本方基地框正确半区侧且不在残留带。 */
 void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_status_t *servo,
                                  uint32_t now_ms, bool team_is_red, vision_base_side_t slot_side,
-                                 float slot_y_offset_mm, uint8_t target_class_mask,
+                                 float slot_y_offset_mm, float residual_extra_x_mm,
+                                 float residual_half_y_mm, uint8_t target_class_mask,
                                  uint16_t min_score_permille, vision_drop_verify_t *out);
 
 bool vision_geo_is_valid(vision_geo_status_t status);

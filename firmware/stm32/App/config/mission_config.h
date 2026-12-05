@@ -9,7 +9,7 @@
 #define MISSION_V_APPROACH_MAX_MM_S 600.0f
 
 /* P0/P1 视场重叠带留量（mm）：M2 实测取 265 mm 抵消高速制动过冲，停稳落点集中在 200～240 mm 目标区。 */
-#define MISSION_APPROACH_OVERLAP_X_MM 260.0f
+#define MISSION_APPROACH_OVERLAP_X_MM 250.0f
 /* 剩余行程不超过该值视为已在重叠带内，不再启动二次直冲。 */
 #define MISSION_APPROACH_MIN_DRIVE_MM 30.0f
 /* 航向偏角小于该死区时跳过原地转向，直接直冲。 */
@@ -122,7 +122,9 @@
 #define MISSION_DELIVER_REPUSH_EXTRA_OFFSET_MM 45.0f
 #define MISSION_DELIVER_REPUSH_MAX_V_MM_S 300.0f
 #define MISSION_DELIVER_REPUSH_X_MARGIN_MM 25.0f
-#define MISSION_DELIVER_RESIDUAL_EXTRA_X_MM 15.0f
+/* 倒车复核残留判定：divider_x 已位于 30 mm 紫色斜坡内沿，仅将前缘落在斜坡上/坡外（<= divider_x - 8 mm）判为残留，
+ * 避免刚越过斜坡停在基地前内沿的浅推物块被误判补推；可通过 deliver set resid_x <mm> 在线微调。 */
+#define MISSION_DELIVER_RESIDUAL_EXTRA_X_MM (-8.0f)
 #define MISSION_DELIVER_RESIDUAL_HALF_Y_MM 120.0f
 #define MISSION_DELIVER_SEARCH_TIMEOUT_MS 8000U
 #define MISSION_DELIVER_APPROACH_TIMEOUT_MS 8000U

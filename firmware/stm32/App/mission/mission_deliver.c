@@ -125,6 +125,7 @@ static mission_deliver_config_t default_config(void)
         .x_push_start_mm = MISSION_DELIVER_X_PUSH_START_MM,
         .x_stop_offset_mm = MISSION_DELIVER_X_STOP_OFFSET_MM,
         .repush_extra_mm = MISSION_DELIVER_REPUSH_EXTRA_OFFSET_MM,
+        .residual_extra_x_mm = MISSION_DELIVER_RESIDUAL_EXTRA_X_MM,
         .wheel_safe_mm = MISSION_DELIVER_WHEEL_SAFE_MM
     };
 }
@@ -155,6 +156,8 @@ static bool config_valid(const mission_deliver_config_t *c)
         c->x_stop_offset_mm > 260.0f ||
         !isfinite(c->repush_extra_mm) || c->repush_extra_mm < 0.0f ||
         c->repush_extra_mm > 120.0f ||
+        !isfinite(c->residual_extra_x_mm) || c->residual_extra_x_mm < -60.0f ||
+        c->residual_extra_x_mm > 30.0f ||
         !isfinite(c->wheel_safe_mm) || c->wheel_safe_mm < 40.0f || c->wheel_safe_mm > 200.0f)
     {
         return false;
@@ -1563,7 +1566,9 @@ static void step_verify_drop(uint32_t now_ms)
     const uint8_t vmask = profile_verify_mask(ctx.status.profile, ctx.status.first_trip);
 
     vision_geo_eval_drop_verify(&work_snap, &servo, now_ms, ctx.status.team_is_red, slot_side,
-                                y_off, vmask, VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_drop);
+                                y_off, ctx.cfg.residual_extra_x_mm,
+                                MISSION_DELIVER_RESIDUAL_HALF_Y_MM, vmask,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_drop);
 
     if (work_drop.residual_count > 0U)
     {
