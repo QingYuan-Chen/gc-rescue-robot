@@ -1011,7 +1011,7 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     mission_deliver_get_status(&st);
     assert(saw_square);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
-    assert(fabs(yaw_at_push_start) < 0.06);
+    assert(fabs(atan2(sin(yaw_at_push_start), cos(yaw_at_push_start))) < 0.06);
 
     /* 6b. 从侧前方 (300, +380) 斜向切入 RETURN_APPROACH（持 yaw_own_base=0），
      *     抵达 X_div <= 950 mm 时先经 SQUARE_TURN 摆正垂直基地后再平移/冲推。 */
@@ -1041,7 +1041,7 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     mission_deliver_get_status(&st);
     assert(saw_square);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
-    assert(fabs(yaw_at_push_start) < 0.06);
+    assert(fabs(atan2(sin(yaw_at_push_start), cos(yaw_at_push_start))) < 0.06);
 
     /* 6c. 无锚点时若基地框斜视导致 r > 0.70（例如在左侧 +Y 且未对正），触发 skew 绕正纠偏后再对齐。 */
     reset_sim(760.0, 260.0, -0.35, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
@@ -1108,7 +1108,7 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     mission_deliver_get_status(&st);
     assert(saw_square);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
-    assert(fabs(yaw_at_push_start) < 0.06);
+    assert(fabs(atan2(sin(yaw_at_push_start), cos(yaw_at_push_start))) < 0.06);
 
     char cmd_clr[] = "deliver anchor clear";
     assert(deliver_commands_execute(cmd_clr, sim_ms, resp, sizeof(resp)));
@@ -1167,6 +1167,78 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
         step_10ms();
     }
     assert(!motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
+
+    /* 6g. 极端侧翼近距回巢（(880, +480) 持锚点 0° 瞄隔板，X_perp=570, |Y_perp|=480 > 0.36*570）：
+     *     FOV 安全门控拦截提前转正，触发“先平行基地墙横移再转正”，不丢隔板且最终正对完成投递。 */
+    reset_sim(880.0, 480.0, -0.68, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    bool saw_flank_shift = false;
+    yaw_at_push_start = 999.0;
+    for (unsigned step = 0U; step < 2400U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_SHIFT_DRIVE) { saw_flank_shift = true; }
+        if (cur.state == DELIVER_PUSHING && yaw_at_push_start > 100.0)
+        {
+            yaw_at_push_start = sim_yaw_rad;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(saw_flank_shift);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabs(atan2(sin(yaw_at_push_start), cos(yaw_at_push_start))) < 0.06);
+
+    /* 6h. ALIGN_DIVIDER 连续 22 帧丢隔板触发“倒车 280 mm 扩视野 + 重进扫描”自愈而非直接报错中止。 */
+    reset_sim(920.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    unsigned drop_div_frames = 0U;
+    bool triggered_drop = false;
+    bool saw_recovery_scan = false;
+    double min_x_after_drop = 1e6;
+    for (unsigned step = 0U; step < 2600U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (!triggered_drop && cur.state == DELIVER_ALIGN_DIVIDER)
+        {
+            triggered_drop = true;
+        }
+        if (triggered_drop && sim_x_mm < min_x_after_drop)
+        {
+            min_x_after_drop = sim_x_mm;
+        }
+        if (drop_div_frames >= 22U && cur.state == DELIVER_SEARCH_SCAN)
+        {
+            saw_recovery_scan = true;
+        }
+        if (step % 4U == 0U)
+        {
+            bool emit_div = true;
+            if (triggered_drop && drop_div_frames < 22U && cur.state == DELIVER_ALIGN_DIVIDER)
+            {
+                emit_div = false;
+                drop_div_frames++;
+            }
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, emit_div, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(drop_div_frames == 22U && saw_recovery_scan);
+    assert(min_x_after_drop < 700.0);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
 }
 
 int main(void)

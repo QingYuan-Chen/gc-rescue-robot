@@ -483,6 +483,7 @@ void vision_geo_eval_base_nav(const vision_snapshot_t *snap, const servo_status_
     const int32_t base_b = base_t + (int32_t)own_best->h;
 
     out->own_base_seen = true;
+    out->own_base_w_px = own_best->w;
     out->own_base_bearing_deg = own_deg;
     out->own_base_lr_clipped =
         (base_l <= (int32_t)VISION_GEO_BORDER_MARGIN_PX) ||

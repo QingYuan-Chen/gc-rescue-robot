@@ -33,13 +33,14 @@
 #define DELIVER_ANCHOR_TURN_DEADBAND_DEG 8.0f
 #define DELIVER_ALIGN_DEADBAND_DEG 5.0f
 #define DELIVER_APPROACH_LOST_FRAMES 12U
-#define DELIVER_DIVIDER_LOST_FRAMES 12U
+#define DELIVER_DIVIDER_LOST_FRAMES 22U
 #define DELIVER_ALIGN_CRUISE_MS 4000U
 #define DELIVER_DRIVE_TIMEOUT_MS 3000U
 #define DELIVER_PUSH_TIMEOUT_MS 2500U
 #define DELIVER_BACKUP_SHIFT_MM 180.0f
 #define DELIVER_SHIFT_MIN_MM 30.0f
 #define DELIVER_SHIFT_MAX_MM 380.0f
+#define DELIVER_FLANK_MAX_DRIVE_MM 550.0f
 
 typedef struct
 {
@@ -73,7 +74,7 @@ typedef struct
     bool align_stopping_for_shift;
     bool align_stopping_for_square;
     bool align_stopping_for_skew;
-    bool square_resume_cruise;
+    bool align_stopping_for_recover;
     bool square_turn_started;
     float square_target_yaw_rad;
     float align_x_ref_mm;
@@ -81,12 +82,15 @@ typedef struct
     uint8_t align_samples;
     uint8_t align_write_idx;
     uint8_t align_miss_frames;
+    uint8_t divider_recoveries;
     uint8_t anchor_confirm_frames;
     float align_xref_buf[MISSION_DELIVER_ALIGN_FRAMES];
     float align_y_buf[MISSION_DELIVER_ALIGN_FRAMES];
     bool align_r_valid_buf[MISSION_DELIVER_ALIGN_FRAMES];
     float align_r_buf[MISSION_DELIVER_ALIGN_FRAMES];
     bool shift_backup_only;
+    bool shift_recovery_to_scan;
+    bool shift_turn_started;
     float shift_turn_deg;
     float shift_drive_mm;
     float shift_restore_deg;
@@ -376,6 +380,7 @@ static void enter_align_divider(bool start_cruise_now, uint32_t now_ms)
     ctx.align_stopping_for_shift = false;
     ctx.align_stopping_for_square = false;
     ctx.align_stopping_for_skew = false;
+    ctx.align_stopping_for_recover = false;
     ctx.align_samples = 0U;
     ctx.align_write_idx = 0U;
     ctx.align_miss_frames = 0U;
@@ -404,7 +409,6 @@ static void enter_align_or_square(bool start_cruise_now, bool currently_moving, 
             taskENTER_CRITICAL();
             ctx.status.state = DELIVER_SQUARE_TURN;
             ctx.status.state_enter_ms = now_ms;
-            ctx.square_resume_cruise = start_cruise_now;
             ctx.square_turn_started = false;
             ctx.square_target_yaw_rad = anchor_yaw;
             ctx.waiting_stop = false;
@@ -419,6 +423,8 @@ static void start_skew_orbit_sequence(float x_div_now_mm, float rel_pos, uint32_
 {
     ctx.status.skew_retries++;
     ctx.shift_backup_only = false;
+    ctx.shift_recovery_to_scan = false;
+    ctx.shift_turn_started = true;
 
     /* 无锚点时 r 严重偏离 0.50（r>0.70 在 +Y 侧看偏右，需向 -Y 绕正；r<0.30 反之）。 */
     const float sign_to_normal = (rel_pos > 0.50f) ? -1.0f : 1.0f;
@@ -438,6 +444,120 @@ static void start_skew_orbit_sequence(float x_div_now_mm, float rel_pos, uint32_
 
     taskENTER_CRITICAL();
     ctx.status.state = DELIVER_SHIFT_TURN;
+    ctx.status.state_enter_ms = now_ms;
+    ctx.waiting_stop = false;
+    taskEXIT_CRITICAL();
+}
+
+/* 极端侧翼先横移再转正：复用 SHIFT 三步状态，转至平行基地墙 (yaw_own_base ± 90°) 横移到半区正前方再转正，
+ * 避免近距大侧偏直接转回 yaw_own_base 把隔板甩出 P0 水平视野。 */
+static void start_flank_traverse_sequence(float anchor_yaw_rad, float cur_yaw_rad,
+                                          float y_perp_mm, bool currently_moving, uint32_t now_ms)
+{
+    const vision_base_side_t slot_side =
+        profile_slot_side(ctx.status.profile, ctx.status.team_is_red);
+    const float y_off = profile_slot_y_offset(&ctx.cfg, ctx.status.profile);
+    const float e_y_slot = (slot_side == VISION_BASE_SIDE_LEFT) ? (y_perp_mm + y_off)
+                                                                : (y_perp_mm - y_off);
+    if (fabsf(e_y_slot) < MISSION_DELIVER_Y_TOL_MM)
+    {
+        enter_align_or_square(false, currently_moving, now_ms);
+        return;
+    }
+
+    const float sign = (e_y_slot >= 0.0f) ? 1.0f : -1.0f;
+    const float parallel_yaw_rad = anchor_yaw_rad + sign * (0.5f * DELIVER_PI);
+    const float turn_1_deg = wrap_deg_180((parallel_yaw_rad - cur_yaw_rad) * DELIVER_RAD_TO_DEG);
+    const float drive_mm =
+        clampf(fabsf(e_y_slot), DELIVER_SHIFT_MIN_MM, DELIVER_FLANK_MAX_DRIVE_MM);
+
+    if (currently_moving)
+    {
+        chassis_brake_stop();
+    }
+
+    taskENTER_CRITICAL();
+    ctx.shift_backup_only = false;
+    ctx.shift_recovery_to_scan = false;
+    ctx.shift_turn_started = false;
+    ctx.shift_turn_deg = turn_1_deg;
+    ctx.shift_drive_mm = drive_mm;
+    ctx.shift_restore_deg = -sign * 90.0f;
+    ctx.status.state = DELIVER_SHIFT_TURN;
+    ctx.status.state_enter_ms = now_ms;
+    ctx.waiting_stop = false;
+    taskEXIT_CRITICAL();
+}
+
+/* 基于 yaw_own_base 的 FOV 安全转正门控：在决定切入 SQUARE_TURN 前校验转正后隔板是否仍在 P0 视野内。
+ * 返回 true 表示已切出当前状态；返回 false 表示大侧偏且尚有前向空间，应继续减速斜向收拢。 */
+static bool try_enter_align_fov_safe(float dx_now_mm, float dy_now_mm, bool currently_moving,
+                                     uint32_t now_ms)
+{
+    float anchor_yaw = 0.0f;
+    heading_get_status(&work_heading);
+    const bool has_anchor =
+        work_heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL);
+
+    if (!has_anchor)
+    {
+        if (dx_now_mm <= MISSION_DELIVER_ALIGN_ENTER_X_MM)
+        {
+            enter_align_or_square(false, currently_moving, now_ms);
+            return true;
+        }
+        return false;
+    }
+
+    const float theta_rad =
+        wrap_deg_180((work_heading.yaw_rad - anchor_yaw) * DELIVER_RAD_TO_DEG) * DELIVER_DEG_TO_RAD;
+    const float c = cosf(theta_rad);
+    const float s = sinf(theta_rad);
+    const float x_perp = dx_now_mm * c - dy_now_mm * s;
+    const float y_perp = dx_now_mm * s + dy_now_mm * c;
+
+    if (dx_now_mm > MISSION_DELIVER_ALIGN_ENTER_X_MM && x_perp > MISSION_DELIVER_ALIGN_ENTER_X_MM)
+    {
+        return false;
+    }
+
+    const float x_eff = (x_perp > 200.0f) ? x_perp : 200.0f;
+    const float y_fov_safe = MISSION_DELIVER_SQUARE_FOV_RATIO * x_eff;
+    if (fabsf(y_perp) <= y_fov_safe)
+    {
+        enter_align_or_square(false, currently_moving, now_ms);
+        return true;
+    }
+
+    if (x_perp <= MISSION_DELIVER_FLANK_TRAVERSE_X_MM)
+    {
+        start_flank_traverse_sequence(anchor_yaw, work_heading.yaw_rad, y_perp, currently_moving,
+                                      now_ms);
+        return true;
+    }
+
+    return false;
+}
+
+/* 丢隔板自愈：倒车 280 mm 撑宽 P0 水平视野，随后重进扫描或静止重读确认。 */
+static void start_divider_recovery_backup(uint32_t now_ms)
+{
+    ctx.divider_recoveries++;
+    ctx.shift_backup_only = true;
+    ctx.shift_recovery_to_scan = !ctx.status.skip_search;
+    ctx.shift_turn_started = true;
+    ctx.shift_turn_deg = 0.0f;
+    ctx.shift_drive_mm = MISSION_DELIVER_RECOVER_BACK_MM;
+    ctx.shift_restore_deg = 0.0f;
+
+    if (!chassis_start_straight(-MISSION_V_REVERSE_MM_S, DELIVER_DRIVE_TIMEOUT_MS,
+                                MISSION_DELIVER_RECOVER_BACK_MM))
+    {
+        trigger_abort_brake(DELIVER_RES_CHASSIS_ERR, now_ms);
+        return;
+    }
+    taskENTER_CRITICAL();
+    ctx.status.state = DELIVER_SHIFT_DRIVE;
     ctx.status.state_enter_ms = now_ms;
     ctx.waiting_stop = false;
     taskEXIT_CRITICAL();
@@ -584,6 +704,8 @@ static void start_shift_sequence(float x_div_now_mm, float e_y_mm, uint32_t now_
 {
     ctx.status.shift_retries++;
     ctx.shift_backup_only = false;
+    ctx.shift_recovery_to_scan = false;
+    ctx.shift_turn_started = true;
 
     if (x_div_now_mm < ctx.cfg.x_push_start_mm - 20.0f)
     {
@@ -768,12 +890,14 @@ static void step_search_scan(uint32_t now_ms)
         return;
     }
 
-    /* 静止快检阶段若已直见近距贴地隔板，跳过旋转与高速段直接进正对/隔板对齐。 */
+    /* 静止快检阶段若已直见近距贴地隔板，经 FOV 安全门控校验后再切正对/隔板对齐。 */
     if (!ctx.scan_spinning && work_nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED &&
         work_nav.divider_x_mm <= MISSION_DELIVER_ALIGN_ENTER_X_MM)
     {
-        enter_align_or_square(false, false, now_ms);
-        return;
+        if (try_enter_align_fov_safe(work_nav.divider_x_mm, work_nav.divider_y_mm, false, now_ms))
+        {
+            return;
+        }
     }
 
     float bearing_now = work_nav.own_base_bearing_deg;
@@ -911,17 +1035,19 @@ static void step_return_approach(uint32_t now_ms)
     }
     ctx.approach_lost_frames = 0U;
 
-    /* 检出归属本方基地框的贴地隔板：先在中远距黄金窗口尝试建锚/刷新，进入 950 mm 内切入对正对齐。 */
+    /* 检出归属本方基地框的贴地隔板：先在中远距黄金窗口建锚/刷新，再按 FOV 安全门控决定转正、继续收拢或先横移。 */
+    float dx_now = 0.0f;
+    bool has_divider_now = false;
     if (work_nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED)
     {
         try_update_base_yaw_anchor(&work_nav, capture_ms, now_ms, true);
-        float dx_now = work_nav.divider_x_mm;
+        dx_now = work_nav.divider_x_mm;
         float dy_now = work_nav.divider_y_mm;
         (void)motion_history_compensate_point(capture_ms, now_ms, work_nav.divider_x_mm,
                                               work_nav.divider_y_mm, &dx_now, &dy_now);
-        if (dx_now <= MISSION_DELIVER_ALIGN_ENTER_X_MM)
+        has_divider_now = true;
+        if (try_enter_align_fov_safe(dx_now, dy_now, true, now_ms))
         {
-            enter_align_or_square(true, true, now_ms);
             return;
         }
     }
@@ -930,14 +1056,27 @@ static void step_return_approach(uint32_t now_ms)
         ctx.anchor_confirm_frames = 0U;
     }
 
-    /* 远距本方基地框粗比例方位纠偏（2 行比例控向，无需独立 pursuit 模块）。 */
-    float bearing = work_nav.own_base_bearing_deg;
-    (void)motion_history_compensate_bearing(capture_ms, now_ms, work_nav.own_base_bearing_deg,
-                                            &bearing);
+    /* 远距本方基地框比例纠偏 + 近距分级降速：大基地框放大 (>=280 px / 贴边)、见近中距隔板或大方位偏角即降至 360 mm/s，防飞过头。 */
+    const float raw_bearing =
+        has_divider_now ? work_nav.divider_bearing_deg : work_nav.own_base_bearing_deg;
+    float bearing = raw_bearing;
+    (void)motion_history_compensate_bearing(capture_ms, now_ms, raw_bearing, &bearing);
     const float omega = clampf(MISSION_DELIVER_APPROACH_KP_DPS_PER_DEG * bearing,
                                -MISSION_DELIVER_APPROACH_MAX_OMEGA_DPS,
                                MISSION_DELIVER_APPROACH_MAX_OMEGA_DPS);
-    const float v_cmd = (fabsf(bearing) > 25.0f) ? 320.0f : MISSION_V_TRAVEL_MM_S;
+    const bool near_base =
+        work_nav.own_base_lr_clipped ||
+        work_nav.own_base_w_px >= MISSION_DELIVER_APPROACH_SLOW_BASE_W_PX ||
+        (has_divider_now && dx_now <= MISSION_DELIVER_APPROACH_SLOW_X_MM);
+    float v_cmd = MISSION_V_TRAVEL_MM_S;
+    if (fabsf(bearing) > 25.0f)
+    {
+        v_cmd = 320.0f;
+    }
+    else if (near_base || fabsf(bearing) > MISSION_DELIVER_APPROACH_SLOW_BEARING_DEG)
+    {
+        v_cmd = MISSION_DELIVER_APPROACH_NEAR_V_MM_S;
+    }
     ctx.approach_last_v = v_cmd;
     ctx.approach_last_omega = omega;
     if (chassis_start_vw(v_cmd, omega, DELIVER_VW_CMD_MS))
@@ -964,7 +1103,7 @@ static void step_square_turn(uint32_t now_ms)
             (ctx.square_target_yaw_rad - work_heading.yaw_rad) * DELIVER_RAD_TO_DEG);
         if (fabsf(delta_deg) <= MISSION_DELIVER_ANCHOR_BEARING_DEG)
         {
-            enter_align_divider(ctx.square_resume_cruise, now_ms);
+            enter_align_divider(false, now_ms);
             return;
         }
         if (!chassis_start_turn(delta_deg))
@@ -996,18 +1135,46 @@ static void step_square_turn(uint32_t now_ms)
     {
         return;
     }
-    enter_align_divider(ctx.square_resume_cruise, now_ms);
+    /* 转正停稳后一律先静止读 3 帧确认隔板在视野内且横偏合格，禁止盲目起跑。 */
+    enter_align_divider(false, now_ms);
 }
 
 static void step_align_divider(uint32_t now_ms)
 {
     if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_DELIVER_ALIGN_TIMEOUT_MS)
     {
+        if (ctx.divider_recoveries < MISSION_DELIVER_MAX_DIV_RECOVERIES)
+        {
+            if (ctx.align_moving)
+            {
+                chassis_brake_stop();
+                ctx.align_stopping_for_recover = true;
+                ctx.waiting_stop = false;
+            }
+            else
+            {
+                start_divider_recovery_backup(now_ms);
+            }
+            return;
+        }
         trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
         return;
     }
 
-    /* 若已决定执行转正/绕正/三步平移，先等当前巡航彻底停稳再发转向。 */
+    /* 若已决定执行丢隔板倒车重找/转正/绕正/三步平移，先等当前巡航彻底停稳再动作。 */
+    if (ctx.align_stopping_for_recover)
+    {
+        if (!wheels_fully_released(now_ms))
+        {
+            return;
+        }
+        chassis_get_status(&work_chassis);
+        commit_repush_bound_forward(fabsf(work_chassis.distance_mm));
+        ctx.align_stopping_for_recover = false;
+        ctx.align_moving = false;
+        start_divider_recovery_backup(now_ms);
+        return;
+    }
     if (ctx.align_stopping_for_square)
     {
         if (!wheels_fully_released(now_ms))
@@ -1122,7 +1289,23 @@ static void step_align_divider(uint32_t now_ms)
         ctx.align_miss_frames++;
         if (ctx.align_miss_frames >= DELIVER_DIVIDER_LOST_FRAMES)
         {
-            trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
+            if (ctx.divider_recoveries < MISSION_DELIVER_MAX_DIV_RECOVERIES)
+            {
+                if (ctx.align_moving)
+                {
+                    chassis_brake_stop();
+                    ctx.align_stopping_for_recover = true;
+                    ctx.waiting_stop = false;
+                }
+                else
+                {
+                    start_divider_recovery_backup(now_ms);
+                }
+            }
+            else
+            {
+                trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
+            }
         }
         return;
     }
@@ -1280,6 +1463,37 @@ static void step_align_divider(uint32_t now_ms)
 
 static void step_shift_turn(uint32_t now_ms)
 {
+    if (!ctx.shift_turn_started)
+    {
+        if (!wheels_fully_released(now_ms))
+        {
+            return;
+        }
+        if (fabsf(ctx.shift_turn_deg) <= 2.0f)
+        {
+            if (!chassis_start_straight(MISSION_DELIVER_SHIFT_V_MM_S, DELIVER_DRIVE_TIMEOUT_MS,
+                                        ctx.shift_drive_mm))
+            {
+                publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+                return;
+            }
+            taskENTER_CRITICAL();
+            ctx.status.state = DELIVER_SHIFT_DRIVE;
+            ctx.status.state_enter_ms = now_ms;
+            ctx.waiting_stop = false;
+            taskEXIT_CRITICAL();
+            return;
+        }
+        if (!chassis_start_turn(ctx.shift_turn_deg))
+        {
+            publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        ctx.shift_turn_started = true;
+        ctx.waiting_stop = false;
+        return;
+    }
+
     chassis_get_status(&work_chassis);
     if (work_chassis.mode != CHASSIS_IDLE)
     {
@@ -1352,7 +1566,16 @@ static void step_shift_drive(uint32_t now_ms)
 
     if (ctx.shift_backup_only)
     {
-        enter_align_divider(false, now_ms);
+        const bool to_scan = ctx.shift_recovery_to_scan;
+        ctx.shift_recovery_to_scan = false;
+        if (to_scan)
+        {
+            enter_search_scan(now_ms);
+        }
+        else
+        {
+            enter_align_divider(false, now_ms);
+        }
         return;
     }
 

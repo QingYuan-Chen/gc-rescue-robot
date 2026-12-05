@@ -73,6 +73,7 @@ typedef struct
     bool opp_base_bottom_clipped;  /* 对方基地底边贴画面下沿（极近危险） */
     bool divider_seen;             /* 是否检出归属本方基地框内的 divider */
     bool divider_rel_valid;        /* 本方基地左右未裁切且 divider 归属本方时有效 */
+    uint16_t own_base_w_px;        /* 本方基地框像素宽度（用于未见隔板时提前感知逼近降速） */
     float own_base_bearing_deg;    /* 本方基地中心去畸变水平方位角（左正右负，度） */
     float opp_base_bearing_deg;    /* 对方基地中心去畸变水平方位角（左正右负，度） */
     float opp_base_bottom_x_mm;    /* 对方基地底边中点地面前向距离（mm） */
