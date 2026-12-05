@@ -1,0 +1,363 @@
+#include "capture_commands.h"
+
+#include "config/mission_config.h"
+#include "mission/approach_p0.h"
+#include "mission/capture_p1.h"
+#include "perception/vision_geo.h"
+#include "runtime/mode_ui.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum
+{
+    CAPTURE_AUTO_IDLE = 0U,
+    CAPTURE_AUTO_APPROACHING,
+    CAPTURE_AUTO_CAPTURING
+} capture_auto_state_t;
+
+static capture_auto_state_t auto_state;
+static uint8_t auto_mask;
+static bool auto_first_trip;
+
+static long round_l(float value)
+{
+    return (value >= 0.0f) ? (long)(value + 0.5f) : (long)(value - 0.5f);
+}
+
+static bool parse_float(const char *text, float *out)
+{
+    if (text == NULL || *text == '\0' || out == NULL)
+    {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    const float value = strtof(text, &end);
+    if (errno != 0 || end == text || *end != '\0' || !isfinite(value))
+    {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+static bool parse_target_mask(const char *name, uint8_t *out_mask)
+{
+    if (name == NULL || out_mask == NULL)
+    {
+        return false;
+    }
+    if (strcmp(name, "safe") == 0)
+    {
+        *out_mask = VISION_MASK_SAFE_OBJECTS;
+        return true;
+    }
+    if (strcmp(name, "green") == 0)
+    {
+        *out_mask = VISION_MASK_GREEN_ONLY;
+        return true;
+    }
+    if (strcmp(name, "orange") == 0)
+    {
+        *out_mask = VISION_MASK_ORANGE_ONLY;
+        return true;
+    }
+    if (strcmp(name, "black") == 0)
+    {
+        *out_mask = VISION_MASK_PYRAMID_ONLY;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_trip_flag(const char *text, bool *out_first)
+{
+    if (text == NULL || out_first == NULL)
+    {
+        return false;
+    }
+    if (strcmp(text, "first") == 0)
+    {
+        *out_first = true;
+        return true;
+    }
+    if (strcmp(text, "unlock") == 0)
+    {
+        *out_first = false;
+        return true;
+    }
+    return false;
+}
+
+static const char *auto_state_name(capture_auto_state_t st)
+{
+    switch (st)
+    {
+    case CAPTURE_AUTO_APPROACHING:
+        return "APPROACH";
+    case CAPTURE_AUTO_CAPTURING:
+        return "CAPTURE";
+    default:
+        return "IDLE";
+    }
+}
+
+static void report_capture(char *response, size_t capacity)
+{
+    capture_p1_status_t st;
+    capture_p1_get_status(&st);
+    taskENTER_CRITICAL();
+    const capture_auto_state_t a_st = auto_state;
+    taskEXIT_CRITICAL();
+
+    snprintf(response, capacity,
+             "OK capture state=%s res=%s auto=%s first=%u mask=0x%02X cls=%u "
+             "x=%ld y=%ld drive=%ld rem=%ld align=%u load=%s g=%u k=%u o=%u b=%u ms=%lu\r\n",
+             capture_p1_state_name(st.state),
+             capture_p1_result_name(st.result),
+             auto_state_name(a_st),
+             st.first_trip ? 1U : 0U,
+             (unsigned)st.class_mask,
+             (unsigned)st.locked_class_id,
+             round_l(st.locked_x_mm),
+             round_l(st.locked_y_mm),
+             round_l(st.planned_drive_mm),
+             round_l(st.remaining_mm),
+             (unsigned)st.align_retries,
+             capture_p1_load_name(st.load.type),
+             (unsigned)st.load.green_count,
+             (unsigned)st.load.black_count,
+             (unsigned)st.load.orange_count,
+             (unsigned)st.load.blue_count,
+             (unsigned long)st.elapsed_ms);
+}
+
+void capture_commands_init(void)
+{
+    taskENTER_CRITICAL();
+    auto_state = CAPTURE_AUTO_IDLE;
+    auto_mask = 0U;
+    auto_first_trip = false;
+    taskEXIT_CRITICAL();
+}
+
+bool capture_commands_auto_active(void)
+{
+    taskENTER_CRITICAL();
+    const bool active = (auto_state != CAPTURE_AUTO_IDLE);
+    taskEXIT_CRITICAL();
+    return active;
+}
+
+void capture_commands_step(uint32_t now_ms)
+{
+    taskENTER_CRITICAL();
+    const capture_auto_state_t st = auto_state;
+    const uint8_t mask = auto_mask;
+    const bool first_trip = auto_first_trip;
+    taskEXIT_CRITICAL();
+
+    if (st == CAPTURE_AUTO_IDLE)
+    {
+        return;
+    }
+
+    if (st == CAPTURE_AUTO_APPROACHING)
+    {
+        if (approach_p0_is_active())
+        {
+            return;
+        }
+        approach_p0_status_t app;
+        approach_p0_get_status(&app);
+        if (app.result == APPROACH_P0_RES_OK && capture_p1_start(mask, first_trip, now_ms))
+        {
+            taskENTER_CRITICAL();
+            if (auto_state == CAPTURE_AUTO_APPROACHING)
+            {
+                auto_state = CAPTURE_AUTO_CAPTURING;
+            }
+            taskEXIT_CRITICAL();
+        }
+        else
+        {
+            taskENTER_CRITICAL();
+            auto_state = CAPTURE_AUTO_IDLE;
+            taskEXIT_CRITICAL();
+        }
+        return;
+    }
+
+    if (st == CAPTURE_AUTO_CAPTURING && !capture_p1_is_active())
+    {
+        taskENTER_CRITICAL();
+        auto_state = CAPTURE_AUTO_IDLE;
+        taskEXIT_CRITICAL();
+    }
+}
+
+bool capture_commands_execute(char *line, uint32_t now_ms, char *response, size_t capacity)
+{
+    if (line == NULL || response == NULL || capacity == 0U)
+    {
+        return false;
+    }
+    if (strcmp(line, "capture") != 0 && strncmp(line, "capture ", 8U) != 0)
+    {
+        return false;
+    }
+
+    char *save = NULL;
+    char *root = strtok_r(line, " \t", &save);
+    (void)root;
+    char *action = strtok_r(NULL, " \t", &save);
+    char *arg1 = strtok_r(NULL, " \t", &save);
+    char *arg2 = strtok_r(NULL, " \t", &save);
+    char *arg3 = strtok_r(NULL, " \t", &save);
+    char *extra = strtok_r(NULL, " \t", &save);
+
+    if (action != NULL && strcmp(action, "get") == 0 && arg1 == NULL)
+    {
+        report_capture(response, capacity);
+        return true;
+    }
+
+    if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
+    {
+        taskENTER_CRITICAL();
+        auto_state = CAPTURE_AUTO_IDLE;
+        taskEXIT_CRITICAL();
+        approach_p0_abort();
+        capture_p1_abort();
+        snprintf(response, capacity, "OK capture stop\r\n");
+        return true;
+    }
+
+    if (action != NULL && strcmp(action, "start") == 0 && arg3 == NULL)
+    {
+        uint8_t mask = VISION_MASK_SAFE_OBJECTS;
+        bool first_trip = false;
+        if (arg1 != NULL)
+        {
+            if (parse_trip_flag(arg1, &first_trip) && arg2 == NULL)
+            {
+                if (first_trip) { mask = VISION_MASK_GREEN_ONLY; }
+            }
+            else if (parse_target_mask(arg1, &mask))
+            {
+                if (arg2 != NULL && !parse_trip_flag(arg2, &first_trip))
+                {
+                    snprintf(response, capacity,
+                             "ERR capture start; use: capture start [safe|green|orange|black] [first|unlock]\r\n");
+                    return true;
+                }
+            }
+            else
+            {
+                snprintf(response, capacity,
+                         "ERR capture start; use: capture start [safe|green|orange|black] [first|unlock]\r\n");
+                return true;
+            }
+        }
+        if (first_trip && mask != VISION_MASK_GREEN_ONLY)
+        {
+            snprintf(response, capacity, "ERR capture start first trip requires green mask\r\n");
+            return true;
+        }
+        if (!capture_p1_start(mask, first_trip, now_ms))
+        {
+            snprintf(response, capacity, "ERR capture start rejected (busy/imu/arg)\r\n");
+            return true;
+        }
+        snprintf(response, capacity, "OK capture start mask=0x%02X first=%u\r\n",
+                 (unsigned)mask, first_trip ? 1U : 0U);
+        return true;
+    }
+
+    if (action != NULL && strcmp(action, "auto") == 0 && extra == NULL)
+    {
+        uint8_t mask = VISION_MASK_SAFE_OBJECTS;
+        float v_mm_s = MISSION_V_APPROACH_MM_S;
+        bool first_trip = false;
+
+        if (arg1 != NULL)
+        {
+            if (parse_trip_flag(arg1, &first_trip) && arg2 == NULL)
+            {
+                if (first_trip) { mask = VISION_MASK_GREEN_ONLY; }
+            }
+            else if (parse_target_mask(arg1, &mask))
+            {
+                if (arg2 != NULL)
+                {
+                    if (parse_trip_flag(arg2, &first_trip) && arg3 == NULL)
+                    {
+                    }
+                    else if (parse_float(arg2, &v_mm_s))
+                    {
+                        if (arg3 != NULL && !parse_trip_flag(arg3, &first_trip))
+                        {
+                            snprintf(response, capacity,
+                                     "ERR capture auto; use: capture auto [safe|green|orange|black] [v_mm_s] [first|unlock]\r\n");
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        snprintf(response, capacity,
+                                 "ERR capture auto; use: capture auto [safe|green|orange|black] [v_mm_s] [first|unlock]\r\n");
+                        return true;
+                    }
+                }
+            }
+            else
+            {
+                snprintf(response, capacity,
+                         "ERR capture auto; use: capture auto [safe|green|orange|black] [v_mm_s] [first|unlock]\r\n");
+                return true;
+            }
+        }
+
+        if (first_trip && mask != VISION_MASK_GREEN_ONLY)
+        {
+            snprintf(response, capacity, "ERR capture auto first trip requires green mask\r\n");
+            return true;
+        }
+        if (capture_commands_auto_active() || capture_p1_is_active())
+        {
+            snprintf(response, capacity, "ERR capture auto rejected (busy)\r\n");
+            return true;
+        }
+
+        const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
+        if (!approach_p0_start(mask, v_mm_s, team_is_red, now_ms))
+        {
+            snprintf(response, capacity, "ERR capture auto rejected (busy/imu/range)\r\n");
+            return true;
+        }
+
+        taskENTER_CRITICAL();
+        auto_mask = mask;
+        auto_first_trip = first_trip;
+        auto_state = CAPTURE_AUTO_APPROACHING;
+        taskEXIT_CRITICAL();
+
+        snprintf(response, capacity,
+                 "OK capture auto mask=0x%02X v=%ld first=%u team=%s\r\n",
+                 (unsigned)mask, round_l(v_mm_s), first_trip ? 1U : 0U,
+                 team_is_red ? "RED" : "BLUE");
+        return true;
+    }
+
+    snprintf(response, capacity,
+             "ERR unknown capture command; use: capture start [safe|green|orange|black] [first|unlock] | "
+             "capture auto [safe|green|orange|black] [v_mm_s] [first|unlock] | capture stop | capture get\r\n");
+    return true;
+}

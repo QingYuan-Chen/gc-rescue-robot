@@ -52,6 +52,7 @@ uint32_t HAL_GetTick(void) { return sim_ms; }
 uint32_t osKernelGetTickCount(void) { return sim_ms; }
 
 robot_mode_t mode_ui_get_mode(void) { return sim_mode; }
+bool capture_p1_is_active(void) { return false; }
 
 void servo_get_status(servo_status_t *status) { *status = sim_servo; }
 bool servo_set_gimbal(servo_gimbal_pose_t pose)

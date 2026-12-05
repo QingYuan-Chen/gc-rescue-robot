@@ -4,6 +4,7 @@
 #include "config/chassis_config.h"
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
+#include "mission/capture_p1.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
@@ -573,7 +574,7 @@ bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint3
     {
         return false;
     }
-    if (!heading_valid())
+    if (!heading_valid() || capture_p1_is_active())
     {
         return false;
     }

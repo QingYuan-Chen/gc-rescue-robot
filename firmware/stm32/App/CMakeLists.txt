@@ -17,11 +17,13 @@ set(app_sources
     control/heading_control.c
     control/wheel_speed.c
     debug/approach_commands.c
+    debug/capture_commands.c
     debug/chassis_commands.c
     debug/motor_commands.c
     debug/speed_commands.c
     debug/vision_commands.c
     mission/approach_p0.c
+    mission/capture_p1.c
     perception/vision_geo.c
     perception/vision_obs.c
     protocol/vision_protocol.c
@@ -44,5 +46,5 @@ set_source_files_properties(${app_sources}
 )
 
 # 有限数校验必须在 Release 中保留 IEEE 浮点语义。
-set_property(SOURCE control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c perception/vision_geo.c runtime/wheel_io.c runtime/chassis.c runtime/motion_history.c mission/approach_p0.c debug/approach_commands.c debug/chassis_commands.c debug/speed_commands.c
+set_property(SOURCE control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c perception/vision_geo.c runtime/wheel_io.c runtime/chassis.c runtime/motion_history.c mission/approach_p0.c mission/capture_p1.c debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/speed_commands.c
     TARGET_DIRECTORY rescue.elf APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)

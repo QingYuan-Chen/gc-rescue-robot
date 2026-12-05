@@ -1,5 +1,6 @@
 #include "debug_console.h"
 #include "approach_commands.h"
+#include "capture_commands.h"
 #include "chassis_commands.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
@@ -10,6 +11,8 @@
 #include "bsp/qspi_flash.h"
 #include "bsp/servo.h"
 #include "bsp/board_outputs.h"
+#include "mission/approach_p0.h"
+#include "mission/capture_p1.h"
 #include "runtime/gimbal_switch.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
@@ -179,13 +182,75 @@ static void report_servo(void)
     servo_get_status(&servo);
     const uint32_t now = HAL_GetTick();
     snprintf(response, sizeof(response),
-             "OK servo gimbal=%s gimbal_us=%u gimbal_age_ms=%lu gripper=%s gripper_us=%u "
+             "OK servo gimbal=%s gimbal_us=%u gimbal_age_ms=%lu "
+             "gripper=%s gripper_us=%u gripper_age_ms=%lu "
              "running=%u pc2_switches=%lu\r\n",
              gimbal_pose_text(servo.gimbal_pose), (unsigned)servo.gimbal_pulse_us,
              (unsigned long)(now - servo.gimbal_changed_ms),
              gripper_state_text(servo.gripper_state), (unsigned)servo.gripper_pulse_us,
+             (unsigned long)(now - servo.gripper_changed_ms),
              servo.running ? 1U : 0U, (unsigned long)gimbal_switch_count());
     write_text(response);
+}
+
+static void execute_servo_command(const char *args)
+{
+    if (approach_p0_is_active() || capture_p1_is_active() || capture_commands_auto_active())
+    {
+        write_text("ERR servo busy (mission active)\r\n");
+        return;
+    }
+    if (strncmp(args, "gimbal ", 7U) == 0)
+    {
+        const char *pose = args + 7U;
+        servo_gimbal_pose_t target;
+        if (strcmp(pose, "p0") == 0 || strcmp(pose, "search") == 0)
+        {
+            target = SERVO_GIMBAL_SEARCH;
+        }
+        else if (strcmp(pose, "p1") == 0 || strcmp(pose, "overlook") == 0)
+        {
+            target = SERVO_GIMBAL_OVERLOOK;
+        }
+        else if (strcmp(pose, "off") == 0)
+        {
+            target = SERVO_GIMBAL_OFF;
+        }
+        else
+        {
+            write_text("ERR servo gimbal; use: p0|p1|search|overlook|off\r\n");
+            return;
+        }
+        (void)servo_set_gimbal(target);
+        report_servo();
+        return;
+    }
+    if (strncmp(args, "gripper ", 8U) == 0)
+    {
+        const char *state = args + 8U;
+        servo_gripper_state_t target;
+        if (strcmp(state, "open") == 0)
+        {
+            target = SERVO_GRIPPER_OPEN;
+        }
+        else if (strcmp(state, "closed") == 0 || strcmp(state, "close") == 0)
+        {
+            target = SERVO_GRIPPER_CLOSED;
+        }
+        else if (strcmp(state, "off") == 0)
+        {
+            target = SERVO_GRIPPER_OFF;
+        }
+        else
+        {
+            write_text("ERR servo gripper; use: open|closed|off\r\n");
+            return;
+        }
+        (void)servo_set_gripper(target);
+        report_servo();
+        return;
+    }
+    write_text("ERR unknown servo command; use: servo get | servo gimbal <p0|p1|off> | servo gripper <open|closed|off>\r\n");
 }
 
 static void report_qspi(void)
@@ -262,6 +327,10 @@ static void execute_line(char *line)
     {
         write_text(response);
     }
+    else if (capture_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
+    {
+        write_text(response);
+    }
     else if (strcmp(line, "help") == 0)
     {
         write_text("OK help: ping | status | get report_ms | "
@@ -269,15 +338,20 @@ static void execute_line(char *line)
                    "motor left/right <duty> <ms> | motor both <left> <right> <ms> | "
                    "speed target/stop/get | "
                    "chassis vw <v_mm_s> <w_deg_s> <ms> | chassis turn <deg> | "
-                   "chassis straight <v_mm_s> <ms> [mm] | chassis stop/get | "
+                   "chassis straight <v_mm_s> <ms> [mm] | chassis push <v> <ms> <trig_mm> | "
+                   "chassis push get | chassis stop/get | "
                    "turn set/hold set <param> <value> | turn get | hold get | "
                    "vofa on left/right/both/chassis/turn | vofa off | "
                    "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
-                   "mode get | servo get | qspi get | vision get | vision base [red|blue] | "
+                   "mode get | servo get | servo gimbal <p0|p1|off> | servo gripper <open|closed|off> | "
+                   "qspi get | vision get | vision base [red|blue] | "
                    "vision stream on [ms]|off | vision stat | "
                    "vision cfg <pose> <mask_hex> <conf> [hud] | "
                    "approach start [safe|green|orange|black] [v_mm_s] | "
-                   "approach stop | approach get | motion get\r\n");
+                   "approach stop | approach get | motion get | "
+                   "capture start [safe|green|orange|black] [first|unlock] | "
+                   "capture auto [safe|green|orange|black] [v] [first|unlock] | "
+                   "capture stop | capture get\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {
@@ -313,6 +387,10 @@ static void execute_line(char *line)
     else if (strcmp(line, "servo get") == 0)
     {
         report_servo();
+    }
+    else if (strncmp(line, "servo ", 6U) == 0)
+    {
+        execute_servo_command(line + 6U);
     }
     else if (strcmp(line, "qspi get") == 0)
     {
