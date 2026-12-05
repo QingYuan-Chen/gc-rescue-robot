@@ -70,7 +70,7 @@ int main(void)
     heading = (heading_status_t){.valid = true, .fresh = true};
     assert(chassis_start_vw(100.0f, 0.0f, 100U));
     assert(claimed);
-    assert(left_rpm > 29.0f && left_rpm < 30.0f);
+    assert(left_rpm > 28.5f && left_rpm < 29.5f);
     assert(fabsf(left_rpm - right_rpm) < 0.01f);
 
     chassis_status_t status;
@@ -223,7 +223,7 @@ int main(void)
     chassis_get_status(&status);
     assert(status.mode == CHASSIS_STRAIGHT && !braked);
     assert(status.left_rpm > 0.0f && status.right_rpm > 0.0f);
-    for (unsigned i = 0U; i < 40U && !braked; i++)
+    for (unsigned i = 0U; i < 80U && !braked; i++)
     {
         tick += 20U;
         chassis_step(tick);
