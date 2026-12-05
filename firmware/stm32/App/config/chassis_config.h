@@ -9,7 +9,7 @@
 #define CHASSIS_MAX_LINEAR_SPEED_MM_S 800.0f
 #define CHASSIS_MAX_VW_OMEGA_DPS 180.0f
 /* 带里程或定时直行收尾的平滑减速度（mm/s²），低于速度环斜坡 250 RPM/s 对应的 851 mm/s² 防打滑。 */
-#define CHASSIS_STRAIGHT_DECEL_MM_S2 500.0f
+#define CHASSIS_STRAIGHT_DECEL_MM_S2 350.0f
 /* 直行保向减速收尾切入双轮同步电制动的低速门限（mm/s）与最长减速超时（ms）。 */
 #define CHASSIS_STRAIGHT_STOP_V_MM_S 20.0f
 #define CHASSIS_STRAIGHT_STOP_TIMEOUT_MS 2000U

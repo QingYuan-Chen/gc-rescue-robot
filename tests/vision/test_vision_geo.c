@@ -105,9 +105,10 @@ int main(void)
            VISION_GEO_OK_FINE);
     const vision_target_t t_orange_merged = {
         .class_id = VISION_CLASS_ORANGE_CUBE, .score_permille = 900U,
-        .cx = 320U, .cy = 210U, .w = 220U, .h = 60U};
+        .cx = 320U, .cy = 210U, .w = 260U, .h = 60U};
     assert(vision_geo_project_target(SERVO_GIMBAL_SEARCH, 640U, 480U, &t_orange_merged, &pt) ==
            VISION_GEO_ERR_MERGED_BOX);
+    assert(pt.ground_width_mm > VISION_GEO_ORANGE_MAX_W_MM);
 
     /* P1 俯瞰档下真实 40 mm 块（w≈140 px）正常通过并输出精确地面坐标。 */
     const vision_target_t t_p1_green = {
