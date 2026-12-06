@@ -48,7 +48,14 @@
 | CRC 故障注入拒绝 | 在片内引导完成 QSPI 搬运后、CRC 计算前（`0x0800035c`）命中硬件断点并翻转 `0x24000100` 第 0 位，继续运行后观测 `boot_status=5`（`BOOT_BAD_CRC`）、`VTOR=0x08000000`，且 `GPIOA`（PA5/8/11）、`GPIOB`（PB3）、`GPIOE`（PE9/11/13/14）全部为推挽输出低电平（`ODR=0x0000`）。再次复位后正常应用恢复运行。 |
 | 断电重上电冷启动 | 核心板物理断电重上电后先无干扰查询 COM5，返回 `OK pong`、`clock_hz=480000000 period_ticks=10 samples=8089 interval=10 min=10 max=10 delay_errors=0 outputs_low=1 motor ready=1 fault=0 phase_left=0 phase_right=0`、`qspi ready=1 id=852017 cap=8388608 qe=1`；随后 SWD 不复位直连读出 `RCC_RSR=0x00fe0000`（上电/欠压复位标志置位，`IWDG1RSTF=0`）、`VTOR=0x24000000`、`TIM6_IPR=0x50`，回读 `0x24000000` 起 124,232 B 的 SHA-256 为 `51dbfd47196cba9255a8a882589e9cdf167bdac3e7d74aa4bde7c52f9e495cd8`，与 `build/stm32-ram/rescue.bin` 逐字节一致。 |
 
-## 4. 合入 `main` 前剩余确认项
+## 4. 最终发布镜像补验（20 mm 紫墙遮挡 `-10 mm` 定标）
 
-1. **业务与视觉联动验收**（若一并发布 `main @ c981b2c` 至当前 `develop` 间的全部提交）：确认 MaixCAM 部署版本与协议一致，并在实车上复核 PC1/PC2 急停、运动与真实坡道投递复核。
-2. **远端与分支核对**：将本次 QSPI 启动移植提交至 `develop` 后，待上述整车业务验收通过并获授权，再核对远端状态并以 `--ff-only` 合入 `main`。
+针对实车 20 mm 紫色围栏同时遮挡基地内 `base_divider` 与入区物块底部的几何特性，后续提交将 `MISSION_DELIVER_RAMP_HEIGHT_MM` 定标为 `0.0f`、`MISSION_DELIVER_RESIDUAL_EXTRA_X_MM` 定标为 `-10.0f`（保留全部 fail-closed 校验与无死区负 `resid_x` 热调）：
+
+- **宿主机回归**：8 组 C 测试 34/34 全通过，Python 协议测试 5/5 通过。
+- **最终五预设产物**（两套片内应用均 <= 128 KiB）：
+  - `stm32-debug`：`129,672 B`（98.93%），SHA-256 `1ceb65271cc6975a4c6796ac9eaaf0786bac423d9ceff73eab9c54f5302bad29`
+  - `stm32-release`：`124,200 B`（94.76%），SHA-256 `31507401f8bdd8f306f796b523116bd03aaf6e447ae78fa20068b91c7203bcd4`
+  - `stm32-ram`：`rescue.bin` `124,216 B`（SHA-256 `ad5daff6082c9f23dcffe9e01b63c52c551d493bbb5bda471b146c435e5cc6fa`），`rescue.qspi.bin` `124,232 B`（SHA-256 `b87df926d86838246907d89fa45275d6b5fb12a5c36bb0c08b41e85b170df84f`）
+  - `stm32-boot`：`4,320 B`（SHA-256 `b0690a2e7275e48756d85c71b6361d1d692729e6764bc710c9dc287bc37d75cf`，无变更）
+- **实板烧录与实车确认**：已将最终 `rescue.qspi.bin` 写入 QSPI 并通过独立回读（`b87df926...`），片内 `0x08000000` 确认运行 `qspi_boot.bin`（`b0690a2e...`），复位确认 `VTOR=0x24000000`、`TIM6_IPR=0x50` 及 AXI SRAM 逐字节一致（`ad5daff6...`）；用户实车场地复测投递复核通过，满足快进合入 `main` 条件。

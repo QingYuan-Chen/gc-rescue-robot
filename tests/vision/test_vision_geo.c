@@ -326,63 +326,78 @@ int main(void)
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
 
-    /* P1-4 回归 A：刚过内沿（v_bot=218 -> X≈446 mm，位于 16 mm 坡高视差模糊带内）保守判为残留不误解锁。 */
+    /* P1-4 回归 A（显式 15 mm 坡高模式）：刚过内沿（v_bot=218 -> X≈446 mm，位于坡高视差模糊带内）保守判为残留不误解锁。 */
     snap.detection.targets[2] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 230U, .cy = 203U, .w = 36U, .h = 30U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                0.0f, 150.0f, 15.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
 
-    /* P1-4 回归 B（实测 P0 外参精确复现）：隔板在 (530, 0, 0) -> (282, 170)，
-     * 坡上绿块在 (515, 155, 13) -> (99, 162)（Z=0 投影落到 558.1 mm），9 mm 坡高下仍须判为残留且不得计入 in_slot。 */
+    /* 实车 20 mm 紫墙遮挡几何回归（默认 ramp_height=0, resid_x=-10）：
+     * 1) 紫框斜坡实测块：div_x≈543.6 mm (281,165)，绿块 x≈443.9 mm (73,207)，差约 -100 mm -> 稳定判残留。 */
     snap.detection.target_count = 3U;
     snap.detection.targets[0] = (vision_target_t){
         .class_id = VISION_CLASS_RED_BASE, .score_permille = 920U,
-        .cx = 282U, .cy = 140U, .w = 460U, .h = 90U};
+        .cx = 282U, .cy = 152U, .w = 460U, .h = 128U}; /* x:[52..512], y:[88..216] */
     snap.detection.targets[1] = (vision_target_t){
         .class_id = VISION_CLASS_BASE_DIVIDER, .score_permille = 880U,
-        .cx = 282U, .cy = 145U, .w = 16U, .h = 50U}; /* v_bot=170 -> X≈529.1 mm */
+        .cx = 281U, .cy = 140U, .w = 16U, .h = 50U}; /* v_bot=165 -> X≈543.6 mm */
     snap.detection.targets[2] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
-        .cx = 99U, .cy = 147U, .w = 34U, .h = 30U}; /* v_bot=162 -> (515,155,13) 地面投影约 558.1 mm */
+        .cx = 73U, .cy = 192U, .w = 34U, .h = 30U}; /* v_bot=207 -> X≈443.9 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.residual_count == 1U && dv.in_slot_count == 0U);
 
-    /* 实车贴地落进紫框内沿约 +35 mm 的正常块 (565, 155, 0) -> (116, 159)：9 mm 默认门槛应直接判为入区不误杀。 */
+    /* 2) 极端 20 mm 紫坡顶沿上限：div_x≈529.1 mm (281,170)，绿块 x≈516.3 mm (101,176)，差约 -12.9 mm：
+     *    默认 resid_x=-10 时仍判残留触发补推；若现场串口下调 resid_x=-20，同步放宽残留与入区边界（无死区）。 */
+    snap.detection.targets[1] = (vision_target_t){
+        .class_id = VISION_CLASS_BASE_DIVIDER, .score_permille = 880U,
+        .cx = 281U, .cy = 145U, .w = 16U, .h = 50U}; /* v_bot=170 -> X≈529.1 mm */
     snap.detection.targets[2] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
-        .cx = 116U, .cy = 144U, .w = 34U, .h = 30U}; /* v_bot=159 -> (565,155,0) 地面投影约 566.6 mm */
+        .cx = 101U, .cy = 161U, .w = 34U, .h = 30U}; /* v_bot=176 -> X≈516.3 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
-                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
-    assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
-
-    /* 贴近紫框内沿约 +18 mm 的平地绿块 (548, 155, 0) -> (111, 165)：
-     * resid_x=0 时判残留触发补推；串口下调 resid_x=-15 后应同步放宽残留与入区边界（无死区，直接 in_slot=1）。 */
-    snap.detection.targets[2] = (vision_target_t){
-        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
-        .cx = 111U, .cy = 150U, .w = 34U, .h = 30U}; /* v_bot=165 -> (548,155,0) 地面投影约 547.8 mm */
-    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -15.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -20.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
+
+    /* 3) 安全区贴紫框内沿实测块：div_x≈529.1 mm，绿块 x≈535.9 mm (107,169)，差约 +6.8 mm -> 默认直接入区。 */
+    snap.detection.targets[2] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
+        .cx = 107U, .cy = 154U, .w = 34U, .h = 30U}; /* v_bot=169 -> X≈535.9 mm */
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
+
+    /* 4) 显式坡高反算接口回归（无遮挡平齐隔板场景）：传 ramp_height=15 mm、resid_x=0 时，
+     *    (515,155,13) -> (99,162)（Z=0 投影 558.1 mm）仍须按坡面反算判残留不入区。 */
+    snap.detection.targets[2] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
+        .cx = 99U, .cy = 147U, .w = 34U, .h = 30U}; /* v_bot=162 -> Z=0 投影 558.1 mm */
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                0.0f, 150.0f, 15.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.residual_count == 1U && dv.in_slot_count == 0U);
 
     /* 完整进入目标半区深处的绿块 (610, 155, 0) -> (128, 147) 应稳定判为 in_slot=1、residual=0。 */
     snap.detection.targets[2] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 128U, .cy = 132U, .w = 34U, .h = 30U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
@@ -393,7 +408,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 850U,
         .cx = 190U, .cy = 240U, .w = 110U, .h = 40U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 1U);
@@ -410,7 +425,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 230U, .cy = 10U, .w = 34U, .h = 10U}; /* v_bot=15 -> 投影无效但落在基地框内 */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && !dv.divider_valid && dv.in_slot_count == 0U);
 
@@ -426,18 +441,18 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
         .cx = 230U, .cy = 250U, .w = 40U, .h = 40U}; /* v_bot=270 > base_b=260 */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
 
     /* 无隔板动态兜底校验：实际倒车较远（fallback_divider_x=620 mm）时，
-     * 卡坡物块 (605, 0, 13) -> (281, 134)（Z=0 投影约 657 mm > 旧固定 600 mm）仍须判为残留。 */
+     * 紫坡上残留块（X=615 mm > 旧固定 600 mm，且 <= 620 - 10 + 15 = 625 mm）仍须判为残留。 */
     snap.detection.target_count = 1U;
     snap.detection.targets[0] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
-        .cx = 281U, .cy = 119U, .w = 34U, .h = 30U}; /* v_bot=134 -> (605,0,13) 地面投影约 657 mm */
+        .cx = 281U, .cy = 128U, .w = 34U, .h = 30U}; /* v_bot=143 -> X≈615 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 9.0f, 620.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 620.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(!dv.divider_valid && dv.residual_count == 1U && dv.in_slot_count == 0U);
 

@@ -791,13 +791,14 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     assert(st.repush_count == 1U && release_count == 2U);
     assert(x_repush_release < base_x - (double)MISSION_DELIVER_X_STOP_OFFSET_MM);
 
-    /* 3d. 坡上绿块（X=base_x-15, Z=13 -> Z=0 投影落到 base_x+28）与刚过内沿绿块（base_x+5）
-     *     绝不得直接解锁首趟，必须触发闭爪补推；补推完整进入目标半区（base_x+85，含 +10 mm 隔板略遮）后稳定解锁。 */
+    /* 3d. 实车 20 mm 紫墙遮挡几何回归（RAMP_HEIGHT=0, resid_x=-10）：
+     *     极端坡顶残留（base_x - 13 <= base_x - 10）绝不得直接解锁首趟，必须触发闭爪补推；
+     *     补推后落入安全区贴紫框内沿（base_x + 8，模拟实测 536 mm vs div_x 530 mm）稳定一次解锁。 */
     reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
     release_count = 0U;
     prev_open = false;
-    block_wx = base_x + 28.0; /* 模拟坡上绿块 (X=515, Z=13) 在 Z=0 上的视差投影位置 */
+    block_wx = base_x - 13.0; /* 模拟极端 20 mm 紫坡顶沿残留（div_x - 13 mm） */
     for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
     {
         mission_deliver_status_t cur;
@@ -808,14 +809,13 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
             release_count++;
             if (release_count >= 2U)
             {
-                block_wx = base_x + 85.0; /* 补推后完整越过入口进入目标半区 */
+                block_wx = base_x + 8.0; /* 补推后进入安全区贴紫框内沿（div_x + 8 mm） */
             }
         }
         prev_open = is_open;
         if (step % 4U == 0U)
         {
-            const double render_base_x =
-                (cur.state == DELIVER_VERIFY_DROP && release_count >= 2U) ? (base_x + 10.0) : base_x;
+            const double render_base_x = base_x;
             vision_target_t tgts[6];
             uint8_t n = append_base_and_divider(render_base_x, 0.0, VISION_CLASS_RED_BASE,
                                                 true, tgts, 0U);

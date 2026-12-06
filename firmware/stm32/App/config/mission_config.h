@@ -103,9 +103,9 @@
 #define MISSION_DELIVER_X_PUSH_START_MM 460.0f
 #define MISSION_DELIVER_X_STOP_OFFSET_MM 180.0f
 #define MISSION_DELIVER_RAMP_WIDTH_MM 30.0f
-/* 30 mm 宽、20 mm 高（33.7°）紫色斜坡上物块接触等效抬高（mm），用于复核时反算坡面视差；
- * 取 9 mm 在 divider_x≈530 mm 处对应约 +30 mm 视差余量：既拦截坡上残留虚影，又不误杀近紫框真入区块。 */
-#define MISSION_DELIVER_RAMP_HEIGHT_MM 9.0f
+/* 实车基地前缘 20 mm 紫墙会同时遮挡 base_divider 与入区物块底部，二者 Z=0 投影偏置天然抵消；
+ * 默认取 0.0f 不对物块做单边坡高回缩（保留参数接口供无遮挡平齐隔板场景使用）。 */
+#define MISSION_DELIVER_RAMP_HEIGHT_MM 0.0f
 #define MISSION_DELIVER_WHEEL_SAFE_MM 100.0f
 #define MISSION_DELIVER_PUSH_MIN_TRIG_MM 40.0f
 #define MISSION_DELIVER_PUSH_MAX_TRIG_MM 600.0f
@@ -133,9 +133,10 @@
 #define MISSION_DELIVER_REPUSH_EXTRA_OFFSET_MM 45.0f
 #define MISSION_DELIVER_REPUSH_MAX_V_MM_S 300.0f
 #define MISSION_DELIVER_REPUSH_X_MARGIN_MM 25.0f
-/* 倒车复核残留与入区共用边界：先按坡高反算至坡面平面 x_at_ramp，再与 divider_x + resid_x 比较；
- * 默认 0 mm 对应约 +30 mm 坡面视差门槛，可通过 deliver set resid_x <mm>（含负值）同步放宽/收紧残留与入区边界。 */
-#define MISSION_DELIVER_RESIDUAL_EXTRA_X_MM 0.0f
+/* 倒车复核残留与入区共用边界 divider_x + resid_x：
+ * 实车紫坡上块约 div_x - 102 mm（极端坡顶约 -13 mm），安全区贴紫框块约 div_x + 6~9 mm，
+ * 默认 -10.0f 兼顾防卡坡漏补推与近沿稳定解锁，支持 deliver set resid_x <mm> 无死区微调。 */
+#define MISSION_DELIVER_RESIDUAL_EXTRA_X_MM (-10.0f)
 #define MISSION_DELIVER_RESIDUAL_HALF_Y_MM 150.0f
 #define MISSION_DELIVER_SEARCH_TIMEOUT_MS 8000U
 #define MISSION_DELIVER_APPROACH_TIMEOUT_MS 8000U
