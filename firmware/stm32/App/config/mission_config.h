@@ -101,7 +101,7 @@
 #define MISSION_BASE_Y_CASUALTY_MM 155.0f
 #define MISSION_DELIVER_Y_TOL_MM 40.0f
 #define MISSION_DELIVER_X_PUSH_START_MM 460.0f
-#define MISSION_DELIVER_X_STOP_OFFSET_MM 180.0f
+#define MISSION_DELIVER_X_STOP_OFFSET_MM 205.0f
 #define MISSION_DELIVER_RAMP_WIDTH_MM 30.0f
 /* 实车基地前缘 20 mm 紫墙会同时遮挡 base_divider 与入区物块底部，二者 Z=0 投影偏置天然抵消；
  * 默认取 0.0f 不对物块做单边坡高回缩（保留参数接口供无遮挡平齐隔板场景使用）。 */
