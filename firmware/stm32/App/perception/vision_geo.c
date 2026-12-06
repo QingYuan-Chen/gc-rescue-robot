@@ -849,7 +849,6 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         (slot_side == VISION_BASE_SIDE_LEFT) ? (out->divider_y_mm + slot_y_offset_mm)
                                              : (out->divider_y_mm - slot_y_offset_mm);
     const float max_v = (float)(snap->detection.img_h - 1U);
-    const float in_slot_extra_x = (residual_extra_x_mm > 0.0f) ? residual_extra_x_mm : 0.0f;
 
     for (uint8_t i = 0U; i < count; i++)
     {
@@ -902,7 +901,8 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         }
 
         /* 2) 本方基地目标半区入区确认：必须具备有效隔板投影与有效目标投影（fail-closed），
-         *    且底边中点在目标半区内、同时坡面反算前向距严格越过斜坡内沿，防坡上残留误解锁首趟。 */
+         *    且底边中点在目标半区内、同时坡面反算前向距越过与残留判定一致的边界 divider_x + residual_extra_x_mm，
+         *    确保负 resid_x 调宽时无“既不补推也不入区”的死区。 */
         if (out->own_base_seen && div_best != NULL && out->divider_valid)
         {
             const int32_t cx = (int32_t)t->cx;
@@ -912,7 +912,7 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             const bool on_side = (slot_side == VISION_BASE_SIDE_LEFT)
                                      ? (cx < (int32_t)div_best->cx)
                                      : (cx > (int32_t)div_best->cx);
-            if (in_base && on_side && x_on_ramp > out->divider_x_mm + in_slot_extra_x)
+            if (in_base && on_side && x_on_ramp > out->divider_x_mm + residual_extra_x_mm)
             {
                 out->in_slot_count++;
             }
