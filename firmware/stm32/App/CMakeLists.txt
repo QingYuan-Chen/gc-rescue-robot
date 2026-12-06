@@ -55,7 +55,8 @@ set_property(SOURCE
     bsp/vision_uart.c bsp/encoder.c bsp/motor.c bsp/qspi_flash.c bsp/soft_i2c.c bsp/ssd1306.c bsp/time_us.c
     control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c
     protocol/vision_protocol.c
-    perception/vision_obs.c
+    perception/vision_geo.c perception/vision_obs.c
+    mission/mission_select.c
     runtime/chassis.c runtime/heading.c runtime/mode_ui.c runtime/wheel_io.c runtime/motion_history.c runtime/runtime_monitor.c
     debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c
     debug/mission_commands.c debug/motor_commands.c debug/speed_commands.c debug/vision_commands.c debug/debug_console.c

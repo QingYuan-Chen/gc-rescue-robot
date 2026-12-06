@@ -410,7 +410,8 @@ static uint8_t append_oriented_base(double bx0, double by0, double base_yaw_rad,
     return n;
 }
 
-static void inject_frame(const vision_target_t *targets, uint8_t count)
+static void inject_frame_ex(const vision_target_t *targets, uint8_t count, uint16_t age_ms,
+                            uint8_t status)
 {
     vision_frame_t frame;
     memset(&frame, 0, sizeof(frame));
@@ -418,16 +419,21 @@ static void inject_frame(const vision_target_t *targets, uint8_t count)
     frame.msg_type = VISION_MSG_DETECTION;
     frame.session_id = 1U;
     frame.seq = ++sim_seq;
-    frame.payload.detection.age_ms = 10U;
+    frame.payload.detection.age_ms = age_ms;
     frame.payload.detection.img_w = 640U;
     frame.payload.detection.img_h = 480U;
     frame.payload.detection.model_ver = VISION_MODEL_VER_STAGE6_YOLO11N;
     frame.payload.detection.pose_id =
         (sim_servo.gimbal_pose == SERVO_GIMBAL_OVERLOOK) ? VISION_POSE_CLOSEUP : VISION_POSE_SEARCH;
-    frame.payload.detection.status = VISION_STATUS_OK;
+    frame.payload.detection.status = status;
     frame.payload.detection.target_count = count;
     for (uint8_t i = 0U; i < count; i++) { frame.payload.detection.targets[i] = targets[i]; }
     assert(vision_obs_on_frame(sim_ms, &frame));
+}
+
+static void inject_frame(const vision_target_t *targets, uint8_t count)
+{
+    inject_frame_ex(targets, count, 10U, VISION_STATUS_OK);
 }
 
 static void reset_sim(double x_mm, double y_mm, double yaw_rad, robot_mode_t mode)
@@ -546,8 +552,8 @@ static void test_standard_map_s1_red_full_opening_unlock(void)
             sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             carried = false;
-            green_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
-            green_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
+            green_wx = sim_x_mm + 275.0 * cos(sim_yaw_rad);
+            green_wy = sim_y_mm + 275.0 * sin(sim_yaw_rad);
         }
         if (carried)
         {
@@ -688,8 +694,8 @@ static void test_off_axis_scan_cli_and_estop(void)
             sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             carried = false;
-            g_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
-            g_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
+            g_wx = sim_x_mm + 275.0 * cos(sim_yaw_rad);
+            g_wy = sim_y_mm + 275.0 * sin(sim_yaw_rad);
         }
         if (carried)
         {
@@ -757,6 +763,87 @@ static void test_off_axis_scan_cli_and_estop(void)
     chassis_status_t cst;
     chassis_get_status(&cst);
     assert(cst.mode == CHASSIS_IDLE && !sim_chassis_claimed && sim_wheel.stopped);
+
+    /* 3e. P1-5/P2-2 回归：M5 退避倒车轮子卡滞（stop_reason=2、位移 0 mm）绝不得闭爪进扫描，须报 CHASSIS_ERR。 */
+    reset_sim(0.0, 0.0, 0.0, ROBOT_MODE_RED);
+    assert(mission_opening_start(true, ROBOT_CORNER_AUTO, true, sim_ms));
+    bool entered_retry_back = false;
+    bool saw_scan_after_jam = false;
+    double jam_x = 0.0;
+    for (unsigned step = 0U; step < 1200U && mission_opening_is_active(); step++)
+    {
+        mission_opening_status_t cur;
+        mission_opening_get_status(&cur);
+        if (cur.state == OPENING_RETRY_BACK)
+        {
+            if (!entered_retry_back)
+            {
+                entered_retry_back = true;
+                jam_x = sim_x_mm;
+            }
+            /* 卡死轮子编码器不动，逼出倒车里程超时 stop_reason=2 且位移 0 mm。 */
+            sim_x_mm = jam_x;
+            sim_enc_left = 0.0;
+            sim_enc_right = 0.0;
+            sim_wheel.encoder.total_left = 0;
+            sim_wheel.encoder.total_right = 0;
+        }
+        if (entered_retry_back && cur.state == OPENING_OBS_SCAN)
+        {
+            saw_scan_after_jam = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (cur.state == OPENING_CAPTURE)
+            {
+                /* 预检期放一个贴近环前的蓝块，令 capture_p1 张爪中止从而把 M5 带入 OPENING_RETRY_BACK。 */
+                if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                   sim_x_mm + 160.0, sim_y_mm, 40.0f, &tgts[n])) { n++; }
+            }
+            else
+            {
+                if (make_box_world(sim_servo.gimbal_pose, VISION_CLASS_GREEN_CUBE,
+                                   220.0, 0.0, 40.0f, &tgts[n])) { n++; }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_opening_get_status(&st);
+    assert(entered_retry_back && !saw_scan_after_jam);
+    assert(st.state == OPENING_IDLE && st.result == OPENING_RES_CHASSIS_ERR);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+
+    /* 3f. P0-3 回归：TO_CENTER 越带后持续收到 age_ms=350 过期帧，必须提前电制动早停。 */
+    reset_sim(-1350.0, 1350.0, -45.0 * SIM_DEG_TO_RAD, ROBOT_MODE_RED);
+    assert(mission_opening_start(true, ROBOT_CORNER_S1, false, sim_ms));
+    bool stale_in_center = false;
+    bool stopped_in_wait = false;
+    for (unsigned step = 0U; step < 300U && mission_opening_is_active(); step++)
+    {
+        mission_opening_status_t cur;
+        mission_opening_get_status(&cur);
+        if (cur.state == OPENING_TO_CENTER)
+        {
+            stale_in_center = true;
+        }
+        if (stale_in_center && cur.state == OPENING_WAIT_OBS_STOP)
+        {
+            stopped_in_wait = true;
+            break;
+        }
+        if (step % 4U == 0U)
+        {
+            inject_frame_ex(NULL, 0U, stale_in_center ? 350U : 10U, VISION_STATUS_OK);
+        }
+        step_10ms();
+    }
+    mission_opening_get_status(&st);
+    assert(stale_in_center && stopped_in_wait && st.obs_early_stopped);
+    assert(st.obs_stop_dist_mm < 1100.0f);
+    mission_opening_abort();
 }
 
 int main(void)

@@ -3,6 +3,7 @@
 #include "bsp/servo.h"
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
+#include "config/vision_config.h"
 #include "mission/approach_p0.h"
 #include "mission/mission_deliver.h"
 #include "perception/vision_geo.h"
@@ -26,6 +27,7 @@
 #define CAPTURE_CLOSE_TIMEOUT_MS 1000U
 #define CAPTURE_OPEN_TIMEOUT_MS 1000U
 #define CAPTURE_SAME_OBJ_TOL_MM 18.0f
+#define CAPTURE_DRIVE_SAME_OBJ_TOL_MM 35.0f
 
 typedef struct
 {
@@ -145,6 +147,19 @@ static float object_min_width_mm(uint8_t class_id)
         return VISION_GEO_PYRAMID_MIN_W_MM;
     }
     return VISION_GEO_CUBE_MIN_W_MM;
+}
+
+static float object_max_width_mm(uint8_t class_id)
+{
+    if (class_id == VISION_CLASS_ORANGE_CUBE)
+    {
+        return VISION_GEO_ORANGE_MAX_W_MM;
+    }
+    if (class_id == VISION_CLASS_BLACK_PYRAMID)
+    {
+        return VISION_GEO_PYRAMID_MAX_W_MM;
+    }
+    return VISION_GEO_CUBE_MAX_W_MM;
 }
 
 static float bbox_iou(const vision_target_t *a, const vision_target_t *b)
@@ -300,11 +315,12 @@ static bool has_p1_blue_hazard(const vision_snapshot_t *snap, const servo_status
     return false;
 }
 
-/* 开爪预检伴生块拦截：首趟防扫入第二块，橙块防扫入伴生他类块。 */
-static bool has_pre_scan_companion_hazard(const vision_snapshot_t *snap,
-                                          const servo_status_t *servo,
-                                          float target_x_mm, float target_y_mm,
-                                          uint8_t target_class_id, bool first_trip)
+/* 预检与进爪动态伴生块拦截：首趟防扫入第二块，橙块防扫入伴生他类块或第二橙块。
+ * 最多排除 1 个符合单块宽度且最接近主目标预期位置的同类框作为主目标自身，其余落入扫掠通道的框或超宽合并框一律拦停。 */
+static bool has_companion_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                 float target_x_mm, float target_y_mm, float s_plan_mm,
+                                 uint8_t target_class_id, bool first_trip, float same_obj_tol_mm,
+                                 bool compensate, uint32_t capture_ms, uint32_t now_ms)
 {
     if (!first_trip && target_class_id != VISION_CLASS_ORANGE_CUBE)
     {
@@ -313,8 +329,51 @@ static bool has_pre_scan_companion_hazard(const vision_snapshot_t *snap,
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
+    float s_plan = s_plan_mm;
+    if (s_plan < 0.0f) { s_plan = 0.0f; }
+    if (s_plan > MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f) { s_plan = MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f; }
+    const float sweep_max_x = s_plan + MISSION_CAPTURE_RING_X_MAX_MM + MISSION_CAPTURE_BLUE_MARGIN_MM;
+
+    int16_t self_idx = -1;
+    float best_self_dist = same_obj_tol_mm;
     for (uint8_t i = 0U; i < count; i++)
     {
+        const vision_target_t *tgt = &snap->detection.targets[i];
+        if (tgt->class_id != target_class_id ||
+            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+        {
+            continue;
+        }
+        vision_geo_point_t pt;
+        bool gw_valid = false;
+        float gw_mm = 0.0f;
+        if (!project_p1_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
+                                    servo->gimbal_pose, &pt, &gw_valid, &gw_mm) ||
+            !gw_valid || gw_mm < object_min_width_mm(tgt->class_id) ||
+            gw_mm > object_max_width_mm(tgt->class_id))
+        {
+            continue;
+        }
+        float px = pt.x_mm;
+        float py = pt.y_mm;
+        if (compensate)
+        {
+            (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm, &px, &py);
+        }
+        const float dist = hypotf(px - target_x_mm, py - target_y_mm);
+        if (dist <= best_self_dist)
+        {
+            best_self_dist = dist;
+            self_idx = (int16_t)i;
+        }
+    }
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        if ((int16_t)i == self_idx)
+        {
+            continue;
+        }
         const vision_target_t *tgt = &snap->detection.targets[i];
         if (tgt->class_id > VISION_CLASS_BLACK_PYRAMID ||
             tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
@@ -333,24 +392,16 @@ static bool has_pre_scan_companion_hazard(const vision_snapshot_t *snap,
         {
             continue;
         }
-        /* 跳过已选中的主目标自身（注意：若主目标框被合并为双块，已由 primary 筛选拦截）。 */
-        if (tgt->class_id == target_class_id &&
-            hypotf(pt.x_mm - target_x_mm, pt.y_mm - target_y_mm) <= CAPTURE_SAME_OBJ_TOL_MM)
+        float px = pt.x_mm;
+        float py = pt.y_mm;
+        if (compensate)
         {
-            continue;
+            (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm, &px, &py);
         }
-        if (!first_trip && target_class_id == VISION_CLASS_ORANGE_CUBE &&
-            tgt->class_id == VISION_CLASS_ORANGE_CUBE)
-        {
-            /* 若另一个橙块紧挨着主橙块会一起被扫入环内，也应拦掉防一次收两橙。 */
-        }
-        float s_plan = target_x_mm - MISSION_CAPTURE_X_TARGET_MM;
-        if (s_plan < 0.0f) { s_plan = 0.0f; }
-        if (s_plan > MISSION_CAPTURE_DRIVE_MAX_MM) { s_plan = MISSION_CAPTURE_DRIVE_MAX_MM; }
-        const float sweep_max_x = s_plan + MISSION_CAPTURE_RING_X_MAX_MM + MISSION_CAPTURE_BLUE_MARGIN_MM;
-        if (pt.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM &&
-            pt.x_mm <= sweep_max_x &&
-            fabsf(pt.y_mm - target_y_mm) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM)
+        if (px >= MISSION_CAPTURE_RING_X_MIN_MM &&
+            px <= sweep_max_x &&
+            (fabsf(py - target_y_mm) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM ||
+             fabsf(py) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM))
         {
             return true;
         }
@@ -490,8 +541,9 @@ static void step_pre_scan(uint32_t now_ms)
         publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         return;
     }
-    if (has_pre_scan_companion_hazard(&work_snap, &servo, x_p1, y_p1,
-                                      ctx.status.locked_class_id, ctx.status.first_trip))
+    if (has_companion_hazard(&work_snap, &servo, x_p1, y_p1, s_plan_check,
+                             ctx.status.locked_class_id, ctx.status.first_trip,
+                             CAPTURE_SAME_OBJ_TOL_MM, false, 0U, now_ms))
     {
         publish_finish(ctx.status.first_trip ? CAPTURE_P1_RES_FIRST_TRIP_INVALID
                                              : CAPTURE_P1_RES_MIXED_REJECTED,
@@ -579,9 +631,13 @@ static void step_align_turn(uint32_t now_ms)
         ctx.align_waiting_stop = true;
         ctx.align_stop_ms = now_ms;
     }
-    if (!wheel_io_is_stopped() &&
-        (uint32_t)(now_ms - ctx.align_stop_ms) < MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+    if (!wheel_io_is_stopped())
     {
+        if ((uint32_t)(now_ms - ctx.align_stop_ms) >= MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+        {
+            chassis_stop();
+            publish_finish(CAPTURE_P1_RES_CHASSIS_ERR, now_ms);
+        }
         return;
     }
 
@@ -602,6 +658,20 @@ static void step_final_drive(uint32_t now_ms)
     taskENTER_CRITICAL();
     ctx.status.remaining_mm = rem;
     taskEXIT_CRITICAL();
+
+    /* 进爪全程监控视觉健康：收到相机故障、断流或持续过期帧必须先电制动并中止，绝不盲走完闭爪。 */
+    vision_obs_get_snapshot(now_ms, &work_snap);
+    if (vision_obs_is_stale_or_fault(&work_snap, VISION_OBS_MAX_AGE_MS))
+    {
+        chassis_brake_stop();
+        taskENTER_CRITICAL();
+        ctx.status.state = CAPTURE_P1_WAIT_STOP;
+        ctx.status.state_enter_ms = now_ms;
+        ctx.wait_stop_abort = true;
+        ctx.pending_result = CAPTURE_P1_RES_SCAN_TIMEOUT;
+        taskEXIT_CRITICAL();
+        return;
+    }
 
     if (work_chassis.mode == CHASSIS_IDLE)
     {
@@ -630,12 +700,21 @@ static void step_final_drive(uint32_t now_ms)
         return;
     }
 
-    /* 短距进爪途中持续运行 P1 蓝块急停哨兵。 */
+    /* 短距进爪途中持续运行 P1 蓝块急停哨兵与首趟/橙块动态伴生块复查。 */
     servo_status_t servo;
     servo_get_status(&servo);
-    vision_obs_get_snapshot(now_ms, &work_snap);
-    if (!work_snap.fresh || work_snap.link_state != VISION_LINK_OK_TARGETS)
+    if (!work_snap.fresh)
     {
+        return;
+    }
+    if (work_snap.link_state != VISION_LINK_OK_TARGETS)
+    {
+        if (work_snap.link_state == VISION_LINK_OK_EMPTY)
+        {
+            ctx.has_last_frame = true;
+            ctx.last_session_id = work_snap.session_id;
+            ctx.last_seq = work_snap.seq;
+        }
         return;
     }
     if (ctx.has_last_frame && work_snap.session_id == ctx.last_session_id &&
@@ -657,19 +736,58 @@ static void step_final_drive(uint32_t now_ms)
         ctx.wait_stop_abort = true;
         ctx.pending_result = CAPTURE_P1_RES_BLUE_HAZARD;
         taskEXIT_CRITICAL();
+        return;
+    }
+
+    /* 首趟及橙块进爪途中动态复查伴生块：防止预检后滚入或解除遮挡的伴生块被一起扫入夹环。 */
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
+    if (has_companion_hazard(&work_snap, &servo, rem + MISSION_CAPTURE_X_TARGET_MM,
+                             ctx.status.locked_y_mm, rem + 20.0f, ctx.status.locked_class_id,
+                             ctx.status.first_trip, CAPTURE_DRIVE_SAME_OBJ_TOL_MM, true,
+                             capture_ms, now_ms))
+    {
+        chassis_brake_stop();
+        taskENTER_CRITICAL();
+        ctx.status.state = CAPTURE_P1_WAIT_STOP;
+        ctx.status.state_enter_ms = now_ms;
+        ctx.wait_stop_abort = true;
+        ctx.pending_result = ctx.status.first_trip ? CAPTURE_P1_RES_FIRST_TRIP_INVALID
+                                                   : CAPTURE_P1_RES_MIXED_REJECTED;
+        taskEXIT_CRITICAL();
     }
 }
 
 static void step_wait_stop(uint32_t now_ms)
 {
-    if (!wheel_io_is_stopped() &&
-        (uint32_t)(now_ms - ctx.status.state_enter_ms) < MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+    if (!wheel_io_is_stopped())
     {
+        if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+        {
+            chassis_stop();
+            publish_finish(ctx.wait_stop_abort ? ctx.pending_result : CAPTURE_P1_RES_CHASSIS_ERR,
+                           now_ms);
+        }
         return;
     }
     if (ctx.wait_stop_abort)
     {
         publish_finish(ctx.pending_result, now_ms);
+        return;
+    }
+
+    /* 进爪停稳即将闭爪前二次核验视觉健康与新鲜度，防最后一次有效观测之后突发故障/过期仍盲闭爪。 */
+    vision_obs_get_snapshot(now_ms, &work_snap);
+    if (vision_obs_is_stale_or_fault(&work_snap, VISION_OBS_MAX_AGE_MS))
+    {
+        publish_finish(CAPTURE_P1_RES_SCAN_TIMEOUT, now_ms);
+        return;
+    }
+    if (!work_snap.fresh)
+    {
+        if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+        {
+            publish_finish(CAPTURE_P1_RES_SCAN_TIMEOUT, now_ms);
+        }
         return;
     }
     enter_closing(now_ms);
@@ -991,9 +1109,13 @@ static void step_reject_back(uint32_t now_ms)
 
 static void step_wait_reject_stop(uint32_t now_ms)
 {
-    if (!wheel_io_is_stopped() &&
-        (uint32_t)(now_ms - ctx.status.state_enter_ms) < MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+    if (!wheel_io_is_stopped())
     {
+        if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_CAPTURE_WAIT_STOP_TIMEOUT_MS)
+        {
+            chassis_stop();
+            publish_finish(CAPTURE_P1_RES_CHASSIS_ERR, now_ms);
+        }
         return;
     }
     /* 已倒车 180 mm 脱离拒收物块并停稳：及时闭合夹爪，保持行进/扫描期全程闭爪。 */

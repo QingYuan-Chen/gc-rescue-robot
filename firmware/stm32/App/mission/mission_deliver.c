@@ -4,6 +4,7 @@
 #include "config/chassis_config.h"
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
+#include "config/vision_config.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "perception/vision_geo.h"
@@ -110,7 +111,15 @@ typedef struct
     float last_reverse_moved_mm;
     bool repush_bound_active;
     float repush_x_upper_mm;
+    bool turn_away_started;
 } mission_deliver_ctx_t;
+
+typedef enum
+{
+    WHEEL_REL_WAITING = 0U,
+    WHEEL_REL_READY,
+    WHEEL_REL_TIMEOUT
+} wheel_release_state_t;
 
 static mission_deliver_ctx_t ctx;
 
@@ -219,21 +228,44 @@ static bool is_settled_at(uint32_t changed_ms, uint32_t wait_ms, uint32_t query_
     return (int32_t)(query_ms - changed_ms) >= (int32_t)wait_ms;
 }
 
-static bool wheels_fully_released(uint32_t now_ms)
+static wheel_release_state_t wait_wheels_released(uint32_t now_ms)
 {
-    wheel_io_get_status(&work_wheel);
-    if (work_wheel.stopped && !work_wheel.stop_pending && !work_wheel.session_claimed &&
-        work_wheel.motor.phase_left == MOTOR_OFF && work_wheel.motor.phase_right == MOTOR_OFF)
+    chassis_get_status(&work_chassis);
+    if (work_chassis.mode != CHASSIS_IDLE)
     {
-        return true;
+        return WHEEL_REL_WAITING;
+    }
+    wheel_io_get_status(&work_wheel);
+    if (wheel_io_is_stopped() && work_wheel.stopped && !work_wheel.stop_pending &&
+        !work_wheel.session_claimed && work_wheel.motor.phase_left == MOTOR_OFF &&
+        work_wheel.motor.phase_right == MOTOR_OFF)
+    {
+        ctx.waiting_stop = false;
+        return WHEEL_REL_READY;
     }
     if (!ctx.waiting_stop)
     {
         ctx.waiting_stop = true;
         ctx.stop_wait_ms = now_ms;
-        return false;
+        return WHEEL_REL_WAITING;
     }
-    return (uint32_t)(now_ms - ctx.stop_wait_ms) >= MISSION_DELIVER_WAIT_STOP_TIMEOUT_MS;
+    if ((uint32_t)(now_ms - ctx.stop_wait_ms) >= MISSION_DELIVER_WAIT_STOP_TIMEOUT_MS)
+    {
+        ctx.waiting_stop = false;
+        chassis_stop();
+        return WHEEL_REL_TIMEOUT;
+    }
+    return WHEEL_REL_WAITING;
+}
+
+static float estimate_post_reverse_divider_x_mm(void)
+{
+    const float guard_offset = MISSION_DELIVER_RAMP_WIDTH_MM + ctx.cfg.wheel_safe_mm;
+    const float prev_stop_offset =
+        (ctx.cfg.x_stop_offset_mm > guard_offset) ? ctx.cfg.x_stop_offset_mm : guard_offset;
+    const float rev_mm = (ctx.last_reverse_moved_mm > 20.0f) ? ctx.last_reverse_moved_mm
+                                                             : MISSION_DELIVER_REVERSE_MM;
+    return prev_stop_offset + rev_mm;
 }
 
 static vision_base_side_t profile_slot_side(mission_deliver_profile_t profile, bool team_is_red)
@@ -330,6 +362,20 @@ static void publish_finish(mission_deliver_result_t result, uint32_t now_ms)
     taskEXIT_CRITICAL();
 }
 
+static bool require_wheels_released(uint32_t now_ms)
+{
+    const wheel_release_state_t rel = wait_wheels_released(now_ms);
+    if (rel == WHEEL_REL_READY)
+    {
+        return true;
+    }
+    if (rel == WHEEL_REL_TIMEOUT)
+    {
+        publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+    }
+    return false;
+}
+
 static void trigger_abort_brake(mission_deliver_result_t result, uint32_t now_ms)
 {
     chassis_brake_stop();
@@ -345,8 +391,7 @@ static void trigger_abort_brake(mission_deliver_result_t result, uint32_t now_ms
 static bool vision_link_lost_or_fault(uint32_t now_ms)
 {
     vision_obs_get_snapshot(now_ms, &work_snap);
-    return work_snap.link_state == VISION_LINK_TIMEOUT ||
-           work_snap.link_state == VISION_LINK_DEVICE_FAULT;
+    return vision_obs_is_stale_or_fault(&work_snap, VISION_FRAME_TIMEOUT_MS);
 }
 
 static void enter_search_scan(uint32_t now_ms)
@@ -913,7 +958,7 @@ static void step_search_anchor_turn(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -931,7 +976,7 @@ static void step_search_scan(uint32_t now_ms)
     if (!ctx.scan_spinning && ctx.scan_wait_release)
     {
         /* 若从高速回巢刹停切回扫描，必须先等底盘彻底停稳释放再计时静检与开转，防误报 CHASSIS_ERR。 */
-        if (!wheels_fully_released(now_ms))
+        if (!require_wheels_released(now_ms))
         {
             return;
         }
@@ -1030,7 +1075,7 @@ static void step_search_align(uint32_t now_ms)
 {
     if (!ctx.search_align_started)
     {
-        if (!wheels_fully_released(now_ms))
+        if (!require_wheels_released(now_ms))
         {
             return;
         }
@@ -1074,7 +1119,7 @@ static void step_search_align(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1098,14 +1143,15 @@ static void step_return_approach(uint32_t now_ms)
         return;
     }
 
-    /* 视觉断流或设备故障时严禁继续盲刷 600 mm/s，立刻电制动停车。 */
+    /* 视觉断流、设备故障或持续收到过期帧时严禁继续盲刷 600 mm/s，立刻电制动停车。 */
     if (vision_link_lost_or_fault(now_ms))
     {
         trigger_abort_brake(DELIVER_RES_BASE_TIMEOUT, now_ms);
         return;
     }
 
-    if ((uint32_t)(now_ms - ctx.last_vw_ms) >= DELIVER_VW_REFRESH_MS)
+    /* 仅在最新快照新鲜时允许续发 vw 运动命令；过期输入期间停止续期等待恢复或超时电制动。 */
+    if (work_snap.fresh && (uint32_t)(now_ms - ctx.last_vw_ms) >= DELIVER_VW_REFRESH_MS)
     {
         if (!chassis_start_vw(ctx.approach_last_v, ctx.approach_last_omega, DELIVER_VW_CMD_MS))
         {
@@ -1209,7 +1255,7 @@ static void step_square_turn(uint32_t now_ms)
 {
     if (!ctx.square_turn_started)
     {
-        if (!wheels_fully_released(now_ms))
+        if (!require_wheels_released(now_ms))
         {
             return;
         }
@@ -1251,7 +1297,7 @@ static void step_square_turn(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1263,67 +1309,44 @@ static void step_align_divider(uint32_t now_ms)
 {
     /* 若已发起电制动等待释放（进入静态对齐前、或转正/绕正/平移/自愈前），必须优先完成释放交接，
      * 严禁被后方的超时分支抢先重复触发 chassis_brake_stop() 导致永久死锁和 H 桥长时短路制动。 */
-    if (ctx.align_stopping_for_recover)
+    if (ctx.align_stopping_for_recover || ctx.align_stopping_for_square ||
+        ctx.align_stopping_for_skew || ctx.align_stopping_for_shift ||
+        ctx.align_wait_brake_release)
     {
-        if (!wheels_fully_released(now_ms))
+        if (!require_wheels_released(now_ms))
         {
+            return;
+        }
+        if (ctx.align_wait_brake_release)
+        {
+            ctx.align_wait_brake_release = false;
+            ctx.status.state_enter_ms = now_ms;
+            sync_last_frame(now_ms);
             return;
         }
         chassis_get_status(&work_chassis);
         commit_repush_bound_forward(fabsf(work_chassis.distance_mm));
-        ctx.align_stopping_for_recover = false;
         ctx.align_moving = false;
-        start_divider_recovery_backup(now_ms);
-        return;
-    }
-    if (ctx.align_stopping_for_square)
-    {
-        if (!wheels_fully_released(now_ms))
+        if (ctx.align_stopping_for_recover)
         {
-            return;
+            ctx.align_stopping_for_recover = false;
+            start_divider_recovery_backup(now_ms);
         }
-        chassis_get_status(&work_chassis);
-        commit_repush_bound_forward(fabsf(work_chassis.distance_mm));
-        ctx.align_stopping_for_square = false;
-        ctx.align_moving = false;
-        enter_align_or_square(false, false, now_ms);
-        return;
-    }
-    if (ctx.align_stopping_for_skew)
-    {
-        if (!wheels_fully_released(now_ms))
+        else if (ctx.align_stopping_for_square)
         {
-            return;
+            ctx.align_stopping_for_square = false;
+            enter_align_or_square(false, false, now_ms);
         }
-        chassis_get_status(&work_chassis);
-        commit_repush_bound_forward(fabsf(work_chassis.distance_mm));
-        ctx.align_stopping_for_skew = false;
-        ctx.align_moving = false;
-        start_skew_orbit_sequence(ctx.status.divider_x_mm, ctx.status.divider_rel_pos, now_ms);
-        return;
-    }
-    if (ctx.align_stopping_for_shift)
-    {
-        if (!wheels_fully_released(now_ms))
+        else if (ctx.align_stopping_for_skew)
         {
-            return;
+            ctx.align_stopping_for_skew = false;
+            start_skew_orbit_sequence(ctx.status.divider_x_mm, ctx.status.divider_rel_pos, now_ms);
         }
-        chassis_get_status(&work_chassis);
-        commit_repush_bound_forward(fabsf(work_chassis.distance_mm));
-        ctx.align_stopping_for_shift = false;
-        ctx.align_moving = false;
-        start_shift_sequence(ctx.status.divider_x_mm, ctx.status.lateral_err_mm, now_ms);
-        return;
-    }
-    if (ctx.align_wait_brake_release)
-    {
-        if (!wheels_fully_released(now_ms))
+        else
         {
-            return;
+            ctx.align_stopping_for_shift = false;
+            start_shift_sequence(ctx.status.divider_x_mm, ctx.status.lateral_err_mm, now_ms);
         }
-        ctx.align_wait_brake_release = false;
-        ctx.status.state_enter_ms = now_ms;
-        sync_last_frame(now_ms);
         return;
     }
 
@@ -1368,7 +1391,7 @@ static void step_align_divider(uint32_t now_ms)
                 ctx.align_cruise_restarting = true;
                 ctx.waiting_stop = false;
             }
-            if (!wheels_fully_released(now_ms))
+            if (!require_wheels_released(now_ms))
             {
                 return;
             }
@@ -1613,7 +1636,7 @@ static void step_shift_turn(uint32_t now_ms)
 {
     if (!ctx.shift_turn_started)
     {
-        if (!wheels_fully_released(now_ms))
+        if (!require_wheels_released(now_ms))
         {
             return;
         }
@@ -1667,7 +1690,7 @@ static void step_shift_turn(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1690,9 +1713,14 @@ static void step_shift_drive(uint32_t now_ms)
     chassis_get_status(&work_chassis);
     if (work_chassis.mode != CHASSIS_IDLE)
     {
-        /* 前向侧翼横移/三步平移途中同样运行蓝块与对方基地哨兵，防止沿墙盲行碰触危险块。 */
+        /* 前向侧翼横移/三步平移途中同样运行视觉失鲜监控与蓝块/对方基地哨兵，绝不盲行。 */
         if (!ctx.shift_backup_only)
         {
+            if (vision_link_lost_or_fault(now_ms))
+            {
+                trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
+                return;
+            }
             servo_status_t servo;
             servo_get_status(&servo);
             if (poll_settled_p0_frame(now_ms, &servo, MISSION_GRIPPER_CLOSE_MS, false, NULL))
@@ -1726,7 +1754,7 @@ static void step_shift_drive(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1807,7 +1835,7 @@ static void step_shift_restore(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1842,7 +1870,7 @@ static void step_pushing(uint32_t now_ms)
 
 static void step_push_wait_stop(uint32_t now_ms)
 {
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1919,7 +1947,7 @@ static void step_reverse_back(uint32_t now_ms)
 
 static void step_wait_rev_stop(uint32_t now_ms)
 {
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -1936,7 +1964,7 @@ static void step_wait_rev_stop(uint32_t now_ms)
 
 static void start_turn_away_or_finish(uint32_t now_ms)
 {
-    /* 投递复核结束准备转身或返回前及时闭合夹爪，避免张爪旋转/行进时物料卡入爪臂近车身间隙。 */
+    /* 投递复核结束准备转身或返回前及时闭合夹爪；转身路径在 step_turn_away 中等闭爪到位再启动转向。 */
     (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
     if (!ctx.status.turn_away)
     {
@@ -1944,28 +1972,10 @@ static void start_turn_away_or_finish(uint32_t now_ms)
         return;
     }
 
-    float delta_deg = 180.0f;
-    float anchor_yaw = 0.0f;
-    heading_get_status(&work_heading);
-    if (work_heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL))
-    {
-        const float target_rad = anchor_yaw + DELIVER_PI;
-        delta_deg = wrap_deg_180((target_rad - work_heading.yaw_rad) * DELIVER_RAD_TO_DEG);
-    }
-
-    if (fabsf(delta_deg) <= 2.0f)
-    {
-        publish_finish(DELIVER_RES_OK, now_ms);
-        return;
-    }
-    if (!chassis_start_turn(delta_deg))
-    {
-        publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
-        return;
-    }
     taskENTER_CRITICAL();
     ctx.status.state = DELIVER_TURN_AWAY;
     ctx.status.state_enter_ms = now_ms;
+    ctx.turn_away_started = false;
     ctx.waiting_stop = false;
     taskEXIT_CRITICAL();
 }
@@ -1990,10 +2000,12 @@ static void step_verify_drop(uint32_t now_ms)
         profile_slot_side(ctx.status.profile, ctx.status.team_is_red);
     const float y_off = profile_slot_y_offset(&ctx.cfg, ctx.status.profile);
     const uint8_t vmask = profile_verify_mask(ctx.status.profile, ctx.status.first_trip);
+    const float fallback_div_x = estimate_post_reverse_divider_x_mm();
 
     vision_geo_eval_drop_verify(&work_snap, &servo, now_ms, ctx.status.team_is_red, slot_side,
                                 y_off, ctx.cfg.residual_extra_x_mm,
-                                MISSION_DELIVER_RESIDUAL_HALF_Y_MM, vmask,
+                                MISSION_DELIVER_RESIDUAL_HALF_Y_MM,
+                                MISSION_DELIVER_RAMP_HEIGHT_MM, fallback_div_x, vmask,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_drop);
 
     if (work_drop.residual_count > 0U)
@@ -2063,21 +2075,58 @@ static void step_repush_close(uint32_t now_ms)
         return;
     }
     /* 依据首次推送停稳位置 + 实测倒车里程 + 25 mm 裕度锁定补推隔板距离先验上界，防短退虚估。 */
-    const float guard_offset = MISSION_DELIVER_RAMP_WIDTH_MM + ctx.cfg.wheel_safe_mm;
-    const float prev_stop_offset =
-        (ctx.cfg.x_stop_offset_mm > guard_offset) ? ctx.cfg.x_stop_offset_mm : guard_offset;
-    const float rev_mm = (ctx.last_reverse_moved_mm > 20.0f)
-                             ? ctx.last_reverse_moved_mm
-                             : MISSION_DELIVER_REVERSE_MM;
     ctx.repush_bound_active = true;
     ctx.repush_x_upper_mm =
-        prev_stop_offset + rev_mm + MISSION_DELIVER_REPUSH_X_MARGIN_MM;
+        estimate_post_reverse_divider_x_mm() + MISSION_DELIVER_REPUSH_X_MARGIN_MM;
 
     enter_align_or_square(false, false, now_ms);
 }
 
 static void step_turn_away(uint32_t now_ms)
 {
+    if (!ctx.turn_away_started)
+    {
+        servo_status_t servo;
+        servo_get_status(&servo);
+        const bool grip_settled =
+            servo.gripper_state == SERVO_GRIPPER_CLOSED &&
+            is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS, now_ms, now_ms);
+        if (!grip_settled)
+        {
+            if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= DELIVER_CLOSE_TIMEOUT_MS)
+            {
+                publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+            }
+            return;
+        }
+        if (!require_wheels_released(now_ms))
+        {
+            return;
+        }
+
+        float delta_deg = 180.0f;
+        float anchor_yaw = 0.0f;
+        heading_get_status(&work_heading);
+        if (work_heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL))
+        {
+            const float target_rad = anchor_yaw + DELIVER_PI;
+            delta_deg = wrap_deg_180((target_rad - work_heading.yaw_rad) * DELIVER_RAD_TO_DEG);
+        }
+        if (fabsf(delta_deg) <= 2.0f)
+        {
+            publish_finish(DELIVER_RES_OK, now_ms);
+            return;
+        }
+        if (!chassis_start_turn(delta_deg))
+        {
+            publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        ctx.turn_away_started = true;
+        ctx.waiting_stop = false;
+        return;
+    }
+
     chassis_get_status(&work_chassis);
     if (work_chassis.mode != CHASSIS_IDLE)
     {
@@ -2093,7 +2142,7 @@ static void step_turn_away(uint32_t now_ms)
         publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!wheels_fully_released(now_ms))
+    if (!require_wheels_released(now_ms))
     {
         return;
     }
@@ -2102,7 +2151,7 @@ static void step_turn_away(uint32_t now_ms)
 
 static void step_wait_abort_stop(uint32_t now_ms)
 {
-    if (!wheels_fully_released(now_ms))
+    if (wait_wheels_released(now_ms) == WHEEL_REL_WAITING)
     {
         return;
     }

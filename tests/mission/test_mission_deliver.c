@@ -421,7 +421,8 @@ static uint8_t append_base_and_divider(double base_x, double base_y, uint8_t bas
     return n;
 }
 
-static void inject_frame(const vision_target_t *targets, uint8_t count)
+static void inject_frame_ex(const vision_target_t *targets, uint8_t count, uint16_t age_ms,
+                            uint8_t status)
 {
     vision_frame_t frame;
     memset(&frame, 0, sizeof(frame));
@@ -429,19 +430,24 @@ static void inject_frame(const vision_target_t *targets, uint8_t count)
     frame.msg_type = VISION_MSG_DETECTION;
     frame.session_id = 1U;
     frame.seq = ++sim_seq;
-    frame.payload.detection.age_ms = 10U;
+    frame.payload.detection.age_ms = age_ms;
     frame.payload.detection.img_w = 640U;
     frame.payload.detection.img_h = 480U;
     frame.payload.detection.model_ver = VISION_MODEL_VER_STAGE6_YOLO11N;
     frame.payload.detection.pose_id =
         (sim_servo.gimbal_pose == SERVO_GIMBAL_OVERLOOK) ? VISION_POSE_CLOSEUP : VISION_POSE_SEARCH;
-    frame.payload.detection.status = VISION_STATUS_OK;
+    frame.payload.detection.status = status;
     frame.payload.detection.target_count = count;
     for (uint8_t i = 0U; i < count; i++)
     {
         frame.payload.detection.targets[i] = targets[i];
     }
     assert(vision_obs_on_frame(sim_ms, &frame));
+}
+
+static void inject_frame(const vision_target_t *targets, uint8_t count)
+{
+    inject_frame_ex(targets, count, 10U, VISION_STATUS_OK);
 }
 
 static void reset_sim(double x_mm, double y_mm, double yaw_rad,
@@ -534,9 +540,9 @@ static void test_full_h1_to_h4_first_trip_supply_unlock(void)
         if (!block_released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             block_released = true;
-            /* 实车 x_stop=185 时夹爪伸入刚过围栏 + 制动惯性，停稳释放落点约 sim_x + 250 mm。 */
-            drop_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
-            drop_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
+            /* 实车 380 mm/s 顶坡制动惯性释放落点越过 30 mm 紫坡进入基地内区（约 sim_x + 275 mm）。 */
+            drop_wx = sim_x_mm + 275.0 * cos(sim_yaw_rad);
+            drop_wy = sim_y_mm + 275.0 * sin(sim_yaw_rad);
         }
         if (step % 4U == 0U)
         {
@@ -592,9 +598,9 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
         if (!block_released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             block_released = true;
-            /* 实车 x_stop=185 时夹爪伸入刚过围栏 + 制动惯性，停稳释放落点约 sim_x + 250 mm。 */
-            drop_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
-            drop_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
+            /* 实车 380 mm/s 顶坡制动惯性释放落点越过 30 mm 紫坡进入基地内区（约 sim_x + 275 mm）。 */
+            drop_wx = sim_x_mm + 275.0 * cos(sim_yaw_rad);
+            drop_wy = sim_y_mm + 275.0 * sin(sim_yaw_rad);
         }
         if (step % 4U == 0U)
         {
@@ -784,14 +790,14 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     assert(st.repush_count == 1U && release_count == 2U);
     assert(x_repush_release < base_x - (double)MISSION_DELIVER_X_STOP_OFFSET_MM);
 
-    /* 3d. 浅推入区防误补推：绿块刚越过 30 mm 紫坡停在基地前内沿（底边前缘 base_x + 5 mm），
-     *     即便紫色前边框导致隔板略微遮挡偏远 +10 mm，也不得误判残留触发补推，应首趟直接入区解锁。 */
+    /* 3d. 坡上绿块（X=base_x-15, Z=13 -> Z=0 投影落到 base_x+28）与刚过内沿绿块（base_x+5）
+     *     绝不得直接解锁首趟，必须触发闭爪补推；补推完整进入目标半区（base_x+85，含 +10 mm 隔板略遮）后稳定解锁。 */
     reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
     release_count = 0U;
     prev_open = false;
-    block_wx = base_x + 5.0;
-    for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
+    block_wx = base_x + 28.0; /* 模拟坡上绿块 (X=515, Z=13) 在 Z=0 上的视差投影位置 */
+    for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
     {
         mission_deliver_status_t cur;
         mission_deliver_get_status(&cur);
@@ -799,13 +805,16 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
         if (is_open && !prev_open)
         {
             release_count++;
+            if (release_count >= 2U)
+            {
+                block_wx = base_x + 85.0; /* 补推后完整越过入口进入目标半区 */
+            }
         }
         prev_open = is_open;
         if (step % 4U == 0U)
         {
-            /* 复核期模拟 20 mm 紫边框略遮隔板底边（隔板测距偏远 +10 mm），但物块已完全入区。 */
             const double render_base_x =
-                (cur.state == DELIVER_VERIFY_DROP) ? (base_x + 10.0) : base_x;
+                (cur.state == DELIVER_VERIFY_DROP && release_count >= 2U) ? (base_x + 10.0) : base_x;
             vision_target_t tgts[6];
             uint8_t n = append_base_and_divider(render_base_x, 0.0, VISION_CLASS_RED_BASE,
                                                 true, tgts, 0U);
@@ -821,7 +830,7 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     }
     mission_deliver_get_status(&st);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
-    assert(st.repush_count == 0U && release_count == 1U);
+    assert(st.repush_count == 1U && release_count == 2U);
     assert(st.first_trip_unlocked);
 }
 
@@ -939,8 +948,8 @@ static void test_m2_m3_m4_end_to_end_deliver_auto(void)
         if (captured && !released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             released = true;
-            blk_wx = sim_x_mm + 250.0 * cos(sim_yaw_rad);
-            blk_wy = sim_y_mm + 250.0 * sin(sim_yaw_rad);
+            blk_wx = sim_x_mm + 275.0 * cos(sim_yaw_rad);
+            blk_wy = sim_y_mm + 275.0 * sin(sim_yaw_rad);
         }
         if (step % 4U == 0U)
         {
@@ -1356,6 +1365,130 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
         step_10ms();
     }
     assert(entered_align_cruise && recovered_from_timeout);
+
+    /* 6m. P0-3 补审回归：RETURN_APPROACH 期间持续每 40 ms 收到 age_ms=350 的过期帧，
+     *     过期输入期间绝不得继续续发 vw，并须在有效观测时限内主动电制动停车。 */
+    reset_sim(150.0, 0.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    bool stale_on_6m = false;
+    double x_at_stale_6m = 0.0;
+    for (unsigned step = 0U; step < 600U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (!stale_on_6m && cur.state == DELIVER_RETURN_APPROACH && sim_x_mm > 220.0)
+        {
+            stale_on_6m = true;
+            x_at_stale_6m = sim_x_mm;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame_ex(tgts, n, stale_on_6m ? 350U : 10U, VISION_STATUS_OK);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(stale_on_6m);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_BASE_TIMEOUT);
+    assert(sim_brake_stop_count >= 1U);
+    assert((sim_x_mm - x_at_stale_6m) < 400.0);
+
+    /* 6n. P2-4 补审回归：前向 SHIFT_DRIVE 期间视觉故障/断流必须立刻电制动中止，不得盲跑原横移里程。 */
+    reset_sim(880.0, 480.0, -0.68, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    bool fault_in_shift = false;
+    double shift_start_x = 0.0, shift_start_y = 0.0;
+    for (unsigned step = 0U; step < 1200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (!fault_in_shift && cur.state == DELIVER_SHIFT_DRIVE)
+        {
+            fault_in_shift = true;
+            shift_start_x = sim_x_mm;
+            shift_start_y = sim_y_mm;
+            inject_frame_ex(NULL, 0U, 10U, VISION_STATUS_CAMERA_ERR);
+        }
+        else if (!fault_in_shift && step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(fault_in_shift);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_DIVIDER_LOST);
+    assert(hypot(sim_x_mm - shift_start_x, sim_y_mm - shift_start_y) < 120.0);
+
+    /* 6o. P0-2/P1-2/P1-5 补审回归：冲推停稳等待超 800 ms 车轮仍未释放，必须报 CHASSIS_ERR 且绝不开爪；
+     *     以及成功投递后的 turn_away 必须等闭爪 350 ms 到位后才启动转向。 */
+    reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    bool pinned_push_stop = false;
+    for (unsigned step = 0U; step < 1200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_PUSH_WAIT_STOP)
+        {
+            pinned_push_stop = true;
+            sim_wheel.stopped = false;
+            sim_braking = true;
+            sim_brake_quiet_ms = 0U;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(pinned_push_stop);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_CHASSIS_ERR);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
+
+    reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, true, sim_ms));
+    uint32_t turn_away_close_ms = 0U;
+    uint32_t turn_away_motion_ms = 0U;
+    for (unsigned step = 0U; step < 1600U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (cur.state == DELIVER_TURN_AWAY)
+        {
+            if (turn_away_close_ms == 0U && sim_servo.gripper_state == SERVO_GRIPPER_CLOSED)
+            {
+                turn_away_close_ms = sim_servo.gripper_changed_ms;
+            }
+            if (turn_away_motion_ms == 0U && ch.mode == CHASSIS_TURN)
+            {
+                turn_away_motion_ms = sim_ms;
+            }
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(turn_away_close_ms > 0U && turn_away_motion_ms > 0U);
+    assert((turn_away_motion_ms - turn_away_close_ms) >= MISSION_GRIPPER_CLOSE_MS);
 }
 
 int main(void)

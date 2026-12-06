@@ -25,6 +25,7 @@ typedef struct
     uint32_t rx_ms;
     uint32_t rx_elapsed_ms;
     uint32_t obs_age_ms;
+    uint32_t fresh_elapsed_ms;
     vision_detection_t detection;
 } vision_snapshot_t;
 
@@ -60,6 +61,9 @@ void vision_obs_on_parse_error(vision_parse_status_t error);
 
 void vision_obs_get_snapshot(uint32_t now_ms, vision_snapshot_t *out);
 void vision_obs_get_stats(vision_stats_t *out);
+
+/* 判定快照是否处于未建链、断流、相机故障或持续超过 max_stale_ms 未收到新鲜有效帧。 */
+bool vision_obs_is_stale_or_fault(const vision_snapshot_t *snap, uint32_t max_stale_ms);
 
 const char *vision_link_state_name(vision_link_state_t state);
 

@@ -13,15 +13,28 @@ typedef struct
     uint16_t last_seq;
     uint32_t last_rx_ms;
     bool has_det;
+    bool has_fresh_det;
     uint8_t det_flags;
     uint8_t det_session_id;
     uint16_t det_seq;
     uint32_t det_rx_ms;
+    uint32_t last_fresh_rx_ms;
     vision_detection_t det;
     vision_stats_t stats;
 } vision_obs_state_t;
 
 static vision_obs_state_t state;
+
+static void clear_det_cache_locked(void)
+{
+    state.has_det = false;
+    state.has_fresh_det = false;
+    state.det_flags = 0U;
+    state.det_session_id = 0U;
+    state.det_seq = 0U;
+    state.det_rx_ms = 0U;
+    state.last_fresh_rx_ms = 0U;
+}
 
 void vision_obs_init(void)
 {
@@ -45,11 +58,12 @@ static bool accept_sequence_locked(uint32_t rx_ms, const vision_frame_t *frame)
 
     if (session_id != state.session_id)
     {
-        /* 会话号变更表示对端已重启，重置序号窗口并记录重启次数。 */
+        /* 会话号变更表示对端已重启，清空旧会话检测缓存、重置序号窗口并等待新会话首个检测帧。 */
         state.stats.session_reboots++;
         state.session_id = session_id;
         state.last_seq = seq;
         state.last_rx_ms = rx_ms;
+        clear_det_cache_locked();
         return true;
     }
 
@@ -60,10 +74,11 @@ static bool accept_sequence_locked(uint32_t rx_ms, const vision_frame_t *frame)
     const int16_t delta = (int16_t)(seq - state.last_seq);
     if (hello_reboot || (delta <= 0 && silence_dt > (int32_t)VISION_FRAME_TIMEOUT_MS))
     {
-        /* 同 session_id 重启或超断流窗口后的序号重置，避免长时间误拒新帧黑屏。 */
+        /* 同 session_id 重启或超断流窗口后的序号重置，同步清空旧检测缓存避免误复旧帧。 */
         state.stats.session_reboots++;
         state.last_seq = seq;
         state.last_rx_ms = rx_ms;
+        clear_det_cache_locked();
         return true;
     }
 
@@ -125,9 +140,17 @@ bool vision_obs_on_frame(uint32_t rx_ms, const vision_frame_t *frame)
             {
                 state.stats.device_fault_frames++;
             }
-            else if (state.det.target_count == 0U)
+            else
             {
-                state.stats.empty_frames++;
+                if (state.det.target_count == 0U)
+                {
+                    state.stats.empty_frames++;
+                }
+                if ((uint32_t)state.det.age_ms + VISION_UART_WIRE_DELAY_MS <= VISION_OBS_MAX_AGE_MS)
+                {
+                    state.has_fresh_det = true;
+                    state.last_fresh_rx_ms = rx_ms;
+                }
             }
         }
     }
@@ -171,14 +194,18 @@ void vision_obs_get_snapshot(uint32_t now_ms, vision_snapshot_t *out)
     }
 
     bool has_det = false;
+    bool has_fresh_det = false;
     uint8_t flags = 0U;
     uint8_t session_id = 0U;
     uint16_t seq = 0U;
     uint32_t rx_ms = 0U;
+    uint32_t last_fresh_rx_ms = 0U;
     vision_detection_t det;
 
     taskENTER_CRITICAL();
     has_det = state.has_det;
+    has_fresh_det = state.has_fresh_det;
+    last_fresh_rx_ms = state.last_fresh_rx_ms;
     if (has_det)
     {
         flags = state.det_flags;
@@ -190,6 +217,7 @@ void vision_obs_get_snapshot(uint32_t now_ms, vision_snapshot_t *out)
     taskEXIT_CRITICAL();
 
     memset(out, 0, sizeof(*out));
+    out->fresh_elapsed_ms = UINT32_MAX;
     if (!has_det)
     {
         out->link_state = VISION_LINK_NEVER_SEEN;
@@ -203,6 +231,11 @@ void vision_obs_get_snapshot(uint32_t now_ms, vision_snapshot_t *out)
     const uint32_t obs_age_ms = (rx_elapsed_ms > UINT32_MAX - base_age_ms)
                                     ? UINT32_MAX
                                     : (base_age_ms + rx_elapsed_ms);
+    if (has_fresh_det)
+    {
+        const int32_t fresh_dt = (int32_t)(now_ms - last_fresh_rx_ms);
+        out->fresh_elapsed_ms = (fresh_dt < 0) ? 0U : (uint32_t)fresh_dt;
+    }
 
     out->truncated = (flags & VISION_FLAG_TRUNCATED) != 0U;
     out->session_id = session_id;
@@ -243,6 +276,25 @@ void vision_obs_get_stats(vision_stats_t *out)
     taskENTER_CRITICAL();
     *out = state.stats;
     taskEXIT_CRITICAL();
+}
+
+bool vision_obs_is_stale_or_fault(const vision_snapshot_t *snap, uint32_t max_stale_ms)
+{
+    if (snap == NULL)
+    {
+        return true;
+    }
+    if (snap->link_state == VISION_LINK_NEVER_SEEN ||
+        snap->link_state == VISION_LINK_TIMEOUT ||
+        snap->link_state == VISION_LINK_DEVICE_FAULT)
+    {
+        return true;
+    }
+    if (snap->fresh)
+    {
+        return false;
+    }
+    return snap->fresh_elapsed_ms >= max_stale_ms;
 }
 
 const char *vision_link_state_name(vision_link_state_t link_state)

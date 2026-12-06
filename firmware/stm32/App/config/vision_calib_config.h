@@ -22,9 +22,10 @@
 /* 点级定点迭代去畸变步数：6 步在 640×480 全画面内收敛至 < 0.015 px。 */
 #define VISION_CALIB_UNDISTORT_ITERS 6U
 
-/* P0（1300 μs 搜集物料姿态）相机光心投影位置及 Z=0 单应矩阵（归一化射线 -> 地面 mm）。 */
+/* P0（1300 μs 搜集物料姿态）相机光心车体坐标及 Z=0 单应矩阵（归一化射线 -> 地面 mm）。 */
 #define VISION_CALIB_P0_CAM_X_MM 61.454f
 #define VISION_CALIB_P0_CAM_Y_MM 2.047f
+#define VISION_CALIB_P0_CAM_Z_MM 149.111f
 #define VISION_CALIB_H_P0_00 (-17.2612912f)
 #define VISION_CALIB_H_P0_01 (-12.1453164f)
 #define VISION_CALIB_H_P0_02 393.939936f
@@ -35,9 +36,10 @@
 #define VISION_CALIB_H_P0_21 2.23178971f
 #define VISION_CALIB_H_P0_22 1.0f
 
-/* P1（1000 μs 俯瞰夹取姿态）相机光心投影位置及 Z=0 单应矩阵（归一化射线 -> 地面 mm）。 */
+/* P1（1000 μs 俯瞰夹取姿态）相机光心车体坐标及 Z=0 单应矩阵（归一化射线 -> 地面 mm）。 */
 #define VISION_CALIB_P1_CAM_X_MM 67.173f
 #define VISION_CALIB_P1_CAM_Y_MM (-8.902f)
+#define VISION_CALIB_P1_CAM_Z_MM 125.401f
 #define VISION_CALIB_H_P1_00 10.7042424f
 #define VISION_CALIB_H_P1_01 (-76.9425647f)
 #define VISION_CALIB_H_P1_02 157.537557f

@@ -4,6 +4,7 @@
 #include "config/chassis_config.h"
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
+#include "config/vision_config.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
 #include "mission/mission_select.h"
@@ -161,7 +162,7 @@ static bool has_ray_blue_hazard(const vision_snapshot_t *snap, const servo_statu
         {
             continue;
         }
-        const float u = (float)tgt->cx;
+        const float max_u = (float)(img_w - 1U);
         float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
         const bool bottom_clipped = (v_bot >= (float)img_h - 4.0f);
         if (v_bot > (float)(img_h - 1U))
@@ -169,20 +170,46 @@ static bool has_ray_blue_hazard(const vision_snapshot_t *snap, const servo_statu
             v_bot = (float)(img_h - 1U);
         }
 
-        vision_geo_point_t pt;
-        const vision_geo_status_t st =
-            vision_geo_project_pixel(servo->gimbal_pose, img_w, img_h, u, v_bot, &pt);
-        if (!vision_geo_is_valid(st))
+        /* 投影底边左角、中点、右角并旋至规划直冲走廊坐标系，按二维折线段求交防止边角漏检。 */
+        float u_l = (float)tgt->cx - 0.5f * (float)tgt->w;
+        float u_r = (float)tgt->cx + 0.5f * (float)tgt->w;
+        if (u_l < 0.0f) { u_l = 0.0f; }
+        if (u_r > max_u) { u_r = max_u; }
+        const float sample_u[3] = {u_l, (float)tgt->cx, u_r};
+        float rx[3];
+        float ry[3];
+        uint8_t n_pts = 0U;
+        for (uint8_t k = 0U; k < 3U; k++)
         {
-            continue;
+            vision_geo_point_t pt;
+            const vision_geo_status_t st =
+                vision_geo_project_pixel(servo->gimbal_pose, img_w, img_h, sample_u[k], v_bot, &pt);
+            if (vision_geo_is_valid(st) && pt.x_mm > 0.0f)
+            {
+                rx[n_pts] = pt.x_mm * c + pt.y_mm * s;
+                ry[n_pts] = -pt.x_mm * s + pt.y_mm * c;
+                n_pts++;
+            }
         }
-        /* 将蓝块旋到规划直冲走廊坐标系下做矩形包络判定。 */
-        const float corr_x = pt.x_mm * c + pt.y_mm * s;
-        const float corr_y = -pt.x_mm * s + pt.y_mm * c;
-        if (corr_x > 0.0f && (corr_x <= max_x_mm || bottom_clipped) &&
-            fabsf(corr_y) <= half_width_y_mm)
+        const float eff_max_x =
+            (bottom_clipped && max_x_mm < VISION_GEO_MAX_X_MM) ? VISION_GEO_MAX_X_MM : max_x_mm;
+        if (n_pts == 1U)
         {
-            return true;
+            if (rx[0] > 0.0f && rx[0] <= eff_max_x && fabsf(ry[0]) <= half_width_y_mm)
+            {
+                return true;
+            }
+        }
+        else
+        {
+            for (uint8_t k = 0U; k + 1U < n_pts; k++)
+            {
+                if (vision_geo_segment_hits_corridor(rx[k], ry[k], rx[k + 1U], ry[k + 1U],
+                                                     eff_max_x, half_width_y_mm, NULL, NULL))
+                {
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -483,9 +510,8 @@ static void step_driving(uint32_t now_ms)
     }
 
     vision_obs_get_snapshot(now_ms, &work_snap);
-    /* 视觉断流或设备故障时绝不盲冲，立即主动电制动停车。 */
-    if (work_snap.link_state == VISION_LINK_TIMEOUT ||
-        work_snap.link_state == VISION_LINK_DEVICE_FAULT)
+    /* 视觉断流、设备故障或持续收到过期帧时绝不盲冲，立即主动电制动停车。 */
+    if (vision_obs_is_stale_or_fault(&work_snap, VISION_FRAME_TIMEOUT_MS))
     {
         trigger_brake_and_wait(APPROACH_P0_RES_TARGET_LOST, now_ms);
         return;
@@ -597,10 +623,18 @@ static void step_driving(uint32_t now_ms)
 
 static void step_wait_stop(uint32_t now_ms)
 {
-    if (wheel_io_is_stopped() ||
-        (uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_APPROACH_WAIT_STOP_TIMEOUT_MS)
+    if (wheel_io_is_stopped())
     {
         publish_finish(ctx.pending_result, now_ms);
+        return;
+    }
+    if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_APPROACH_WAIT_STOP_TIMEOUT_MS)
+    {
+        chassis_stop();
+        const approach_p0_result_t res =
+            (ctx.pending_result == APPROACH_P0_RES_OK) ? APPROACH_P0_RES_CHASSIS_ERR
+                                                       : ctx.pending_result;
+        publish_finish(res, now_ms);
     }
 }
 

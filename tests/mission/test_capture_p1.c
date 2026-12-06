@@ -355,6 +355,30 @@ static void inject_frame_age(const vision_target_t *targets, uint8_t count, uint
     assert(vision_obs_on_frame(sim_ms, &frame));
 }
 
+static void inject_frame_ex(const vision_target_t *targets, uint8_t count, uint16_t age_ms,
+                            uint8_t status)
+{
+    vision_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.version = VISION_PROTO_VERSION;
+    frame.msg_type = VISION_MSG_DETECTION;
+    frame.session_id = 1U;
+    frame.seq = ++sim_seq;
+    frame.payload.detection.age_ms = age_ms;
+    frame.payload.detection.img_w = 640U;
+    frame.payload.detection.img_h = 480U;
+    frame.payload.detection.model_ver = VISION_MODEL_VER_STAGE6_YOLO11N;
+    frame.payload.detection.pose_id =
+        (sim_servo.gimbal_pose == SERVO_GIMBAL_OVERLOOK) ? VISION_POSE_CLOSEUP : VISION_POSE_SEARCH;
+    frame.payload.detection.status = status;
+    frame.payload.detection.target_count = count;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        frame.payload.detection.targets[i] = targets[i];
+    }
+    assert(vision_obs_on_frame(sim_ms, &frame));
+}
+
 static void inject_frame(const vision_target_t *targets, uint8_t count)
 {
     inject_frame_age(targets, count, 10U);
@@ -974,6 +998,164 @@ static void test_post_verify_delay_filter_debounce_and_diag(void)
     assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
 }
 
+/* ======================== 9. 进爪相机故障/持续过期帧急停不闭爪、动态伴生复查与停稳超时 ======================== */
+static void test_final_drive_fault_stale_companion_and_stop_timeout(void)
+{
+    /* 9a. 刚进入 FINAL_DRIVE 时注入 CAMERA_ERR：必须立即电制动并在闭爪前中止，夹爪保持张开。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool fault_injected = false;
+    for (unsigned step = 0U; step < 300U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (!fault_injected && cur.state == CAPTURE_P1_FINAL_DRIVE)
+        {
+            inject_frame_ex(NULL, 0U, 10U, VISION_STATUS_CAMERA_ERR);
+            fault_injected = true;
+        }
+        else if (!fault_injected && step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               230.0, 0.0, 40.0f, &t))
+            {
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_status_t st;
+    capture_p1_get_status(&st);
+    assert(fault_injected);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_SCAN_TIMEOUT);
+    assert(sim_brake_stop_count >= 1U);
+    assert(sim_x_mm < 40.0);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+
+    /* 9b. 进爪中段起持续注入 age_ms=350 的过期帧：必须在闭爪前电制动中止。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool stale_on = false;
+    for (unsigned step = 0U; step < 300U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (!stale_on && cur.state == CAPTURE_P1_FINAL_DRIVE && sim_x_mm > 20.0)
+        {
+            stale_on = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               235.0, 0.0, 40.0f, &t))
+            {
+                inject_frame_age(&t, 1U, stale_on ? 350U : 10U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(stale_on);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_SCAN_TIMEOUT);
+    assert(sim_brake_stop_count >= 1U);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+
+    /* 9c. 最后一次有效观测后（已到停稳交接期）注入 CAMERA_ERR：绝不得执行闭爪。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool fault_at_wait = false;
+    for (unsigned step = 0U; step < 300U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (!fault_at_wait && cur.state == CAPTURE_P1_WAIT_STOP)
+        {
+            inject_frame_ex(NULL, 0U, 10U, VISION_STATUS_CAMERA_ERR);
+            fault_at_wait = true;
+        }
+        else if (!fault_at_wait && step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               210.0, 0.0, 40.0f, &t))
+            {
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(fault_at_wait);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_SCAN_TIMEOUT);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+
+    /* 9d. 预检通过后进爪途中伴生绿块进入夹环前缘（首趟）：动态伴生检查立即电制动，不闭爪。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool comp_injected = false;
+    for (unsigned step = 0U; step < 300U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               240.0, 0.0, 40.0f, &tgts[n])) { n++; }
+            if (cur.state == CAPTURE_P1_FINAL_DRIVE && sim_x_mm > 25.0)
+            {
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                  145.0f, 35.0f, 40.0f, &tgts[n]))
+                {
+                    n++;
+                    comp_injected = true;
+                }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(comp_injected);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_FIRST_TRIP_INVALID);
+    assert(sim_brake_stop_count >= 1U);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+
+    /* 9e. 进爪停稳等待超 800 ms 车轮仍未停稳：必须报 CHASSIS_ERR 中止且绝不闭爪。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool pinned_wait = false;
+    for (unsigned step = 0U; step < 400U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (cur.state == CAPTURE_P1_WAIT_STOP)
+        {
+            pinned_wait = true;
+            sim_wheel.stopped = false;
+            sim_braking = true;
+            sim_brake_quiet_ms = 0U;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               210.0, 0.0, 40.0f, &t))
+            {
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(pinned_wait);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_CHASSIS_ERR);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+}
+
 int main(void)
 {
     test_first_trip_green_ok();
@@ -984,7 +1166,8 @@ int main(void)
     test_mixed_empty_and_external_stop();
     test_m2_m3_chained_capture_auto();
     test_post_verify_delay_filter_debounce_and_diag();
+    test_final_drive_fault_stale_companion_and_stop_timeout();
     assert(critical == 0U);
-    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce)");
+    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce, fault/stale/companion)");
     return 0;
 }

@@ -782,6 +782,34 @@ static void test_overlap_blue_and_vision_timeout_brakes(void)
     approach_p0_get_status(&st);
     assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
     assert(fabsf(st.locked_x_mm - 820.0f) < 15.0f && fabsf(st.locked_y_mm) < 15.0f);
+
+    /* 10d. P0-3 回归：直冲途中持续收到 age_ms=350 的过期帧（链路未断流），
+     *      必须在新鲜观测时限内主动电制动停车而非盲冲到底。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    bool stale_started = false;
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 60.0)
+        {
+            stale_started = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 1100.0, 0.0, &t))
+            {
+                inject_vision_frame(&t, 1U, stale_started ? 350U : 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(stale_started);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_TARGET_LOST);
+    assert(sim_brake_stop_count >= 1U && sim_x_mm < 700.0);
 }
 
 int main(void)

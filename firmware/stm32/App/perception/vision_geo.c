@@ -9,6 +9,8 @@
 
 typedef struct
 {
+    float cam_x_mm;
+    float cam_z_mm;
     float h[3][3];
 } vision_pose_calib_t;
 
@@ -21,6 +23,8 @@ typedef struct
 } vision_box_limits_t;
 
 static const vision_pose_calib_t p0_search_calib = {
+    .cam_x_mm = VISION_CALIB_P0_CAM_X_MM,
+    .cam_z_mm = VISION_CALIB_P0_CAM_Z_MM,
     .h = {
         {VISION_CALIB_H_P0_00, VISION_CALIB_H_P0_01, VISION_CALIB_H_P0_02},
         {VISION_CALIB_H_P0_10, VISION_CALIB_H_P0_11, VISION_CALIB_H_P0_12},
@@ -29,6 +33,8 @@ static const vision_pose_calib_t p0_search_calib = {
 };
 
 static const vision_pose_calib_t p1_overlook_calib = {
+    .cam_x_mm = VISION_CALIB_P1_CAM_X_MM,
+    .cam_z_mm = VISION_CALIB_P1_CAM_Z_MM,
     .h = {
         {VISION_CALIB_H_P1_00, VISION_CALIB_H_P1_01, VISION_CALIB_H_P1_02},
         {VISION_CALIB_H_P1_10, VISION_CALIB_H_P1_11, VISION_CALIB_H_P1_12},
@@ -565,6 +571,75 @@ bool vision_geo_calc_base_slot_target(const vision_base_nav_t *nav, vision_base_
     return true;
 }
 
+static bool clip_liang_barsky(float p, float q, float *t0, float *t1)
+{
+    if (p == 0.0f)
+    {
+        return q >= 0.0f;
+    }
+    const float r = q / p;
+    if (p < 0.0f)
+    {
+        if (r > *t1) { return false; }
+        if (r > *t0) { *t0 = r; }
+    }
+    else
+    {
+        if (r < *t0) { return false; }
+        if (r < *t1) { *t1 = r; }
+    }
+    return true;
+}
+
+bool vision_geo_segment_hits_corridor(float x0, float y0, float x1, float y1, float max_x_mm,
+                                      float half_y_mm, float *out_hit_x, float *out_hit_y)
+{
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) ||
+        !isfinite(max_x_mm) || max_x_mm <= 0.0f || !isfinite(half_y_mm) || half_y_mm <= 0.0f)
+    {
+        return false;
+    }
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    if (!clip_liang_barsky(-dx, x0, &t0, &t1) ||
+        !clip_liang_barsky(dx, max_x_mm - x0, &t0, &t1) ||
+        !clip_liang_barsky(-dy, y0 + half_y_mm, &t0, &t1) ||
+        !clip_liang_barsky(dy, half_y_mm - y0, &t0, &t1) ||
+        t0 > t1)
+    {
+        return false;
+    }
+    const float t_near = (dx >= 0.0f) ? t0 : t1;
+    if (out_hit_x != NULL)
+    {
+        *out_hit_x = x0 + t_near * dx;
+    }
+    if (out_hit_y != NULL)
+    {
+        *out_hit_y = y0 + t_near * dy;
+    }
+    return true;
+}
+
+static void record_corridor_hit(float hx, float hy, uint16_t u_px, uint16_t v_px, bool *found,
+                                vision_geo_point_t *nearest)
+{
+    if (!*found || hx < nearest->x_mm)
+    {
+        *found = true;
+        memset(nearest, 0, sizeof(*nearest));
+        nearest->status = (hx <= VISION_GEO_FINE_MAX_X_MM) ? VISION_GEO_OK_FINE : VISION_GEO_OK_COARSE;
+        nearest->contact_u_px = u_px;
+        nearest->contact_v_px = v_px;
+        nearest->x_mm = hx;
+        nearest->y_mm = hy;
+        nearest->range_mm = sqrtf(hx * hx + hy * hy);
+        nearest->bearing_deg = atan2f(hy, hx) * VISION_RAD_TO_DEG;
+    }
+}
+
 bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                     uint32_t now_ms, uint8_t hazard_class_mask,
                                     uint16_t min_score_permille, float max_x_mm,
@@ -600,52 +675,63 @@ bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_s
         const int32_t top = (int32_t)t->cy - (int32_t)(t->h / 2U);
         const int32_t bot = top + (int32_t)t->h;
         const bool bottom_clipped = (bot >= (int32_t)snap->detection.img_h - 4);
-        float v_px = (float)bot;
         const float max_v = (snap->detection.img_h > 0U) ? (float)(snap->detection.img_h - 1U) : 0.0f;
+        const float max_u = (snap->detection.img_w > 0U) ? (float)(snap->detection.img_w - 1U) : 0.0f;
+        float v_px = (float)bot;
         if (v_px > max_v)
         {
             v_px = max_v;
         }
 
-        vision_geo_point_t pt;
-        const vision_geo_status_t st = vision_geo_project_pixel(
-            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
-            (float)t->cx, v_px, &pt);
-        if (!vision_geo_is_valid(st) || pt.x_mm <= 0.0f ||
-            (!bottom_clipped && pt.x_mm > max_x_mm))
+        /* 投影底边左角、中点、右角，并以二维折线段与走廊矩形精确求交，消除偏航/宽框边角漏检。 */
+        const float sample_u[3] = {
+            clamp_f((float)t->cx - 0.5f * (float)t->w, 0.0f, max_u),
+            clamp_f((float)t->cx, 0.0f, max_u),
+            clamp_f((float)t->cx + 0.5f * (float)t->w, 0.0f, max_u)
+        };
+        vision_geo_point_t pts[3];
+        uint8_t n_pts = 0U;
+        for (uint8_t k = 0U; k < 3U; k++)
+        {
+            vision_geo_point_t p;
+            if (vision_geo_is_valid(vision_geo_project_pixel(
+                    servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
+                    sample_u[k], v_px, &p)) &&
+                p.x_mm > 0.0f)
+            {
+                pts[n_pts++] = p;
+            }
+        }
+        if (n_pts == 0U)
         {
             continue;
         }
 
-        /* 同时投影底边左右角，防止合并蓝块或偏心蓝块中心在走廊外但边缘已侵入车宽。 */
-        float y_min = pt.y_mm;
-        float y_max = pt.y_mm;
-        const float max_u = (snap->detection.img_w > 0U) ? (float)(snap->detection.img_w - 1U) : 0.0f;
-        const float u_l = clamp_f((float)t->cx - 0.5f * (float)t->w, 0.0f, max_u);
-        const float u_r = clamp_f((float)t->cx + 0.5f * (float)t->w, 0.0f, max_u);
-        vision_geo_point_t pt_l;
-        vision_geo_point_t pt_r;
-        if (vision_geo_is_valid(vision_geo_project_pixel(
-                servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
-                u_l, v_px, &pt_l)))
+        const float eff_max_x =
+            (bottom_clipped && max_x_mm < VISION_GEO_MAX_X_MM) ? VISION_GEO_MAX_X_MM : max_x_mm;
+        const uint16_t contact_v = clamp_u16(v_px, (snap->detection.img_h > 0U)
+                                                       ? (uint16_t)(snap->detection.img_h - 1U)
+                                                       : 0U);
+        if (n_pts == 1U)
         {
-            if (pt_l.y_mm < y_min) { y_min = pt_l.y_mm; }
-            if (pt_l.y_mm > y_max) { y_max = pt_l.y_mm; }
-        }
-        if (vision_geo_is_valid(vision_geo_project_pixel(
-                servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
-                u_r, v_px, &pt_r)))
-        {
-            if (pt_r.y_mm < y_min) { y_min = pt_r.y_mm; }
-            if (pt_r.y_mm > y_max) { y_max = pt_r.y_mm; }
-        }
-
-        if (y_min <= half_width_y_mm && y_max >= -half_width_y_mm)
-        {
-            if (!found || pt.x_mm < nearest.x_mm)
+            if (pts[0].x_mm <= eff_max_x && fabsf(pts[0].y_mm) <= half_width_y_mm)
             {
-                found = true;
-                nearest = pt;
+                record_corridor_hit(pts[0].x_mm, pts[0].y_mm, pts[0].contact_u_px, contact_v,
+                                    &found, &nearest);
+            }
+        }
+        else
+        {
+            for (uint8_t k = 0U; k + 1U < n_pts; k++)
+            {
+                float hx = 0.0f;
+                float hy = 0.0f;
+                if (vision_geo_segment_hits_corridor(pts[k].x_mm, pts[k].y_mm,
+                                                     pts[k + 1U].x_mm, pts[k + 1U].y_mm,
+                                                     eff_max_x, half_width_y_mm, &hx, &hy))
+                {
+                    record_corridor_hit(hx, hy, t->cx, contact_v, &found, &nearest);
+                }
             }
         }
     }
@@ -660,7 +746,8 @@ bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_s
 void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_status_t *servo,
                                  uint32_t now_ms, bool team_is_red, vision_base_side_t slot_side,
                                  float slot_y_offset_mm, float residual_extra_x_mm,
-                                 float residual_half_y_mm, uint8_t target_class_mask,
+                                 float residual_half_y_mm, float ramp_height_mm,
+                                 float fallback_divider_x_mm, uint8_t target_class_mask,
                                  uint16_t min_score_permille, vision_drop_verify_t *out)
 {
     if (out == NULL)
@@ -669,18 +756,25 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
     }
     memset(out, 0, sizeof(*out));
 
-    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF ||
-        vision_geo_is_settling(servo, now_ms) ||
+    const vision_pose_calib_t *calib = (servo != NULL) ? get_pose_calib(servo->gimbal_pose) : NULL;
+    if (calib == NULL || vision_geo_is_settling(servo, now_ms) ||
         snap == NULL || snap->link_state != VISION_LINK_OK_TARGETS ||
         snap->detection.target_count == 0U ||
         snap->detection.img_w != VISION_CALIB_IMG_W ||
         snap->detection.img_h != VISION_CALIB_IMG_H ||
         !isfinite(slot_y_offset_mm) || slot_y_offset_mm < 0.0f ||
         !isfinite(residual_extra_x_mm) ||
-        !isfinite(residual_half_y_mm) || residual_half_y_mm <= 0.0f)
+        !isfinite(residual_half_y_mm) || residual_half_y_mm <= 0.0f ||
+        !isfinite(ramp_height_mm) || ramp_height_mm < 0.0f)
     {
         return;
     }
+
+    const float eff_ramp_h = clamp_f(ramp_height_mm, 0.0f, 0.5f * calib->cam_z_mm);
+    const float ramp_scale = 1.0f - (eff_ramp_h / calib->cam_z_mm);
+    const float fb_div_x =
+        (isfinite(fallback_divider_x_mm) && fallback_divider_x_mm > 0.0f) ? fallback_divider_x_mm
+                                                                          : 530.0f;
 
     const uint8_t own_cls = team_is_red ? VISION_CLASS_RED_BASE : VISION_CLASS_BLUE_BASE;
     const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
@@ -755,6 +849,7 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         (slot_side == VISION_BASE_SIDE_LEFT) ? (out->divider_y_mm + slot_y_offset_mm)
                                              : (out->divider_y_mm - slot_y_offset_mm);
     const float max_v = (float)(snap->detection.img_h - 1U);
+    const float in_slot_extra_x = (residual_extra_x_mm > 0.0f) ? residual_extra_x_mm : 0.0f;
 
     for (uint8_t i = 0U; i < count; i++)
     {
@@ -775,25 +870,30 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         const bool pt_ok = vision_geo_is_valid(vision_geo_project_pixel(
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
             (float)t->cx, v_bot, &pt));
+        if (!pt_ok)
+        {
+            /* 接地投影失效时采取 fail-closed，绝不凭像素框直接计为入区。 */
+            continue;
+        }
+
+        /* 按光心高度将射线反算至 Z = eff_ramp_h 斜坡平面，消除坡高视差把卡坡物块虚推入基地的误判。 */
+        const float x_on_ramp = calib->cam_x_mm + (pt.x_mm - calib->cam_x_mm) * ramp_scale;
 
         /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）：
-         *    直接基于去畸变地面投影距离判定，避免桶形畸变与 5° 航向偏角下的原始像素 v_bot 误抑制；
-         *    隔板不可用时按 600 mm 兜底覆盖倒车 350 mm 后的全斜坡区（500～575 mm）。 */
+         *    隔板不可用时按本趟实际倒车距离估算的 fb_div_x 动态覆盖斜坡区。 */
         bool is_residual = false;
-        if (pt_ok)
+        if (out->divider_valid)
         {
-            if (out->divider_valid)
-            {
-                if (pt.x_mm <= out->divider_x_mm + residual_extra_x_mm &&
-                    fabsf(pt.y_mm - slot_y_mm) <= residual_half_y_mm)
-                {
-                    is_residual = true;
-                }
-            }
-            else if (pt.x_mm <= 600.0f && fabsf(pt.y_mm) <= residual_half_y_mm + 20.0f)
+            if (x_on_ramp <= out->divider_x_mm + residual_extra_x_mm &&
+                fabsf(pt.y_mm - slot_y_mm) <= residual_half_y_mm)
             {
                 is_residual = true;
             }
+        }
+        else if (x_on_ramp <= fb_div_x + residual_extra_x_mm + 15.0f &&
+                 fabsf(pt.y_mm) <= residual_half_y_mm + 20.0f)
+        {
+            is_residual = true;
         }
         if (is_residual)
         {
@@ -801,9 +901,9 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             continue;
         }
 
-        /* 2) 本方基地目标半区入区确认：校验接地底边中点 (cx, v_bot) 落在本方基地框内且位于隔板目标侧，
-         *    并要求地面前向距严禁落在残留线之前，防门口外或卡坡物块误计入区导致首趟误解锁。 */
-        if (out->own_base_seen && div_best != NULL)
+        /* 2) 本方基地目标半区入区确认：必须具备有效隔板投影与有效目标投影（fail-closed），
+         *    且底边中点在目标半区内、同时坡面反算前向距严格越过斜坡内沿，防坡上残留误解锁首趟。 */
+        if (out->own_base_seen && div_best != NULL && out->divider_valid)
         {
             const int32_t cx = (int32_t)t->cx;
             const int32_t bot_i = (int32_t)v_bot;
@@ -812,10 +912,7 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             const bool on_side = (slot_side == VISION_BASE_SIDE_LEFT)
                                      ? (cx < (int32_t)div_best->cx)
                                      : (cx > (int32_t)div_best->cx);
-            const bool past_front =
-                !pt_ok || !out->divider_valid ||
-                pt.x_mm > out->divider_x_mm + residual_extra_x_mm;
-            if (in_base && on_side && past_front)
+            if (in_base && on_side && x_on_ramp > out->divider_x_mm + in_slot_extra_x)
             {
                 out->in_slot_count++;
             }

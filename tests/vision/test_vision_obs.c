@@ -114,6 +114,57 @@ int main(void)
     vision_obs_get_snapshot(2610U, &snap);
     assert(snap.link_state == VISION_LINK_OK_TARGETS && snap.fresh && snap.seq == 0U);
 
+    /* P1-10 回归：会话 16 收到检测帧后收到会话 17 HELLO，必须清空旧会话缓存等待新会话首个检测帧。 */
+    vision_frame_t f_s16 = make_det_frame(16U, 10U, 20U, VISION_STATUS_OK, 1U);
+    assert(vision_obs_on_frame(3000U, &f_s16));
+    vision_obs_get_snapshot(3020U, &snap);
+    assert(snap.link_state == VISION_LINK_OK_TARGETS && snap.fresh && snap.session_id == 16U);
+
+    vision_frame_t f_s17_hello;
+    memset(&f_s17_hello, 0, sizeof(f_s17_hello));
+    f_s17_hello.version = VISION_PROTO_VERSION;
+    f_s17_hello.msg_type = VISION_MSG_HELLO;
+    f_s17_hello.session_id = 17U;
+    f_s17_hello.seq = 0U;
+    f_s17_hello.payload.hello.uptime_ms = 50U;
+    assert(vision_obs_on_frame(3040U, &f_s17_hello));
+    vision_obs_get_snapshot(3050U, &snap);
+    assert(snap.link_state == VISION_LINK_NEVER_SEEN && !snap.fresh);
+    assert(vision_obs_is_stale_or_fault(&snap, VISION_FRAME_TIMEOUT_MS));
+
+    vision_frame_t f_s17_det = make_det_frame(17U, 1U, 20U, VISION_STATUS_OK, 1U);
+    assert(vision_obs_on_frame(3080U, &f_s17_det));
+    vision_obs_get_snapshot(3090U, &snap);
+    assert(snap.link_state == VISION_LINK_OK_TARGETS && snap.fresh && snap.session_id == 17U);
+    assert(!vision_obs_is_stale_or_fault(&snap, VISION_FRAME_TIMEOUT_MS));
+
+    /* 同 session_id 下 HELLO.uptime_ms 回退同样清空旧检测缓存。 */
+    f_s17_hello.seq = 2U;
+    f_s17_hello.payload.hello.uptime_ms = 10U;
+    assert(vision_obs_on_frame(3100U, &f_s17_hello));
+    vision_obs_get_snapshot(3110U, &snap);
+    assert(snap.link_state == VISION_LINK_NEVER_SEEN && !snap.fresh);
+
+    /* P0-3 回归：持续收到 age_ms=350 的过期帧时 fresh_elapsed_ms 持续累积，超过门限判为失鲜故障；
+     * 新鲜空帧仍刷新新鲜时标并判为非故障。 */
+    vision_frame_t f_ok = make_det_frame(18U, 1U, 20U, VISION_STATUS_OK, 1U);
+    assert(vision_obs_on_frame(4000U, &f_ok));
+    for (uint16_t k = 1U; k <= 15U; k++)
+    {
+        vision_frame_t f_stale = make_det_frame(18U, (uint16_t)(1U + k), 350U, VISION_STATUS_OK, 1U);
+        assert(vision_obs_on_frame(4000U + (uint32_t)k * 40U, &f_stale));
+    }
+    vision_obs_get_snapshot(4520U, &snap);
+    assert(snap.link_state == VISION_LINK_OK_TARGETS && !snap.fresh);
+    assert(snap.fresh_elapsed_ms == 520U);
+    assert(vision_obs_is_stale_or_fault(&snap, VISION_FRAME_TIMEOUT_MS));
+
+    vision_frame_t f_empty_fresh = make_det_frame(18U, 20U, 20U, VISION_STATUS_OK, 0U);
+    assert(vision_obs_on_frame(4600U, &f_empty_fresh));
+    vision_obs_get_snapshot(4620U, &snap);
+    assert(snap.link_state == VISION_LINK_OK_EMPTY && snap.fresh);
+    assert(!vision_obs_is_stale_or_fault(&snap, VISION_FRAME_TIMEOUT_MS));
+
     assert(critical == 0U);
 
     puts("PASS: vision observation snapshot, seq wrap, reboot, fault and timeout");
