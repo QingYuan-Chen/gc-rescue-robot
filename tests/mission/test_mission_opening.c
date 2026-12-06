@@ -116,6 +116,14 @@ bool servo_set_gripper(servo_gripper_state_t state)
                          sim_servo.gripper_state != SERVO_GRIPPER_OFF);
     return true;
 }
+void servo_disable_all(void)
+{
+    sim_servo.gimbal_pose = SERVO_GIMBAL_OFF;
+    sim_servo.gripper_state = SERVO_GRIPPER_OFF;
+    sim_servo.gimbal_pulse_us = 0U;
+    sim_servo.gripper_pulse_us = 0U;
+    sim_servo.running = false;
+}
 
 void wheel_io_get_status(wheel_io_status_t *out) { *out = sim_wheel; }
 bool wheel_io_is_stopped(void) { return sim_wheel.stopped; }

@@ -55,7 +55,11 @@ typedef struct
     bool vision_ok;
     bool anchor_valid;
     bool unlocked;
+    bool match_active;
     uint8_t retries;
+    uint8_t trips;
+    uint16_t remaining_s;
+    uint16_t est_score;
     float anchor_deg;
     float yaw_deg;
     const char *state_name;

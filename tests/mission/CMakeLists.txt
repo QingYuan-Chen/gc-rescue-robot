@@ -11,6 +11,10 @@ set(mission_deliver_sources
     ${app_dir}/mission/mission_deliver_push.c
     ${app_dir}/mission/mission_deliver_search.c)
 
+set(mission_match_sources
+    ${app_dir}/mission/mission_match.c
+    ${app_dir}/mission/mission_match_scan.c)
+
 add_executable(motion_history_check
     test_motion_history.c
     ${app_dir}/runtime/motion_history.c)
@@ -118,6 +122,7 @@ add_executable(mission_opening_check
     test_mission_opening.c
     ${app_dir}/mission/mission_opening.c
     ${app_dir}/mission/mission_opening_scan.c
+    ${mission_match_sources}
     ${app_dir}/mission/mission_common.c
     ${app_dir}/mission/mission_select.c
     ${mission_deliver_sources}
@@ -140,3 +145,31 @@ target_compile_definitions(mission_opening_check PRIVATE _POSIX_C_SOURCE=200809L
 target_compile_options(mission_opening_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
 target_link_libraries(mission_opening_check PRIVATE m)
 add_test(NAME mission_opening_check COMMAND mission_opening_check)
+
+add_executable(mission_match_check
+    test_mission_match.c
+    ${mission_match_sources}
+    ${app_dir}/mission/mission_opening.c
+    ${app_dir}/mission/mission_opening_scan.c
+    ${app_dir}/mission/mission_common.c
+    ${app_dir}/mission/mission_select.c
+    ${mission_deliver_sources}
+    ${app_dir}/mission/capture_p1.c
+    ${app_dir}/mission/capture_p1_guard.c
+    ${app_dir}/mission/approach_p0.c
+    ${app_dir}/debug/mission_commands.c
+    ${app_dir}/debug/deliver_commands.c
+    ${app_dir}/debug/capture_commands.c
+    ${app_dir}/runtime/motion_history.c
+    ${app_dir}/runtime/chassis.c
+    ${app_dir}/control/chassis_kinematics.c
+    ${app_dir}/control/heading_control.c
+    ${app_dir}/perception/vision_geo.c
+    ${app_dir}/perception/vision_obs.c
+    ${app_dir}/protocol/vision_protocol.c)
+target_include_directories(mission_match_check PRIVATE ${stubs_dir} ${app_dir})
+target_compile_features(mission_match_check PRIVATE c_std_11)
+target_compile_definitions(mission_match_check PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(mission_match_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
+target_link_libraries(mission_match_check PRIVATE m)
+add_test(NAME mission_match_check COMMAND mission_match_check)

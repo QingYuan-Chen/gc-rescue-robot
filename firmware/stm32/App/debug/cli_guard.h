@@ -81,10 +81,19 @@ static inline bool cli_guard_allows_when_busy(const char *line)
     {
         return n == 2U && (strcmp(t1, "get") == 0 || strcmp(t1, "stop") == 0);
     }
-    if (strcmp(t0, "deliver") == 0 || strcmp(t0, "mission") == 0)
+    if (strcmp(t0, "deliver") == 0)
     {
         return n == 2U &&
                (strcmp(t1, "get") == 0 || strcmp(t1, "cfg") == 0 || strcmp(t1, "stop") == 0);
+    }
+    if (strcmp(t0, "mission") == 0)
+    {
+        if (n == 2U)
+        {
+            return strcmp(t1, "get") == 0 || strcmp(t1, "cfg") == 0 ||
+                   strcmp(t1, "stop") == 0 || strcmp(t1, "stat") == 0;
+        }
+        return n == 3U && strcmp(t1, "match") == 0 && strcmp(t2, "cfg") == 0;
     }
     if (strcmp(t0, "chassis") == 0)
     {

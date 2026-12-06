@@ -20,6 +20,8 @@ typedef struct
     float v_meas_mm_s;
     float omega_meas_dps;
     bool cruise_steady;
+    bool stall_detected;
+    uint32_t stall_duration_ms;
     bool base_yaw_valid;
     float base_yaw_rad;
     float base_yaw_last_corr_deg;
@@ -43,6 +45,8 @@ bool motion_history_compensate_bearing(uint32_t capture_ms, uint32_t now_ms,
                                        float bearing_cap_deg, float *out_bearing_now_deg);
 
 bool motion_history_is_cruise_steady(void);
+/* 查询当前行进堵转标志（仅在 STRAIGHT/VW 且 |v_cmd|>60 mm/s 持续受阻 >=350 ms 置位）。 */
+bool motion_history_is_stalled(void);
 /* 查询 capture_ms 曝光时刻（而非当前时刻）底盘是否处于静止或匀速稳态，供反俯仰门控使用。 */
 bool motion_history_was_steady_at(uint32_t capture_ms);
 void motion_history_set_base_yaw_anchor(float yaw_rad, uint32_t now_ms);

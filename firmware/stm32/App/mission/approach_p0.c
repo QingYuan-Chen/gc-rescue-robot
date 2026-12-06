@@ -31,6 +31,8 @@ typedef struct
     approach_p0_result_t pending_result;
     bool abort_requested;
     bool first_trip;
+    bool unlocked_mode;
+    mission_select_unlocked_opts_t unlocked_opts;
     bool turn_waiting_release;
     bool saw_moving_before_lock;
     uint32_t turn_release_ms;
@@ -48,6 +50,7 @@ static approach_p0_ctx_t ctx;
 static vision_snapshot_t work_snap;
 static vision_geo_primary_t work_primary;
 static mission_select_result_t work_first_sel;
+static mission_select_unlocked_result_t work_unlocked_sel;
 static vision_base_nav_t work_base_nav;
 static wheel_io_status_t work_wheel;
 static chassis_status_t work_chassis;
@@ -266,6 +269,23 @@ static void step_locking(uint32_t now_ms)
         cand_class_id = work_first_sel.target.class_id;
         cand_x_mm = work_first_sel.geo.x_mm;
         cand_y_mm = work_first_sel.geo.y_mm;
+        ctx.status.capture_mask = VISION_MASK_GREEN_ONLY;
+        ctx.status.pick_kind = MISSION_PICK_GREEN_SINGLE;
+    }
+    else if (ctx.unlocked_mode)
+    {
+        /* M6 解锁后模式复用两级效用选块（含基地禁区、蓝块闸门、橙块隔离与天然双收）。 */
+        if (!mission_select_unlocked_target(&work_snap, &servo, now_ms, ctx.status.team_is_red,
+                                            VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                            &ctx.unlocked_opts, &work_unlocked_sel))
+        {
+            return;
+        }
+        cand_class_id = work_unlocked_sel.locked_class_id;
+        cand_x_mm = work_unlocked_sel.geo.x_mm;
+        cand_y_mm = work_unlocked_sel.geo.y_mm;
+        ctx.status.capture_mask = work_unlocked_sel.capture_mask;
+        ctx.status.pick_kind = work_unlocked_sel.kind;
     }
     else
     {
@@ -278,6 +298,8 @@ static void step_locking(uint32_t now_ms)
         cand_class_id = work_primary.target.class_id;
         cand_x_mm = work_primary.geo.x_mm;
         cand_y_mm = work_primary.geo.y_mm;
+        ctx.status.capture_mask = ctx.status.class_mask;
+        ctx.status.pick_kind = MISSION_PICK_NONE;
     }
 
     /* 若连采期间目标类别或空间位置剧烈跳变，清空前序样本重新连采，避免不同物块混求中值。 */
@@ -512,7 +534,12 @@ static void step_driving(uint32_t now_ms)
     for (uint8_t i = 0U; i < count; i++)
     {
         const vision_target_t *tgt = &work_snap.detection.targets[i];
-        if (tgt->class_id != ctx.status.locked_class_id ||
+        const bool cls_match =
+            ctx.unlocked_mode && ctx.status.capture_mask != 0U
+                ? (tgt->class_id <= VISION_CLASS_BLACK_PYRAMID &&
+                   ((uint8_t)(1U << tgt->class_id) & ctx.status.capture_mask) != 0U)
+                : (tgt->class_id == ctx.status.locked_class_id);
+        if (!cls_match ||
             tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
         {
             continue;
@@ -587,6 +614,7 @@ void approach_p0_init(void)
 }
 
 static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, bool first_trip,
+                           bool unlocked_mode, const mission_select_unlocked_opts_t *unlocked_opts,
                            uint32_t now_ms)
 {
     /* 安全硬约束：强制屏蔽蓝块，并拒绝非法掩码或超限速度。 */
@@ -622,9 +650,16 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
     }
     memset(&ctx, 0, sizeof(ctx));
     ctx.first_trip = first_trip;
+    ctx.unlocked_mode = unlocked_mode;
+    if (unlocked_mode && unlocked_opts != NULL)
+    {
+        ctx.unlocked_opts = *unlocked_opts;
+    }
+    ctx.unlocked_opts.class_mask = class_mask;
     ctx.status.state = APPROACH_P0_LOCKING;
     ctx.status.result = APPROACH_P0_RES_NONE;
     ctx.status.class_mask = class_mask;
+    ctx.status.capture_mask = class_mask;
     ctx.status.team_is_red = team_is_red;
     ctx.status.cruise_v_mm_s = v_mm_s;
     ctx.status.state_enter_ms = now_ms;
@@ -643,12 +678,21 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
 
 bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms)
 {
-    return start_internal(class_mask, v_mm_s, team_is_red, false, now_ms);
+    return start_internal(class_mask, v_mm_s, team_is_red, false, false, NULL, now_ms);
 }
 
 bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms)
 {
-    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, now_ms);
+    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, false, NULL, now_ms);
+}
+
+bool approach_p0_start_unlocked(const mission_select_unlocked_opts_t *opts, float v_mm_s,
+                                bool team_is_red, uint32_t now_ms)
+{
+    const uint8_t mask = (opts != NULL && opts->class_mask != 0U)
+                             ? (uint8_t)(opts->class_mask & VISION_MASK_SAFE_OBJECTS)
+                             : VISION_MASK_SAFE_OBJECTS;
+    return start_internal(mask, v_mm_s, team_is_red, false, true, opts, now_ms);
 }
 
 void approach_p0_abort(void)

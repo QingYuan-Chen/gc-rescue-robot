@@ -17,6 +17,7 @@
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
+#include "mission/mission_match.h"
 #include "mission/mission_opening.h"
 #include "robot_app.h"
 #include "runtime/heading.h"
@@ -55,9 +56,9 @@ static uint32_t clamp_age_ms(uint32_t now_ms, uint32_t ts_ms)
 
 static bool any_mission_active(void)
 {
-    return mission_opening_is_active() || approach_p0_is_active() || capture_p1_is_active() ||
-           mission_deliver_is_active() || capture_commands_auto_active() ||
-           deliver_commands_auto_active();
+    return mission_match_is_active() || mission_opening_is_active() || approach_p0_is_active() ||
+           capture_p1_is_active() || mission_deliver_is_active() ||
+           capture_commands_auto_active() || deliver_commands_auto_active();
 }
 
 static bool cli_is_busy_or_armed(void)
@@ -384,7 +385,7 @@ static void execute_line(char *line)
                    "vision get/base/stream/stat/cfg | motion get\r\n");
         write_text("OK help[4/4]: approach start/stop/get | capture start/auto/stop/get | "
                    "deliver start/push/auto/stop/get/cfg/set/anchor | "
-                   "mission first [auto|s1..s4] [nobump] | mission corner/stop/get/cfg/set\r\n");
+                   "mission run/first/stat/corner/stop/get/cfg/set/match\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {

@@ -69,6 +69,10 @@ void mission_opening_get_config(mission_opening_config_t *out);
 bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool skip_bumps,
                            uint32_t now_ms);
 
+/* M6 首趟换位续跑入口：跳过过减速带并保留当前已锁存的 yaw_own_base 锚点。 */
+bool mission_opening_start_preserve_anchor(bool team_is_red, robot_start_corner_t corner,
+                                           uint32_t now_ms);
+
 /* 立即中止 M5 开局任务并级联急停当前活跃的 M2/M3/M4 子状态机。 */
 void mission_opening_abort(void);
 

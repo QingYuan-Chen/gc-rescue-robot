@@ -1,6 +1,7 @@
 #include "motion_history.h"
 
 #include "config/chassis_config.h"
+#include "config/mission_config.h"
 #include "config/vision_calib_config.h"
 #include "config/vision_config.h"
 #include "config/wheel_config.h"
@@ -46,6 +47,10 @@ static double prev_heading_yaw_rad;
 static bool prev_heading_valid;
 static float prev_v_cmd_mm_s;
 static uint32_t last_v_step_ms;
+static bool stall_monitoring;
+static uint32_t stall_drive_start_ms;
+static bool stall_low_active;
+static uint32_t stall_low_start_ms;
 static motion_history_status_t status;
 
 static float wrap_pi_f(float rad)
@@ -136,6 +141,10 @@ void motion_history_init(void)
     prev_heading_valid = false;
     prev_v_cmd_mm_s = 0.0f;
     last_v_step_ms = 0U;
+    stall_monitoring = false;
+    stall_drive_start_ms = 0U;
+    stall_low_active = false;
+    stall_low_start_ms = 0U;
     status = (motion_history_status_t){0};
     taskEXIT_CRITICAL();
 }
@@ -265,6 +274,47 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
     status.v_meas_mm_s = v_meas;
     status.omega_meas_dps = omega_dps;
     status.cruise_steady = steady_cruise;
+
+    /* 行进堵转监测：仅在 STRAIGHT/VW 且命令速度 > 60 mm/s 时监测，排除 CHASSIS_PUSH 与原地转向。 */
+    const bool check_stall = (chassis != NULL) &&
+                             (chassis->mode == CHASSIS_STRAIGHT || chassis->mode == CHASSIS_VW) &&
+                             (fabsf(chassis->v_mm_s) > MISSION_STALL_MIN_CMD_V_MM_S);
+    if (!check_stall)
+    {
+        stall_monitoring = false;
+        stall_low_active = false;
+        status.stall_detected = false;
+        status.stall_duration_ms = 0U;
+    }
+    else if (!stall_monitoring)
+    {
+        stall_monitoring = true;
+        stall_drive_start_ms = hal_ms;
+        stall_low_active = false;
+        status.stall_detected = false;
+        status.stall_duration_ms = 0U;
+    }
+    else if ((uint32_t)(hal_ms - stall_drive_start_ms) >= MISSION_STALL_STARTUP_GRACE_MS)
+    {
+        const float abs_cmd = fabsf(chassis->v_mm_s);
+        const float same_dir_v = (chassis->v_mm_s >= 0.0f) ? v_meas : -v_meas;
+        if (same_dir_v < MISSION_STALL_RATIO * abs_cmd)
+        {
+            if (!stall_low_active)
+            {
+                stall_low_active = true;
+                stall_low_start_ms = hal_ms;
+            }
+            status.stall_duration_ms = (uint32_t)(hal_ms - stall_low_start_ms);
+            status.stall_detected = (status.stall_duration_ms >= MISSION_STALL_TIME_MS);
+        }
+        else
+        {
+            stall_low_active = false;
+            status.stall_duration_ms = 0U;
+            status.stall_detected = false;
+        }
+    }
     taskEXIT_CRITICAL();
 }
 
@@ -430,4 +480,12 @@ void motion_history_get_status(motion_history_status_t *out)
     taskENTER_CRITICAL();
     *out = status;
     taskEXIT_CRITICAL();
+}
+
+bool motion_history_is_stalled(void)
+{
+    taskENTER_CRITICAL();
+    const bool stalled = status.stall_detected;
+    taskEXIT_CRITICAL();
+    return stalled;
 }

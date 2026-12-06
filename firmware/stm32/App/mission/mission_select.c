@@ -416,3 +416,414 @@ bool mission_select_has_forward_cluster(const vision_snapshot_t *snap, const ser
     }
     return found;
 }
+
+static bool is_supply_class(uint8_t class_id)
+{
+    return class_id == VISION_CLASS_GREEN_CUBE || class_id == VISION_CLASS_BLACK_PYRAMID;
+}
+
+static uint8_t class_to_mask(uint8_t class_id)
+{
+    if (class_id > VISION_CLASS_BLACK_PYRAMID)
+    {
+        return 0U;
+    }
+    return (uint8_t)(1U << class_id);
+}
+
+static float retry_weight(uint8_t fails)
+{
+    if (fails == 0U) { return 1.0f; }
+    if (fails == 1U) { return 0.8f; }
+    if (fails == 2U) { return 0.6f; }
+    return 0.4f;
+}
+
+static float estimate_trip_s(float range_mm, float bearing_deg)
+{
+    return (fabsf(bearing_deg) / 200.0f) + (range_mm / 500.0f) + MISSION_UNLOCKED_BASE_TRIP_S;
+}
+
+bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                    uint32_t now_ms, bool team_is_red,
+                                    uint16_t min_score_permille,
+                                    const mission_select_unlocked_opts_t *opts,
+                                    mission_select_unlocked_result_t *out)
+{
+    if (out == NULL)
+    {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->pair_index = 0xFFU;
+    out->reason = MISSION_SELECT_ERR_NO_LINK;
+
+    if (servo == NULL || servo->gimbal_pose == SERVO_GIMBAL_OFF)
+    {
+        return false;
+    }
+    if (vision_geo_is_settling(servo, now_ms))
+    {
+        out->reason = MISSION_SELECT_ERR_SETTLING;
+        return false;
+    }
+    if (snap == NULL || snap->link_state != VISION_LINK_OK_TARGETS ||
+        snap->detection.target_count == 0U ||
+        snap->detection.img_w != VISION_CALIB_IMG_W ||
+        snap->detection.img_h != VISION_CALIB_IMG_H)
+    {
+        return false;
+    }
+
+    uint8_t allow_mask = VISION_MASK_SAFE_OBJECTS;
+    if (opts != NULL && opts->class_mask != 0U)
+    {
+        allow_mask = (uint8_t)(opts->class_mask & VISION_MASK_SAFE_OBJECTS);
+    }
+    if (allow_mask == 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_NO_CANDIDATE;
+        return false;
+    }
+
+    float p_black = MISSION_UNLOCKED_P_DELIVER_BLACK;
+    if (opts != NULL && isfinite(opts->p_deliver_black) &&
+        opts->p_deliver_black >= 0.2f && opts->p_deliver_black <= 1.0f)
+    {
+        p_black = opts->p_deliver_black;
+    }
+    const float max_trip_s =
+        (opts != NULL && isfinite(opts->max_est_trip_s) && opts->max_est_trip_s > 0.0f)
+            ? opts->max_est_trip_s
+            : 0.0f;
+
+    const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
+                              ? snap->detection.target_count
+                              : (uint8_t)VISION_MAX_TARGETS;
+
+    base_box_rect_t own_rect;
+    base_box_rect_t opp_rect;
+    find_base_rects(snap, count, team_is_red, min_score_permille, &own_rect, &opp_rect);
+
+    bool obj_ok[VISION_MAX_TARGETS];
+    float obj_x[VISION_MAX_TARGETS];
+    float obj_y[VISION_MAX_TARGETS];
+    float obj_lx[VISION_MAX_TARGETS];
+    float obj_ly[VISION_MAX_TARGETS];
+    float obj_rx[VISION_MAX_TARGETS];
+    float obj_ry[VISION_MAX_TARGETS];
+    bool cand_ok[VISION_MAX_TARGETS];
+    vision_geo_point_t cand_pt[VISION_MAX_TARGETS];
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        obj_ok[i] = false;
+        cand_ok[i] = false;
+        obj_x[i] = obj_y[i] = obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (!is_object_class(t->class_id) || t->score_permille < min_score_permille ||
+            t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        vision_geo_point_t pt;
+        if (project_bottom_raw(snap, servo, t, &pt))
+        {
+            obj_ok[i] = true;
+            obj_x[i] = pt.x_mm;
+            obj_y[i] = pt.y_mm;
+            project_bottom_span(snap, servo, t, &pt, &obj_lx[i], &obj_ly[i], &obj_rx[i],
+                                &obj_ry[i]);
+        }
+
+        if ((allow_mask & class_to_mask(t->class_id)) == 0U)
+        {
+            continue;
+        }
+        out->total_candidates++;
+
+        vision_geo_point_t gpt;
+        const vision_geo_status_t st = vision_geo_project_target(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &gpt);
+        if (!vision_geo_is_valid(st) || gpt.x_mm <= 0.0f || gpt.x_mm > MISSION_UNLOCKED_MAX_X_MM)
+        {
+            continue;
+        }
+        const int32_t cx = (int32_t)t->cx;
+        const int32_t bot = (int32_t)t->cy + (int32_t)(t->h / 2U);
+        if (point_in_rect(cx, bot, &own_rect) || point_in_rect(cx, bot, &opp_rect))
+        {
+            out->rejected_base_zone++;
+            continue;
+        }
+        cand_ok[i] = true;
+        cand_pt[i] = gpt;
+    }
+
+    const float blue_r2 = MISSION_UNLOCKED_BLUE_RADIUS_MM * MISSION_UNLOCKED_BLUE_RADIUS_MM;
+    const float orange_iso_r2 =
+        MISSION_UNLOCKED_ORANGE_ISO_RADIUS_MM * MISSION_UNLOCKED_ORANGE_ISO_RADIUS_MM;
+
+    /* 1. 评估全部合法单块候选。 */
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        if (!cand_ok[i])
+        {
+            continue;
+        }
+        const vision_target_t *cand = &snap->detection.targets[i];
+        const vision_geo_point_t *pt = &cand_pt[i];
+        bool blue_blocked = false;
+        bool orange_blocked = false;
+
+        for (uint8_t j = 0U; j < count; j++)
+        {
+            if (j == i || !obj_ok[j])
+            {
+                continue;
+            }
+            const vision_target_t *other = &snap->detection.targets[j];
+            const float d2 = point_to_segment_dist_sq(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
+                                                      obj_rx[j], obj_ry[j]);
+            if (other->class_id == VISION_CLASS_BLUE_CUBE)
+            {
+                if (d2 < blue_r2 ||
+                    point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_x[j], obj_y[j],
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                    point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                    point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_rx[j], obj_ry[j],
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM))
+                {
+                    blue_blocked = true;
+                    break;
+                }
+            }
+            else if (cand->class_id == VISION_CLASS_ORANGE_CUBE && d2 < orange_iso_r2)
+            {
+                orange_blocked = true;
+            }
+        }
+
+        if (blue_blocked)
+        {
+            out->rejected_blue++;
+            continue;
+        }
+        if (orange_blocked)
+        {
+            out->rejected_orange_iso++;
+            continue;
+        }
+
+        const float t_est = estimate_trip_s(pt->range_mm, pt->bearing_deg);
+        if (max_trip_s > 0.0f && t_est > max_trip_s)
+        {
+            out->rejected_time++;
+            continue;
+        }
+
+        mission_pick_kind_t kind = MISSION_PICK_GREEN_SINGLE;
+        float v_eff = 5.0f;
+        uint8_t cap_mask = (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY);
+        if (cand->class_id == VISION_CLASS_ORANGE_CUBE)
+        {
+            kind = MISSION_PICK_ORANGE_SINGLE;
+            v_eff = 15.0f;
+            cap_mask = VISION_MASK_ORANGE_ONLY;
+        }
+        else if (cand->class_id == VISION_CLASS_BLACK_PYRAMID)
+        {
+            kind = MISSION_PICK_BLACK_SINGLE;
+            v_eff = 10.0f * p_black;
+        }
+
+        const uint8_t fails = (opts != NULL) ? opts->class_fail_count[cand->class_id] : 0U;
+        const float util = (v_eff / t_est) * retry_weight(fails);
+        if (!out->has_target || util > out->utility)
+        {
+            out->has_target = true;
+            out->kind = kind;
+            out->target_index = i;
+            out->pair_index = 0xFFU;
+            out->locked_class_id = cand->class_id;
+            out->capture_mask = cap_mask;
+            out->geo = *pt;
+            out->v_eff = v_eff;
+            out->t_est_s = t_est;
+            out->utility = util;
+        }
+    }
+
+    /* 2. 枚举天然双物资候选（中心距 <= 65 mm，且周边 120 mm 无蓝/橙块、中点走廊无蓝块）。 */
+    const float pair_max_d2 = MISSION_UNLOCKED_PAIR_MAX_DIST_MM * MISSION_UNLOCKED_PAIR_MAX_DIST_MM;
+    const float pair_haz_r2 =
+        MISSION_UNLOCKED_PAIR_HAZARD_RADIUS_MM * MISSION_UNLOCKED_PAIR_HAZARD_RADIUS_MM;
+    const float rad_to_deg = 180.0f / 3.14159265358979323846f;
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        if (!cand_ok[i] || !is_supply_class(snap->detection.targets[i].class_id))
+        {
+            continue;
+        }
+        for (uint8_t j = (uint8_t)(i + 1U); j < count; j++)
+        {
+            if (!cand_ok[j] || !is_supply_class(snap->detection.targets[j].class_id))
+            {
+                continue;
+            }
+            const float dx = cand_pt[i].x_mm - cand_pt[j].x_mm;
+            const float dy = cand_pt[i].y_mm - cand_pt[j].y_mm;
+            if (dx * dx + dy * dy > pair_max_d2)
+            {
+                continue;
+            }
+
+            const float mx = 0.5f * (cand_pt[i].x_mm + cand_pt[j].x_mm);
+            const float my = 0.5f * (cand_pt[i].y_mm + cand_pt[j].y_mm);
+            bool hazard = false;
+            for (uint8_t k = 0U; k < count; k++)
+            {
+                if (k == i || k == j || !obj_ok[k])
+                {
+                    continue;
+                }
+                const uint8_t cls_k = snap->detection.targets[k].class_id;
+                if (cls_k != VISION_CLASS_BLUE_CUBE && cls_k != VISION_CLASS_ORANGE_CUBE)
+                {
+                    continue;
+                }
+                const float d2_i = point_to_segment_dist_sq(cand_pt[i].x_mm, cand_pt[i].y_mm,
+                                                            obj_lx[k], obj_ly[k], obj_rx[k],
+                                                            obj_ry[k]);
+                const float d2_j = point_to_segment_dist_sq(cand_pt[j].x_mm, cand_pt[j].y_mm,
+                                                            obj_lx[k], obj_ly[k], obj_rx[k],
+                                                            obj_ry[k]);
+                if (d2_i < pair_haz_r2 || d2_j < pair_haz_r2)
+                {
+                    hazard = true;
+                    break;
+                }
+                if (cls_k == VISION_CLASS_BLUE_CUBE &&
+                    (point_in_approach_corridor(mx, my, obj_x[k], obj_y[k],
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                     point_in_approach_corridor(mx, my, obj_lx[k], obj_ly[k],
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                     point_in_approach_corridor(mx, my, obj_rx[k], obj_ry[k],
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM)))
+                {
+                    hazard = true;
+                    break;
+                }
+            }
+            if (hazard)
+            {
+                continue;
+            }
+
+            const float range_mm = hypotf(mx, my);
+            const float bearing_deg = atan2f(my, mx) * rad_to_deg;
+            const float t_est = estimate_trip_s(range_mm, bearing_deg);
+            if (max_trip_s > 0.0f && t_est > max_trip_s)
+            {
+                continue;
+            }
+
+            const uint8_t ci = snap->detection.targets[i].class_id;
+            const uint8_t cj = snap->detection.targets[j].class_id;
+            mission_pick_kind_t kind = MISSION_PICK_GREEN_GREEN;
+            float v_eff = 10.0f;
+            uint8_t lock_cls = VISION_CLASS_GREEN_CUBE;
+            float w_retry = retry_weight((opts != NULL) ? opts->class_fail_count[VISION_CLASS_GREEN_CUBE] : 0U);
+
+            if (ci == VISION_CLASS_BLACK_PYRAMID && cj == VISION_CLASS_BLACK_PYRAMID)
+            {
+                kind = MISSION_PICK_BLACK_BLACK;
+                v_eff = 20.0f * p_black;
+                lock_cls = VISION_CLASS_BLACK_PYRAMID;
+                w_retry = retry_weight((opts != NULL) ? opts->class_fail_count[VISION_CLASS_BLACK_PYRAMID] : 0U);
+            }
+            else if (ci != cj)
+            {
+                kind = MISSION_PICK_GREEN_BLACK;
+                v_eff = 15.0f * MISSION_UNLOCKED_P_DELIVER_GB;
+                lock_cls = VISION_CLASS_BLACK_PYRAMID;
+                const float wg = retry_weight((opts != NULL) ? opts->class_fail_count[VISION_CLASS_GREEN_CUBE] : 0U);
+                const float wk = retry_weight((opts != NULL) ? opts->class_fail_count[VISION_CLASS_BLACK_PYRAMID] : 0U);
+                w_retry = (wg < wk) ? wg : wk;
+            }
+
+            const float util = (v_eff / t_est) * w_retry;
+            if (!out->has_target || util > out->utility)
+            {
+                out->has_target = true;
+                out->kind = kind;
+                out->target_index = i;
+                out->pair_index = j;
+                out->locked_class_id = lock_cls;
+                out->capture_mask = (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY);
+                out->geo = (vision_geo_point_t){
+                    .status = (mx <= 800.0f) ? VISION_GEO_OK_FINE : VISION_GEO_OK_COARSE,
+                    .x_mm = mx,
+                    .y_mm = my,
+                    .range_mm = range_mm,
+                    .bearing_deg = bearing_deg,
+                    .ground_width_mm = 0.0f
+                };
+                out->v_eff = v_eff;
+                out->t_est_s = t_est;
+                out->utility = util;
+            }
+        }
+    }
+
+    if (out->has_target)
+    {
+        out->reason = MISSION_SELECT_OK;
+        return true;
+    }
+    if (out->rejected_time > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_TIME;
+    }
+    else if (out->rejected_blue > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_BLUE;
+    }
+    else if (out->rejected_orange_iso > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_ISOLATION;
+    }
+    else if (out->rejected_base_zone > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_BASE_ZONE;
+    }
+    else
+    {
+        out->reason = MISSION_SELECT_ERR_NO_CANDIDATE;
+    }
+    return false;
+}
+
+const char *mission_pick_kind_name(mission_pick_kind_t kind)
+{
+    switch (kind)
+    {
+    case MISSION_PICK_GREEN_SINGLE:
+        return "G1";
+    case MISSION_PICK_BLACK_SINGLE:
+        return "K1";
+    case MISSION_PICK_ORANGE_SINGLE:
+        return "O1";
+    case MISSION_PICK_GREEN_GREEN:
+        return "G2";
+    case MISSION_PICK_GREEN_BLACK:
+        return "GK";
+    case MISSION_PICK_BLACK_BLACK:
+        return "K2";
+    case MISSION_PICK_NONE:
+    default:
+        return "NONE";
+    }
+}

@@ -1,6 +1,8 @@
 #ifndef ROBOT_APPROACH_P0_H
 #define ROBOT_APPROACH_P0_H
 
+#include "mission/mission_select.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -31,6 +33,8 @@ typedef struct
     approach_p0_result_t result;
     uint8_t class_mask;
     uint8_t locked_class_id;
+    uint8_t capture_mask;
+    mission_pick_kind_t pick_kind;
     bool team_is_red;
     float cruise_v_mm_s;
     uint8_t lock_samples;
@@ -52,6 +56,10 @@ bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint3
 
 /* 启动首趟严格模式 P0 直冲：锁点期强制复用 mission_select_first_trip_green() 隔离/禁区/蓝块过滤。 */
 bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms);
+
+/* 启动 M6 解锁后效用模式 P0 直冲：锁点期复用 mission_select_unlocked_target() 保持与扫描一致的过滤与优先级。 */
+bool approach_p0_start_unlocked(const mission_select_unlocked_opts_t *opts, float v_mm_s,
+                                bool team_is_red, uint32_t now_ms);
 
 /* 立即中止当前逼近任务，运动中触发双高主动电制动急停。 */
 void approach_p0_abort(void);

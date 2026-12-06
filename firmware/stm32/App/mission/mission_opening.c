@@ -366,8 +366,8 @@ void mission_opening_get_config(mission_opening_config_t *out)
     taskEXIT_CRITICAL();
 }
 
-bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool skip_bumps,
-                           uint32_t now_ms)
+static bool start_internal(bool team_is_red, robot_start_corner_t corner, bool skip_bumps,
+                           bool preserve_anchor, uint32_t now_ms)
 {
     if ((unsigned)corner > (unsigned)ROBOT_CORNER_S4)
     {
@@ -424,21 +424,24 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
         }
     }
 
-    /* 发车确认生效瞬间锁存标准地图 S1~S4 先验锚点（严禁上电锁存）；AUTO 模式清旧锚走冷启动视觉建锚。 */
-    float offset_deg = 0.0f;
-    const robot_mode_t mode = team_is_red ? ROBOT_MODE_RED : ROBOT_MODE_BLUE;
-    if (mode_ui_corner_anchor_offset_deg(mode, corner, &offset_deg))
+    if (!preserve_anchor)
     {
-        const float anchor_rad = mission_wrap_pi(heading.yaw_rad + offset_deg * MISSION_DEG_TO_RAD);
-        motion_history_set_base_yaw_anchor(anchor_rad, now_ms);
-        taskENTER_CRITICAL();
-        opening_ctx.status.anchor_locked_at_launch = true;
-        opening_ctx.status.launch_anchor_deg = anchor_rad * MISSION_RAD_TO_DEG;
-        taskEXIT_CRITICAL();
-    }
-    else
-    {
-        motion_history_clear_base_yaw_anchor();
+        /* 发车确认生效瞬间锁存标准地图 S1~S4 先验锚点（严禁上电锁存）；AUTO 模式清旧锚走冷启动视觉建锚。 */
+        float offset_deg = 0.0f;
+        const robot_mode_t mode = team_is_red ? ROBOT_MODE_RED : ROBOT_MODE_BLUE;
+        if (mode_ui_corner_anchor_offset_deg(mode, corner, &offset_deg))
+        {
+            const float anchor_rad = mission_wrap_pi(heading.yaw_rad + offset_deg * MISSION_DEG_TO_RAD);
+            motion_history_set_base_yaw_anchor(anchor_rad, now_ms);
+            taskENTER_CRITICAL();
+            opening_ctx.status.anchor_locked_at_launch = true;
+            opening_ctx.status.launch_anchor_deg = anchor_rad * MISSION_RAD_TO_DEG;
+            taskEXIT_CRITICAL();
+        }
+        else
+        {
+            motion_history_clear_base_yaw_anchor();
+        }
     }
 
     /* 并行切 P0 搜寻位并全程保持闭爪（仅在 M3 P1 抓取和 M4 基地释放时张爪）。 */
@@ -454,6 +457,18 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
         chassis_brake_stop();
     }
     return true;
+}
+
+bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool skip_bumps,
+                           uint32_t now_ms)
+{
+    return start_internal(team_is_red, corner, skip_bumps, false, now_ms);
+}
+
+bool mission_opening_start_preserve_anchor(bool team_is_red, robot_start_corner_t corner,
+                                           uint32_t now_ms)
+{
+    return start_internal(team_is_red, corner, true, true, now_ms);
 }
 
 void mission_opening_abort(void)

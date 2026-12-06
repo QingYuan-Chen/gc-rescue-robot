@@ -13,6 +13,7 @@
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
+#include "mission/mission_match.h"
 #include "mission/mission_opening.h"
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
@@ -95,19 +96,13 @@ static void toggle_debug_gimbal(void)
 
 static bool any_mission_active(void)
 {
-    return mission_opening_is_active() || approach_p0_is_active() || capture_p1_is_active() ||
-           mission_deliver_is_active() || capture_commands_auto_active() ||
-           deliver_commands_auto_active();
+    return mission_match_is_active() || mission_opening_is_active() || approach_p0_is_active() ||
+           capture_p1_is_active() || mission_deliver_is_active() ||
+           capture_commands_auto_active() || deliver_commands_auto_active();
 }
 
 static const char *active_mission_state_name(void)
 {
-    if (mission_opening_is_active())
-    {
-        mission_opening_status_t st;
-        mission_opening_get_status(&st);
-        return mission_opening_state_name(st.state);
-    }
     if (mission_deliver_is_active())
     {
         mission_deliver_status_t st;
@@ -126,6 +121,18 @@ static const char *active_mission_state_name(void)
         approach_p0_get_status(&st);
         return approach_p0_state_name(st.state);
     }
+    if (mission_opening_is_active())
+    {
+        mission_opening_status_t st;
+        mission_opening_get_status(&st);
+        return mission_opening_state_name(st.state);
+    }
+    if (mission_match_is_active())
+    {
+        mission_match_status_t st;
+        mission_match_get_status(&st);
+        return mission_match_state_name(st.state);
+    }
     return "IDLE";
 }
 
@@ -143,6 +150,7 @@ void robot_app_run(void)
     capture_p1_init();
     mission_deliver_init();
     mission_opening_init();
+    mission_match_init();
     capture_commands_init();
     deliver_commands_init();
     servo_init();
@@ -198,7 +206,8 @@ void robot_app_run(void)
         {
             const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
             const robot_start_corner_t corner = mode_ui_get_corner();
-            if (any_mission_active() || !mission_opening_start(team_is_red, corner, false, hal_ms))
+            if (any_mission_active() ||
+                !mission_match_start(team_is_red, corner, false, false, 0U, hal_ms))
             {
                 mode_ui_set_running(false);
             }
@@ -207,6 +216,7 @@ void robot_app_run(void)
         {
             capture_commands_abort();
             deliver_commands_abort();
+            mission_match_abort();
             mission_opening_abort();
             approach_p0_abort();
             capture_p1_abort();
@@ -222,6 +232,7 @@ void robot_app_run(void)
         capture_p1_step(hal_ms);
         mission_deliver_step(hal_ms);
         mission_opening_step(hal_ms);
+        mission_match_step(hal_ms);
         capture_commands_step(hal_ms);
         deliver_commands_step(hal_ms);
         chassis_step(tick);
@@ -241,12 +252,19 @@ void robot_app_run(void)
         const bool anc_ok = motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL);
         mission_opening_status_t open_st;
         mission_opening_get_status(&open_st);
+        mission_match_status_t match_st;
+        mission_match_get_status(&match_st);
+        const bool match_active = (match_st.state != MATCH_IDLE);
         ui_run_info = (mode_ui_run_info_t){
             .imu_valid = heading_snap.valid,
             .vision_ok = vis_ok,
             .anchor_valid = anc_ok,
-            .unlocked = open_st.unlocked,
+            .unlocked = match_active ? match_st.unlocked : open_st.unlocked,
+            .match_active = match_active,
             .retries = open_st.retries,
+            .trips = match_st.trips_done,
+            .remaining_s = (uint16_t)((match_st.remaining_ms + 999U) / 1000U),
+            .est_score = match_st.est_score,
             .anchor_deg = anc_rad * ROBOT_APP_RAD_TO_DEG,
             .yaw_deg = heading_snap.yaw_rad * ROBOT_APP_RAD_TO_DEG,
             .state_name = active_mission_state_name()

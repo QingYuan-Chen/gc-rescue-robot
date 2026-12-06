@@ -267,12 +267,69 @@ static void test_cruise_steady_and_base_anchor(void)
     assert(!motion_history_get_base_yaw_anchor(&yaw, &corr, &upd));
 }
 
+static void test_stall_detection(void)
+{
+    motion_history_init();
+    const double cpm = counts_per_mm();
+
+    wheel_io_status_t wheel;
+    heading_status_t heading;
+    chassis_status_t chassis;
+    memset(&wheel, 0, sizeof(wheel));
+    memset(&heading, 0, sizeof(heading));
+    memset(&chassis, 0, sizeof(chassis));
+    heading.valid = true;
+    heading.fresh = true;
+
+    /* 1. STRAIGHT 起步宽限 250 ms 内即使轮速为 0 也不得误报堵转。 */
+    chassis.mode = CHASSIS_STRAIGHT;
+    chassis.v_mm_s = 400.0f;
+    for (uint32_t i = 0U; i <= 25U; i++)
+    {
+        motion_history_step(1000U + i * 10U, &wheel, &heading, &chassis);
+        assert(!motion_history_is_stalled());
+    }
+
+    /* 2. 宽限期后持续受阻（v_meas=0 < 0.25*400）满 350 ms -> 触发堵转。 */
+    for (uint32_t i = 26U; i < 60U; i++)
+    {
+        motion_history_step(1000U + i * 10U, &wheel, &heading, &chassis);
+        assert(!motion_history_is_stalled());
+    }
+    motion_history_step(1600U, &wheel, &heading, &chassis);
+    assert(motion_history_is_stalled());
+
+    /* 3. 轮速恢复正常（350 mm/s）-> 堵转立即清零。 */
+    const double step_cnt = (350.0 * 0.01) * cpm;
+    wheel.encoder.total_left = (int64_t)llround(step_cnt);
+    wheel.encoder.total_right = (int64_t)llround(step_cnt);
+    motion_history_step(1610U, &wheel, &heading, &chassis);
+    assert(!motion_history_is_stalled());
+
+    /* 4. CHASSIS_PUSH 冲推与 CHASSIS_TURN 原地转向绝不触发行进堵转。 */
+    chassis.mode = CHASSIS_PUSH;
+    chassis.v_mm_s = 430.0f;
+    for (uint32_t i = 1U; i <= 80U; i++)
+    {
+        motion_history_step(2000U + i * 10U, &wheel, &heading, &chassis);
+        assert(!motion_history_is_stalled());
+    }
+    chassis.mode = CHASSIS_TURN;
+    chassis.v_mm_s = 0.0f;
+    for (uint32_t i = 1U; i <= 80U; i++)
+    {
+        motion_history_step(3000U + i * 10U, &wheel, &heading, &chassis);
+        assert(!motion_history_is_stalled());
+    }
+}
+
 int main(void)
 {
     test_wire_delay_estimation();
     test_straight_rotation_compound_and_wrap();
     test_cruise_steady_and_base_anchor();
+    test_stall_detection();
     assert(critical == 0U);
-    puts("PASS: motion_history (ring wrap, wire delay, point/bearing comp, cruise_steady, base_yaw)");
+    puts("PASS: motion_history (ring wrap, wire delay, point/bearing comp, cruise_steady, base_yaw, stall)");
     return 0;
 }

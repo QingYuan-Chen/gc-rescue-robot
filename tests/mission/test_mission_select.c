@@ -217,7 +217,80 @@ int main(void)
         assert(res.reason == MISSION_SELECT_ERR_REJECTED_ISOLATION);
     }
 
+    /* 9. M6 解锁后效用优先级：同距单橙(15) > 天然双绿(10) > 单黑锥(8) > 单绿(5)。 */
+    {
+        mission_select_unlocked_result_t ures;
+        vision_target_t tgts[4] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -150.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, 150.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 620.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 900.0f, 260.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 4U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE &&
+               ures.capture_mask == VISION_MASK_ORANGE_ONLY);
+
+        /* 天然双绿（中心距 55 mm <= 65 mm）效用 10.0 必须高于同距单黑锥 8.0。 */
+        vision_target_t pair_tgts[3] = {
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, -160.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 80.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 135.0f, 40.0f)
+        };
+        snap = make_snap(pair_tgts, 3U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_GREEN && ures.pair_index != 0xFFU &&
+               ures.capture_mask == (VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY));
+    }
+
+    /* 10. M6 橙块 90 mm 伴生硬淘汰与蓝块 120 mm/走廊拦截。 */
+    {
+        mission_select_unlocked_result_t ures;
+        vision_target_t tgts[3] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 580.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 580.0f, 70.0f, 40.0f), /* 伴生距 70 < 90 mm */
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 700.0f, -180.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 3U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_BLACK_SINGLE && ures.rejected_orange_iso == 1U);
+    }
+
+    /* 11. M6 失败阶梯降权（1.0->0.8->0.6->0.4）与 Endgame 残局最大耗时淘汰。 */
+    {
+        mission_select_unlocked_result_t ures;
+        mission_select_unlocked_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+        opts.p_deliver_black = 0.80f;
+        /* 橙块连续失败 3 次（W=0.4，等效 6.0）后应让位于未失败的单黑锥（8.0）。 */
+        opts.class_fail_count[VISION_CLASS_ORANGE_CUBE] = 3U;
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, 120.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.kind == MISSION_PICK_BLACK_SINGLE);
+
+        /* 残局剩余时间仅够收近处绿块（T_est ~ 9.7 s），淘汰远处橙块（T_est ~ 11.0 s）。 */
+        memset(&opts, 0, sizeof(opts));
+        opts.max_est_trip_s = 10.2f;
+        vision_target_t end_tgts[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 980.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 350.0f, 0.0f, 40.0f)
+        };
+        snap = make_snap(end_tgts, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE && ures.rejected_time == 1U);
+    }
+
     assert(critical == 0U);
-    puts("PASS: mission_select (first-trip isolated green, merged/iso/blue/corridor/base guards, cluster sentinel)");
+    puts("PASS: mission_select (first-trip + M6 unlocked utility/pair/retry-weight/endgame)");
     return 0;
 }

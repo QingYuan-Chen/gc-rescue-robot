@@ -353,6 +353,22 @@ int main(void)
     assert(strcmp(line, "ANC:+135 Y:+2d") == 0);
     mode_ui_get_line(3U, line, sizeof(line));
     assert(strcmp(line, "ANY KEY -> E-STOP") == 0);
+
+    /* M6 整场运行态：显示倒计时、解锁标志、完成趟数与预估总分。 */
+    rinfo.match_active = true;
+    rinfo.unlocked = true;
+    rinfo.trips = 3U;
+    rinfo.remaining_s = 142U;
+    rinfo.est_score = 30U;
+    rinfo.state_name = "APPROACH";
+    mode_ui_update_run_info(&rinfo);
+    tick_ms += 100U;
+    mode_ui_render_step(tick_ms);
+    mode_ui_get_line(0U, line, sizeof(line));
+    assert(strcmp(line, "RUN 142s U:1 T:3") == 0);
+    mode_ui_get_line(1U, line, sizeof(line));
+    assert(strcmp(line, "APPROACH S:30") == 0);
+
     tick_ms += 20U;
     step_keys_and_render(false, false, true, &evt);
     tick_ms += 30U;

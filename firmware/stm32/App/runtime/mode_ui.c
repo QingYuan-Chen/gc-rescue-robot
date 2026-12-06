@@ -195,12 +195,25 @@ static void format_running_screen(robot_mode_t mode, robot_start_corner_t corner
                                   const mode_ui_run_info_t *info,
                                   char out_lines[MODE_UI_LINE_COUNT][MODE_UI_LINE_CAPACITY])
 {
-    const unsigned retries = (info->retries > 9U) ? 9U : (unsigned)info->retries;
-    snprintf(out_lines[0], MODE_UI_LINE_CAPACITY, "RUN %s %s U:%u R:%u",
-             (mode == ROBOT_MODE_RED) ? "RED" : "BLU", mode_ui_corner_name(corner),
-             info->unlocked ? 1U : 0U, retries);
-    snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "ST:%.15s",
-             (info->state_name != NULL) ? info->state_name : "ACTIVE");
+    if (info->match_active)
+    {
+        const unsigned rem_s = (info->remaining_s > 999U) ? 999U : (unsigned)info->remaining_s;
+        const unsigned trips = (info->trips > 99U) ? 99U : (unsigned)info->trips;
+        const unsigned score = (info->est_score > 999U) ? 999U : (unsigned)info->est_score;
+        snprintf(out_lines[0], MODE_UI_LINE_CAPACITY, "RUN %3us U:%u T:%u",
+                 rem_s, info->unlocked ? 1U : 0U, trips);
+        snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "%.11s S:%u",
+                 (info->state_name != NULL) ? info->state_name : "ACTIVE", score);
+    }
+    else
+    {
+        const unsigned retries = (info->retries > 9U) ? 9U : (unsigned)info->retries;
+        snprintf(out_lines[0], MODE_UI_LINE_CAPACITY, "RUN %s %s U:%u R:%u",
+                 (mode == ROBOT_MODE_RED) ? "RED" : "BLU", mode_ui_corner_name(corner),
+                 info->unlocked ? 1U : 0U, retries);
+        snprintf(out_lines[1], MODE_UI_LINE_CAPACITY, "ST:%.15s",
+                 (info->state_name != NULL) ? info->state_name : "ACTIVE");
+    }
     if (info->anchor_valid)
     {
         snprintf(out_lines[2], MODE_UI_LINE_CAPACITY, "ANC:%+ld Y:%+ldd",
