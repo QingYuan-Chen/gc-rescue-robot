@@ -1239,6 +1239,123 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     assert(drop_div_frames == 22U && saw_recovery_scan);
     assert(min_x_after_drop < 700.0);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
+
+    /* 6i. P0-2 回归：正对无偏角（|delta|<=3.5°）高速 RETURN_APPROACH 切入 ALIGN_DIVIDER 必须先刹停 CHASSIS_VW，
+     *     绝不遗留 CHASSIS_VW 导致 chassis_start_push 报 CHASSIS_ERR。 */
+    reset_sim(150.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    bool saw_approach_6i = false;
+    for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_RETURN_APPROACH) { saw_approach_6i = true; }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(saw_approach_6i && st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
+
+    /* 6j. P0-3 回归：RETURN_APPROACH 高速回巢期间视觉彻底断流（>500 ms 无帧）立即电制动停车，绝不盲奔 8 s。 */
+    reset_sim(150.0, 0.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    bool cut_vision = false;
+    for (unsigned step = 0U; step < 600U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_RETURN_APPROACH && sim_x_mm > 220.0)
+        {
+            cut_vision = true;
+        }
+        if (!cut_vision && step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(cut_vision && st.state == DELIVER_IDLE && st.result == DELIVER_RES_BASE_TIMEOUT);
+    assert(sim_x_mm < 900.0);
+
+    /* 6k. P1-3 回归（实车复现）：距隔板过近（x_div≈215 mm，s_stop-d_brake < 40 mm）绝不强钳 40 mm 骑坡，
+     *     应先倒车 180 mm 留出助跑段再安全完成冲推，且全程严守 S_wheel_guard。 */
+    reset_sim(base_x - 215.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    bool saw_close_backup = false;
+    double max_x_6k = -1e6;
+    for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_SHIFT_DRIVE) { saw_close_backup = true; }
+        if (sim_x_mm > max_x_6k) { max_x_6k = sim_x_mm; }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(saw_close_backup);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(max_x_6k < base_x - 130.0);
+
+    /* 6l. P0-1 回归：ALIGN_DIVIDER 匀速推进中触发 7 s 超时必须退出死锁并切入倒车恢复而非永久制动。 */
+    reset_sim(600.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    bool entered_align_cruise = false;
+    bool recovered_from_timeout = false;
+    for (unsigned step = 0U; step < 1600U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (cur.state == DELIVER_ALIGN_DIVIDER && ch.mode == CHASSIS_STRAIGHT)
+        {
+            entered_align_cruise = true;
+            /* 模拟轮子被卡死编码器归零不前进，逼出 7 s ALIGN_DIVIDER 移动态超时。 */
+            sim_x_mm = 600.0;
+            sim_enc_left = 0.0;
+            sim_enc_right = 0.0;
+            sim_wheel.encoder.total_left = 0;
+            sim_wheel.encoder.total_right = 0;
+        }
+        if (entered_align_cruise && cur.state == DELIVER_SHIFT_DRIVE)
+        {
+            recovered_from_timeout = true;
+            break;
+        }
+        if (!entered_align_cruise && step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        else if (entered_align_cruise && step % 40U == 0U)
+        {
+            /* 保持视觉链路不断流但无隔板（< 22 帧），专门逼出 7000 ms ALIGN 超时路径。 */
+            inject_frame(NULL, 0U);
+        }
+        step_10ms();
+    }
+    assert(entered_align_cruise && recovered_from_timeout);
 }
 
 int main(void)
