@@ -26,8 +26,14 @@ set(app_sources
     debug/vision_commands.c
     mission/approach_p0.c
     mission/capture_p1.c
+    mission/capture_p1_guard.c
+    mission/mission_common.c
     mission/mission_deliver.c
+    mission/mission_deliver_align.c
+    mission/mission_deliver_push.c
+    mission/mission_deliver_search.c
     mission/mission_opening.c
+    mission/mission_opening_scan.c
     mission/mission_select.c
     perception/vision_geo.c
     perception/vision_obs.c
@@ -56,12 +62,12 @@ set_property(SOURCE
     control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c
     protocol/vision_protocol.c
     perception/vision_geo.c perception/vision_obs.c
-    mission/mission_select.c
+    mission/capture_p1_guard.c mission/mission_common.c mission/mission_select.c
     runtime/chassis.c runtime/heading.c runtime/mode_ui.c runtime/wheel_io.c runtime/motion_history.c runtime/runtime_monitor.c
     debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c
     debug/mission_commands.c debug/motor_commands.c debug/speed_commands.c debug/vision_commands.c debug/debug_console.c
     TARGET_DIRECTORY rescue.elf APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>")
 
 # 有限数校验必须在 Release 中保留 IEEE 浮点语义。
-set_property(SOURCE control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c perception/vision_geo.c runtime/wheel_io.c runtime/chassis.c runtime/motion_history.c mission/approach_p0.c mission/capture_p1.c mission/mission_deliver.c mission/mission_opening.c mission/mission_select.c debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c debug/mission_commands.c debug/speed_commands.c
+set_property(SOURCE control/chassis_kinematics.c control/heading_control.c control/wheel_speed.c perception/vision_geo.c runtime/wheel_io.c runtime/chassis.c runtime/motion_history.c mission/approach_p0.c mission/capture_p1.c mission/capture_p1_guard.c mission/mission_common.c mission/mission_deliver.c mission/mission_deliver_align.c mission/mission_deliver_push.c mission/mission_deliver_search.c mission/mission_opening.c mission/mission_opening_scan.c mission/mission_select.c debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c debug/mission_commands.c debug/speed_commands.c
     TARGET_DIRECTORY rescue.elf APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)

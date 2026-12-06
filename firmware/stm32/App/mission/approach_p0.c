@@ -5,8 +5,7 @@
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
 #include "config/vision_config.h"
-#include "mission/capture_p1.h"
-#include "mission/mission_deliver.h"
+#include "mission/mission_common.h"
 #include "mission/mission_select.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
@@ -22,8 +21,6 @@
 #include <stddef.h>
 #include <string.h>
 
-#define APPROACH_PI 3.14159265358979323846f
-#define APPROACH_RAD_TO_DEG (180.0f / APPROACH_PI)
 #define APPROACH_DRIVE_MIN_TIMEOUT_MS 500U
 #define APPROACH_DRIVE_EXTRA_TIMEOUT_MS 1200U
 #define APPROACH_TURN_RELEASE_TIMEOUT_MS 300U
@@ -38,9 +35,7 @@ typedef struct
     bool saw_moving_before_lock;
     uint32_t turn_release_ms;
     uint32_t start_ms;
-    bool has_last_frame;
-    uint8_t last_session_id;
-    uint16_t last_seq;
+    mission_frame_tracker_t frame;
     float lock_x[MISSION_APPROACH_LOCK_FRAMES];
     float lock_y[MISSION_APPROACH_LOCK_FRAMES];
 } approach_p0_ctx_t;
@@ -57,36 +52,6 @@ static vision_base_nav_t work_base_nav;
 static wheel_io_status_t work_wheel;
 static chassis_status_t work_chassis;
 
-static bool is_settled_at(uint32_t changed_ms, uint32_t wait_ms, uint32_t query_ms, uint32_t now_ms)
-{
-    if ((uint32_t)(now_ms - changed_ms) >= 60000U)
-    {
-        return true;
-    }
-    return (int32_t)(query_ms - changed_ms) >= (int32_t)wait_ms;
-}
-
-static float median3f(float a, float b, float c)
-{
-    if (a > b)
-    {
-        const float t = a;
-        a = b;
-        b = t;
-    }
-    if (b > c)
-    {
-        const float t = b;
-        b = c;
-        c = t;
-    }
-    if (a > b)
-    {
-        b = a;
-    }
-    return b;
-}
-
 static void publish_finish(approach_p0_result_t result, uint32_t now_ms)
 {
     taskENTER_CRITICAL();
@@ -96,6 +61,7 @@ static void publish_finish(approach_p0_result_t result, uint32_t now_ms)
     ctx.pending_result = APPROACH_P0_RES_NONE;
     ctx.abort_requested = false;
     ctx.turn_waiting_release = false;
+    mission_owner_release(MISSION_OWNER_APPROACH);
     taskEXIT_CRITICAL();
 }
 
@@ -115,18 +81,6 @@ static void trigger_brake_and_wait(approach_p0_result_t result, uint32_t now_ms)
 {
     chassis_brake_stop();
     enter_wait_stop(result, now_ms);
-}
-
-static void sync_last_frame(uint32_t now_ms)
-{
-    vision_obs_get_snapshot(now_ms, &work_snap);
-    if (work_snap.link_state == VISION_LINK_OK_TARGETS ||
-        work_snap.link_state == VISION_LINK_OK_EMPTY)
-    {
-        ctx.has_last_frame = true;
-        ctx.last_session_id = work_snap.session_id;
-        ctx.last_seq = work_snap.seq;
-    }
 }
 
 /* 锁点阶段在转向之前，沿目标射线方向检查规划走廊内是否存在蓝块（跳过合并框剔除防漏报）。 */
@@ -220,13 +174,7 @@ static bool has_opp_base_hazard(const vision_snapshot_t *snap, const servo_statu
 {
     vision_geo_eval_base_nav(snap, servo, now_ms, team_is_red,
                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_base_nav);
-    if (!work_base_nav.opp_base_seen)
-    {
-        return false;
-    }
-    return work_base_nav.opp_base_bottom_clipped ||
-           (work_base_nav.opp_base_dist_valid &&
-            work_base_nav.opp_base_bottom_x_mm < MISSION_APPROACH_OPP_BASE_MIN_X_MM);
+    return mission_has_opp_base_hazard(&work_base_nav);
 }
 
 static void start_drive_phase(uint32_t now_ms)
@@ -251,7 +199,7 @@ static void start_drive_phase(uint32_t now_ms)
         return;
     }
 
-    sync_last_frame(now_ms);
+    mission_frame_sync(&ctx.frame, now_ms, &work_snap);
     taskENTER_CRITICAL();
     ctx.status.state = APPROACH_P0_DRIVING;
     ctx.status.state_enter_ms = now_ms;
@@ -278,7 +226,7 @@ static void step_locking(uint32_t now_ms)
     if (ctx.saw_moving_before_lock)
     {
         ctx.saw_moving_before_lock = false;
-        sync_last_frame(now_ms);
+        mission_frame_sync(&ctx.frame, now_ms, &work_snap);
     }
 
     servo_status_t servo;
@@ -294,18 +242,14 @@ static void step_locking(uint32_t now_ms)
         return;
     }
     const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
-    if (!is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms))
+    if (!mission_is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms))
     {
         return;
     }
-    if (ctx.has_last_frame && work_snap.session_id == ctx.last_session_id &&
-        work_snap.seq == ctx.last_seq)
+    if (!mission_frame_accept_new(&ctx.frame, &work_snap))
     {
         return;
     }
-    ctx.has_last_frame = true;
-    ctx.last_session_id = work_snap.session_id;
-    ctx.last_seq = work_snap.seq;
 
     uint8_t cand_class_id = 0U;
     float cand_x_mm = 0.0f;
@@ -360,11 +304,11 @@ static void step_locking(uint32_t now_ms)
         return;
     }
 
-    const float x0 = median3f(ctx.lock_x[0], ctx.lock_x[1], ctx.lock_x[2]);
-    const float y0 = median3f(ctx.lock_y[0], ctx.lock_y[1], ctx.lock_y[2]);
+    const float x0 = mission_median3f(ctx.lock_x[0], ctx.lock_x[1], ctx.lock_x[2]);
+    const float y0 = mission_median3f(ctx.lock_y[0], ctx.lock_y[1], ctx.lock_y[2]);
     const float r0 = hypotf(x0, y0);
     const float turn_rad = atan2f(y0, x0);
-    const float turn_deg = turn_rad * APPROACH_RAD_TO_DEG;
+    const float turn_deg = turn_rad * MISSION_RAD_TO_DEG;
     const float raw_drive_mm = r0 - MISSION_APPROACH_OVERLAP_X_MM;
     const float drive_mm = (raw_drive_mm > 0.0f) ? raw_drive_mm : 0.0f;
 
@@ -523,18 +467,14 @@ static void step_driving(uint32_t now_ms)
         return;
     }
     const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
-    if (!is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms))
+    if (!mission_is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms))
     {
         return;
     }
-    if (ctx.has_last_frame && work_snap.session_id == ctx.last_session_id &&
-        work_snap.seq == ctx.last_seq)
+    if (!mission_frame_accept_new(&ctx.frame, &work_snap))
     {
         return;
     }
-    ctx.has_last_frame = true;
-    ctx.last_session_id = work_snap.session_id;
-    ctx.last_seq = work_snap.seq;
 
     /* 哨兵 1：蓝块走廊侵入（覆盖至目标前重叠区及延迟裕量，并含贴底边与宽框侧缘侵入）。 */
     const float corridor_max_x = rem + MISSION_APPROACH_OVERLAP_X_MM + 60.0f;
@@ -642,6 +582,7 @@ void approach_p0_init(void)
 {
     taskENTER_CRITICAL();
     memset(&ctx, 0, sizeof(ctx));
+    mission_owner_release(MISSION_OWNER_APPROACH);
     taskEXIT_CRITICAL();
 }
 
@@ -660,7 +601,7 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
     {
         return false;
     }
-    if (!heading_valid() || capture_p1_is_active() || mission_deliver_is_active())
+    if (!heading_valid())
     {
         return false;
     }
@@ -673,7 +614,8 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
     }
 
     taskENTER_CRITICAL();
-    if (ctx.status.state != APPROACH_P0_IDLE)
+    if (ctx.status.state != APPROACH_P0_IDLE ||
+        !mission_owner_try_acquire(MISSION_OWNER_APPROACH))
     {
         taskEXIT_CRITICAL();
         return false;
