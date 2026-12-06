@@ -51,7 +51,7 @@ def detect_marker(gray: np.ndarray, dictionary, target_id: int, allow_upscale: b
             if ids2 is not None and target_id in ids2.flatten():
                 idx = int(np.where(ids2.flatten() == target_id)[0][0])
                 c = cs2[idx][0].astype(np.float64)
-                c[:, 1] /= sy
+                c[:, 1] = (c[:, 1] + 0.5) / sy - 0.5
                 return f"upscaled_1x{int(sy)}y", c
 
     return "miss", None

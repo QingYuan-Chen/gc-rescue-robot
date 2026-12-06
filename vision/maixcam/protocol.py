@@ -432,122 +432,98 @@ class StreamParser:
         self._buf.clear()
         self._expected_total = 0
 
+    def _drop_prefix_to_next_magic(self, start_offset: int) -> None:
+        idx = self._buf.find(MAGIC0, start_offset)
+        if idx < 0:
+            self._buf.clear()
+            self._expected_total = 0
+            return
+        if idx > 0:
+            del self._buf[:idx]
+        self._expected_total = 0
+
+    def drain(self) -> Tuple[int, Optional[Frame]]:
+        """从当前缓冲头部解析并吐出一条完整帧或一个错误事件（用于重同步后逐帧排空内嵌真帧）。"""
+        while True:
+            self._drop_prefix_to_next_magic(0)
+            if len(self._buf) < 2:
+                return PARSE_NONE, None
+            if self._buf[1] != MAGIC1:
+                self._drop_prefix_to_next_magic(1)
+                continue
+            if len(self._buf) < HEADER_SIZE:
+                return PARSE_NONE, None
+
+            version, msg_type, flags, session_id, seq, payload_len = struct.unpack_from(
+                _HEADER_BODY_FMT, self._buf, 2
+            )
+            if version != PROTO_VERSION:
+                self._drop_prefix_to_next_magic(1)
+                return PARSE_ERR_VERSION, None
+            if msg_type not in VALID_MSG_TYPES:
+                self._drop_prefix_to_next_magic(1)
+                return PARSE_ERR_MSG_TYPE, None
+            if payload_len > MAX_PAYLOAD_LEN:
+                self._drop_prefix_to_next_magic(1)
+                return PARSE_ERR_LENGTH, None
+
+            expected = HEADER_SIZE + payload_len + CRC_SIZE
+            self._expected_total = expected
+            if len(self._buf) < expected:
+                return PARSE_NONE, None
+
+            body = bytes(self._buf[2 : expected - CRC_SIZE])
+            rx_crc = struct.unpack_from("<H", self._buf, expected - CRC_SIZE)[0]
+            if crc16_ccitt(body) != rx_crc:
+                # 仅跳过坏帧头首字节 0xAA，保留缓冲中已到达的完整内嵌真帧与后续帧。
+                self._drop_prefix_to_next_magic(1)
+                return PARSE_ERR_CRC, None
+
+            payload_bytes = bytes(self._buf[HEADER_SIZE : HEADER_SIZE + payload_len])
+            del self._buf[:expected]
+            self._expected_total = 0
+
+            decoded = _decode_payload(msg_type, payload_bytes)
+            if decoded is None:
+                return PARSE_ERR_SEMANTIC, None
+
+            return (
+                PARSE_OK,
+                Frame(
+                    version=version,
+                    msg_type=msg_type,
+                    flags=flags,
+                    session_id=session_id,
+                    seq=seq,
+                    payload=decoded,
+                ),
+            )
+
     def feed_bytes(self, data: bytes) -> Tuple[List[Frame], List[int]]:
         """批量喂入字节流，返回 (解析出的帧列表, 错误码列表)。"""
         frames: List[Frame] = []
         errors: List[int] = []
         for byte in data:
             status, frame = self.feed(byte)
-            if status == PARSE_OK and frame is not None:
-                frames.append(frame)
-            elif status != PARSE_NONE:
-                errors.append(status)
+            while status != PARSE_NONE:
+                if status == PARSE_OK and frame is not None:
+                    frames.append(frame)
+                else:
+                    errors.append(status)
+                status, frame = self.drain()
         return frames, errors
 
     def feed(self, byte: int) -> Tuple[int, Optional[Frame]]:
-        """喂入单字节，返回 (PARSE_* 状态码, 完整帧或 None)。"""
+        """喂入单字节，返回 (PARSE_* 状态码, 完整帧或 None)；遇错重同步后可继续调用 drain() 排空内嵌帧。"""
         byte &= 0xFF
         if not self._buf:
             if byte == MAGIC0:
                 self._buf.append(byte)
             return PARSE_NONE, None
 
-        if len(self._buf) == 1:
-            if byte == MAGIC1:
-                self._buf.append(byte)
-            elif byte == MAGIC0:
-                self._buf[0] = MAGIC0
-            else:
-                self._buf.clear()
-            return PARSE_NONE, None
+        if len(self._buf) >= MAX_WIRE_FRAME:
+            self.reset()
+            return PARSE_ERR_LENGTH, None
 
         self._buf.append(byte)
-
-        if len(self._buf) == HEADER_SIZE:
-            version, msg_type, _flags, _session, _seq, payload_len = struct.unpack_from(
-                _HEADER_BODY_FMT, self._buf, 2
-            )
-            if version != PROTO_VERSION:
-                self._resync_after_error()
-                return PARSE_ERR_VERSION, None
-            if msg_type not in VALID_MSG_TYPES:
-                self._resync_after_error()
-                return PARSE_ERR_MSG_TYPE, None
-            if payload_len > MAX_PAYLOAD_LEN:
-                self._resync_after_error()
-                return PARSE_ERR_LENGTH, None
-            self._expected_total = HEADER_SIZE + payload_len + CRC_SIZE
-            return PARSE_NONE, None
-
-        if len(self._buf) < HEADER_SIZE or len(self._buf) < self._expected_total:
-            return PARSE_NONE, None
-
-        # 收满整帧：先校验 CRC16，再做语义解析。
-        raw = bytes(self._buf)
-        body = raw[2 : self._expected_total - CRC_SIZE]
-        rx_crc = struct.unpack_from("<H", raw, self._expected_total - CRC_SIZE)[0]
-        if crc16_ccitt(body) != rx_crc:
-            self._resync_after_error()
-            return PARSE_ERR_CRC, None
-
-        version, msg_type, flags, session_id, seq, payload_len = struct.unpack_from(
-            _HEADER_BODY_FMT, raw, 2
-        )
-        payload_bytes = raw[HEADER_SIZE : HEADER_SIZE + payload_len]
-        self.reset()
-
-        decoded = _decode_payload(msg_type, payload_bytes)
-        if decoded is None:
-            return PARSE_ERR_SEMANTIC, None
-
-        return (
-            PARSE_OK,
-            Frame(
-                version=version,
-                msg_type=msg_type,
-                flags=flags,
-                session_id=session_id,
-                seq=seq,
-                payload=decoded,
-            ),
-        )
-
-    def _resync_after_error(self) -> None:
-        """帧头非法或 CRC 错时从偏移 1 起寻找下一个 0xAA，防止吞掉紧邻的真实帧。"""
-        tail = bytes(self._buf[1:])
-        self.reset()
-        idx = tail.find(MAGIC0)
-        if idx < 0:
-            return
-        # 重放剩余尾部字节（其中长度必然 < HEADER_SIZE 或已校验不完整，仅恢复前缀状态）。
-        for b in tail[idx:]:
-            self._append_resync_byte(b)
-
-    def _append_resync_byte(self, byte: int) -> None:
-        """仅用于重同步期间把合法前缀装回缓冲区。"""
-        if not self._buf:
-            if byte == MAGIC0:
-                self._buf.append(byte)
-            return
-        if len(self._buf) == 1:
-            if byte == MAGIC1:
-                self._buf.append(byte)
-            elif byte == MAGIC0:
-                self._buf[0] = MAGIC0
-            else:
-                self._buf.clear()
-            return
-        self._buf.append(byte)
-        if len(self._buf) == HEADER_SIZE:
-            version, msg_type, _flags, _session, _seq, payload_len = struct.unpack_from(
-                _HEADER_BODY_FMT, self._buf, 2
-            )
-            if (
-                version != PROTO_VERSION
-                or msg_type not in VALID_MSG_TYPES
-                or payload_len > MAX_PAYLOAD_LEN
-            ):
-                # 嵌套重同步：继续滑向下一个 0xAA。
-                self._resync_after_error()
-            else:
-                self._expected_total = HEADER_SIZE + payload_len + CRC_SIZE
+        return self.drain()

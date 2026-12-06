@@ -73,61 +73,39 @@ void vision_parser_reset(vision_parser_t *parser)
     parser->expected_total = 0U;
 }
 
-static void resync_after_error(vision_parser_t *parser)
+static void drop_prefix_to_next_magic(vision_parser_t *parser, uint16_t start_offset)
 {
-    /* 从偏移 1 起滑动寻找下一个 0xAA，防止噪声假帧头吞掉紧邻的真实帧头。 */
-    uint16_t len = parser->length;
-    while (len > 1U)
+    uint16_t next = start_offset;
+    while (next < parser->length && parser->buffer[next] != VISION_MAGIC0)
     {
-        uint16_t next = 1U;
-        while (next < len && parser->buffer[next] != VISION_MAGIC0)
-        {
-            next++;
-        }
-        if (next >= len)
-        {
-            parser->length = 0U;
-            parser->expected_total = 0U;
-            return;
-        }
-        len = (uint16_t)(len - next);
-        memmove(parser->buffer, &parser->buffer[next], len);
-
-        if (len == 1U)
-        {
-            parser->length = 1U;
-            parser->expected_total = 0U;
-            return;
-        }
-        if (parser->buffer[1] != VISION_MAGIC1)
-        {
-            continue;
-        }
-        if (len < VISION_HEADER_SIZE)
-        {
-            parser->length = len;
-            parser->expected_total = 0U;
-            return;
-        }
-
-        const uint8_t version = parser->buffer[2];
-        const uint8_t msg_type = parser->buffer[3];
-        const uint16_t payload_len = read_u16_le(&parser->buffer[8]);
-        if (version == VISION_PROTO_VERSION && is_valid_msg_type(msg_type) &&
-            payload_len <= VISION_MAX_PAYLOAD_LEN)
-        {
-            const uint16_t expected =
-                (uint16_t)(VISION_HEADER_SIZE + payload_len + VISION_CRC_SIZE);
-            if (len < expected)
-            {
-                parser->length = len;
-                parser->expected_total = expected;
-                return;
-            }
-        }
+        next++;
     }
+    if (next >= parser->length)
+    {
+        parser->length = 0U;
+        parser->expected_total = 0U;
+        return;
+    }
+    if (next > 0U)
+    {
+        const uint16_t remain = (uint16_t)(parser->length - next);
+        memmove(parser->buffer, &parser->buffer[next], remain);
+        parser->length = remain;
+    }
+    parser->expected_total = 0U;
+}
 
-    parser->length = 0U;
+static void consume_bytes(vision_parser_t *parser, uint16_t count)
+{
+    if (count >= parser->length)
+    {
+        parser->length = 0U;
+        parser->expected_total = 0U;
+        return;
+    }
+    const uint16_t remain = (uint16_t)(parser->length - count);
+    memmove(parser->buffer, &parser->buffer[count], remain);
+    parser->length = remain;
     parser->expected_total = 0U;
 }
 
@@ -237,6 +215,87 @@ static bool decode_payload(uint8_t msg_type, const uint8_t *payload, uint16_t pa
     return false;
 }
 
+vision_parse_status_t vision_parser_drain(vision_parser_t *parser, vision_frame_t *out_frame)
+{
+    if (parser == NULL || out_frame == NULL)
+    {
+        return VISION_PARSE_NONE;
+    }
+
+    for (;;)
+    {
+        drop_prefix_to_next_magic(parser, 0U);
+        if (parser->length < 2U)
+        {
+            return VISION_PARSE_NONE;
+        }
+        if (parser->buffer[1] != VISION_MAGIC1)
+        {
+            /* 当前 0xAA 后并非 0x55，仅跳过坏 0xAA，不丢弃后续字节。 */
+            drop_prefix_to_next_magic(parser, 1U);
+            continue;
+        }
+        if (parser->length < VISION_HEADER_SIZE)
+        {
+            return VISION_PARSE_NONE;
+        }
+
+        const uint8_t version = parser->buffer[2];
+        const uint8_t msg_type = parser->buffer[3];
+        const uint16_t payload_len = read_u16_le(&parser->buffer[8]);
+
+        if (version != VISION_PROTO_VERSION)
+        {
+            drop_prefix_to_next_magic(parser, 1U);
+            return VISION_PARSE_ERR_VERSION;
+        }
+        if (!is_valid_msg_type(msg_type))
+        {
+            drop_prefix_to_next_magic(parser, 1U);
+            return VISION_PARSE_ERR_MSG_TYPE;
+        }
+        if (payload_len > VISION_MAX_PAYLOAD_LEN)
+        {
+            drop_prefix_to_next_magic(parser, 1U);
+            return VISION_PARSE_ERR_LENGTH;
+        }
+
+        const uint16_t expected =
+            (uint16_t)(VISION_HEADER_SIZE + payload_len + VISION_CRC_SIZE);
+        parser->expected_total = expected;
+        if (parser->length < expected)
+        {
+            return VISION_PARSE_NONE;
+        }
+
+        const uint16_t body_len = (uint16_t)(expected - 2U - VISION_CRC_SIZE);
+        const uint16_t calc_crc = vision_crc16_ccitt(&parser->buffer[2], body_len);
+        const uint16_t rx_crc = read_u16_le(&parser->buffer[expected - VISION_CRC_SIZE]);
+        if (calc_crc != rx_crc)
+        {
+            /* 假帧头或坏 CRC 时仅跳过首字节 0xAA，保留缓冲中已到达的完整内嵌真帧供后续 drain 解析。 */
+            drop_prefix_to_next_magic(parser, 1U);
+            return VISION_PARSE_ERR_CRC;
+        }
+
+        const uint8_t flags = parser->buffer[4];
+        const uint8_t session_id = parser->buffer[5];
+        const uint16_t seq = read_u16_le(&parser->buffer[6]);
+
+        memset(out_frame, 0, sizeof(*out_frame));
+        out_frame->version = version;
+        out_frame->msg_type = msg_type;
+        out_frame->flags = flags;
+        out_frame->session_id = session_id;
+        out_frame->seq = seq;
+
+        const bool ok = decode_payload(msg_type, &parser->buffer[VISION_HEADER_SIZE],
+                                       payload_len, out_frame);
+        consume_bytes(parser, expected);
+        return ok ? VISION_PARSE_OK : VISION_PARSE_ERR_SEMANTIC;
+    }
+}
+
 vision_parse_status_t vision_parser_feed(vision_parser_t *parser, uint8_t byte,
                                          vision_frame_t *out_frame)
 {
@@ -255,25 +314,6 @@ vision_parse_status_t vision_parser_feed(vision_parser_t *parser, uint8_t byte,
         return VISION_PARSE_NONE;
     }
 
-    if (parser->length == 1U)
-    {
-        if (byte == VISION_MAGIC1)
-        {
-            parser->buffer[1] = byte;
-            parser->length = 2U;
-        }
-        else if (byte == VISION_MAGIC0)
-        {
-            parser->buffer[0] = VISION_MAGIC0;
-            parser->length = 1U;
-        }
-        else
-        {
-            parser->length = 0U;
-        }
-        return VISION_PARSE_NONE;
-    }
-
     if (parser->length >= VISION_MAX_WIRE_FRAME)
     {
         vision_parser_reset(parser);
@@ -281,65 +321,7 @@ vision_parse_status_t vision_parser_feed(vision_parser_t *parser, uint8_t byte,
     }
 
     parser->buffer[parser->length++] = byte;
-
-    if (parser->length == VISION_HEADER_SIZE)
-    {
-        const uint8_t version = parser->buffer[2];
-        const uint8_t msg_type = parser->buffer[3];
-        const uint16_t payload_len = read_u16_le(&parser->buffer[8]);
-
-        if (version != VISION_PROTO_VERSION)
-        {
-            resync_after_error(parser);
-            return VISION_PARSE_ERR_VERSION;
-        }
-        if (!is_valid_msg_type(msg_type))
-        {
-            resync_after_error(parser);
-            return VISION_PARSE_ERR_MSG_TYPE;
-        }
-        if (payload_len > VISION_MAX_PAYLOAD_LEN)
-        {
-            resync_after_error(parser);
-            return VISION_PARSE_ERR_LENGTH;
-        }
-        parser->expected_total =
-            (uint16_t)(VISION_HEADER_SIZE + payload_len + VISION_CRC_SIZE);
-        return VISION_PARSE_NONE;
-    }
-
-    if (parser->length < VISION_HEADER_SIZE || parser->length < parser->expected_total)
-    {
-        return VISION_PARSE_NONE;
-    }
-
-    const uint16_t body_len = (uint16_t)(parser->expected_total - 2U - VISION_CRC_SIZE);
-    const uint16_t calc_crc = vision_crc16_ccitt(&parser->buffer[2], body_len);
-    const uint16_t rx_crc = read_u16_le(&parser->buffer[parser->expected_total - VISION_CRC_SIZE]);
-    if (calc_crc != rx_crc)
-    {
-        resync_after_error(parser);
-        return VISION_PARSE_ERR_CRC;
-    }
-
-    const uint8_t version = parser->buffer[2];
-    const uint8_t msg_type = parser->buffer[3];
-    const uint8_t flags = parser->buffer[4];
-    const uint8_t session_id = parser->buffer[5];
-    const uint16_t seq = read_u16_le(&parser->buffer[6]);
-    const uint16_t payload_len = read_u16_le(&parser->buffer[8]);
-
-    memset(out_frame, 0, sizeof(*out_frame));
-    out_frame->version = version;
-    out_frame->msg_type = msg_type;
-    out_frame->flags = flags;
-    out_frame->session_id = session_id;
-    out_frame->seq = seq;
-
-    const bool ok = decode_payload(msg_type, &parser->buffer[VISION_HEADER_SIZE],
-                                   payload_len, out_frame);
-    vision_parser_reset(parser);
-    return ok ? VISION_PARSE_OK : VISION_PARSE_ERR_SEMANTIC;
+    return vision_parser_drain(parser, out_frame);
 }
 
 static size_t finalize_frame(uint8_t msg_type, uint8_t session_id, uint16_t seq, uint8_t flags,

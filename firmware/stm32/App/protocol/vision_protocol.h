@@ -171,6 +171,9 @@ void vision_parser_reset(vision_parser_t *parser);
 vision_parse_status_t vision_parser_feed(vision_parser_t *parser, uint8_t byte,
                                          vision_frame_t *out_frame);
 
+/* 在 feed 返回非 NONE 状态（尤其是错误重同步）后继续吐出缓冲中已到达的完整内嵌帧。 */
+vision_parse_status_t vision_parser_drain(vision_parser_t *parser, vision_frame_t *out_frame);
+
 /* 帧编码函数（返回写入字节数；参数非法或容量不足返回 0）。 */
 size_t vision_encode_hello(uint8_t session_id, uint16_t seq, uint8_t flags,
                            const vision_hello_t *hello, uint8_t *out_buf, size_t capacity);

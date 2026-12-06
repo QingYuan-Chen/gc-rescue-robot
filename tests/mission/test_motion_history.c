@@ -230,14 +230,20 @@ static void test_cruise_steady_and_base_anchor(void)
         motion_history_step(100U + i * 10U, &wheel, &heading, &chassis);
     }
     assert(motion_history_is_cruise_steady());
+    /* 曝光时刻反俯仰查询：加速期 (150 ms) 为 false，稳态期 (325 ms) 为 true，越窗过旧时刻为 false。 */
+    assert(!motion_history_was_steady_at(150U));
+    assert(motion_history_was_steady_at(325U));
+    assert(!motion_history_was_steady_at(10U));
 
-    /* 大角速度转弯（50°/s >= 35°/s）时 cruise_steady 立即回 false。 */
+    /* 大角速度转弯（50°/s >= 35°/s）时 cruise_steady 立即回 false，但 325 ms 稳态历史仍为 true。 */
     heading.yaw_rate_rad_s = (float)(50.0 * TEST_DEG_TO_RAD);
     total += (400.0 * 0.01) * cpm;
     wheel.encoder.total_left = (int64_t)llround(total);
     wheel.encoder.total_right = (int64_t)llround(total);
     motion_history_step(360U, &wheel, &heading, &chassis);
     assert(!motion_history_is_cruise_steady());
+    assert(!motion_history_was_steady_at(360U));
+    assert(motion_history_was_steady_at(325U));
 
     /* yaw_own_base 锚点读写、跳变量统计（含 ±π 回绕）与清除。 */
     float yaw = 0.0f, corr = 0.0f;

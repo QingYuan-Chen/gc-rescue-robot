@@ -11,16 +11,20 @@ static vision_parse_status_t feed_stream(vision_parser_t *parser, const uint8_t 
     vision_parse_status_t last = VISION_PARSE_NONE;
     for (size_t i = 0U; i < len; i++)
     {
-        const vision_parse_status_t st = vision_parser_feed(parser, data[i], out_frame);
-        if (st == VISION_PARSE_OK)
+        vision_parse_status_t st = vision_parser_feed(parser, data[i], out_frame);
+        while (st != VISION_PARSE_NONE)
         {
-            (*ok_count)++;
-            last = st;
-        }
-        else if (st != VISION_PARSE_NONE)
-        {
-            (*err_count)++;
-            last = st;
+            if (st == VISION_PARSE_OK)
+            {
+                (*ok_count)++;
+                last = st;
+            }
+            else
+            {
+                (*err_count)++;
+                last = st;
+            }
+            st = vision_parser_drain(parser, out_frame);
         }
     }
     return last;
@@ -134,6 +138,56 @@ static void test_max_24_targets_and_resync(void)
     assert(frame.payload.detection.target_count == 24U);
     assert(frame.payload.detection.targets[23].track_id == 24U);
     assert(frame.payload.detection.targets[23].cx == 20U + 23U * 24U);
+
+    /* 假帧头（合法版本/类型但声明 payload_len=64）后紧跟两帧完整真实帧：坏 CRC 重同步必须完整吐出两帧且不丢包。 */
+    vision_detection_t det_small;
+    memset(&det_small, 0, sizeof(det_small));
+    det_small.img_w = 640U;
+    det_small.img_h = 480U;
+    det_small.model_ver = 6U;
+    det_small.pose_id = VISION_POSE_SEARCH;
+    det_small.status = VISION_STATUS_OK;
+    det_small.target_count = 0U;
+
+    uint8_t real1[64], real2[64];
+    const size_t r1_len = vision_encode_detection(0x42U, 101U, 0U, &det_small, real1, sizeof(real1));
+    const size_t r2_len = vision_encode_detection(0x42U, 102U, 0U, &det_small, real2, sizeof(real2));
+    assert(r1_len == 28U && r2_len == 28U);
+
+    uint8_t embedded[128];
+    size_t epos = 0U;
+    /* 10 B 假帧头声明 payload_len=64（总长 76 B > 10 + 28 + 28 = 66 B，再补 10 B 尾噪）。 */
+    const uint8_t fake_hdr[10] = {0xAAU, 0x55U, 0x01U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x40U, 0x00U};
+    memcpy(&embedded[epos], fake_hdr, sizeof(fake_hdr));
+    epos += sizeof(fake_hdr);
+    memcpy(&embedded[epos], real1, r1_len);
+    epos += r1_len;
+    memcpy(&embedded[epos], real2, r2_len);
+    epos += r2_len;
+    for (unsigned k = 0U; k < 10U; k++) { embedded[epos++] = 0x33U; }
+
+    vision_parser_init(&parser);
+    uint16_t got_seqs[4] = {0};
+    unsigned got_n = 0U;
+    unsigned emb_errs = 0U;
+    for (size_t i = 0U; i < epos; i++)
+    {
+        vision_parse_status_t st = vision_parser_feed(&parser, embedded[i], &frame);
+        while (st != VISION_PARSE_NONE)
+        {
+            if (st == VISION_PARSE_OK)
+            {
+                assert(got_n < 4U);
+                got_seqs[got_n++] = frame.seq;
+            }
+            else
+            {
+                emb_errs++;
+            }
+            st = vision_parser_drain(&parser, &frame);
+        }
+    }
+    assert(emb_errs == 1U && got_n == 2U && got_seqs[0] == 101U && got_seqs[1] == 102U);
 }
 
 static void test_error_rejections(void)

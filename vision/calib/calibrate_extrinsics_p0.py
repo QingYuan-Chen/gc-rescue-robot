@@ -52,7 +52,7 @@ def detect_marker_corners(path: str, method: str, dictionary, marker_id: int = 0
     corners, ids, _ = cv2.aruco.ArucoDetector(dictionary, params).detectMarkers(up)
     idx = int(np.where(ids.flatten() == marker_id)[0][0])
     c = corners[idx][0].astype(np.float64)
-    c[:, 1] /= sy
+    c[:, 1] = (c[:, 1] + 0.5) / sy - 0.5
     return c
 
 

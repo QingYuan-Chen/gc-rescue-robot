@@ -29,6 +29,7 @@ typedef struct
     float x_mm;
     float y_mm;
     float yaw_rad;
+    bool steady;
 } motion_pose_sample_t;
 
 static motion_pose_sample_t ring[MOTION_HISTORY_CAPACITY];
@@ -110,6 +111,7 @@ static bool lookup_pose_locked(uint32_t query_ms, motion_pose_sample_t *out)
             out->x_mm = ring[idx0].x_mm + alpha * (ring[idx1].x_mm - ring[idx0].x_mm);
             out->y_mm = ring[idx0].y_mm + alpha * (ring[idx1].y_mm - ring[idx0].y_mm);
             out->yaw_rad = ring[idx0].yaw_rad + alpha * (ring[idx1].yaw_rad - ring[idx0].yaw_rad);
+            out->steady = ring[idx0].steady && ring[idx1].steady;
             return true;
         }
     }
@@ -238,11 +240,18 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
         }
     }
 
+    const bool steady_cruise =
+        wheel->stopped ||
+        (fabsf(v_cmd - v_meas) < MOTION_CRUISE_V_ERR_MAX_MM_S &&
+         (uint32_t)(hal_ms - last_v_step_ms) >= MOTION_CRUISE_SETTLE_MS &&
+         fabsf(omega_dps) < MOTION_CRUISE_OMEGA_MAX_DPS);
+
     ring[ring_write_idx] = (motion_pose_sample_t){
         .ms = hal_ms,
         .x_mm = (float)local_x_mm,
         .y_mm = (float)local_y_mm,
-        .yaw_rad = (float)local_yaw_rad
+        .yaw_rad = (float)local_yaw_rad,
+        .steady = steady_cruise
     };
     ring_write_idx = (ring_write_idx + 1U) % MOTION_HISTORY_CAPACITY;
     if (ring_count < MOTION_HISTORY_CAPACITY)
@@ -250,12 +259,6 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
         ring_count++;
     }
     sample_count++;
-
-    const bool steady_cruise =
-        wheel->stopped ||
-        (fabsf(v_cmd - v_meas) < MOTION_CRUISE_V_ERR_MAX_MM_S &&
-         (uint32_t)(hal_ms - last_v_step_ms) >= MOTION_CRUISE_SETTLE_MS &&
-         fabsf(omega_dps) < MOTION_CRUISE_OMEGA_MAX_DPS);
 
     status.sample_count = sample_count;
     status.last_sample_ms = hal_ms;
@@ -279,7 +282,8 @@ uint32_t motion_history_estimate_capture_ms(uint32_t now_ms, const vision_snapsh
                                 VISION_CRC_SIZE + count * VISION_TARGET_ENTRY_SIZE;
     const uint32_t wire_delay_ms =
         (wire_bytes * 10000U + (VISION_UART_BAUDRATE / 2U)) / VISION_UART_BAUDRATE;
-    const uint32_t rx_elapsed_ms = now_ms - snap->rx_ms;
+    const int32_t rx_dt = (int32_t)(now_ms - snap->rx_ms);
+    const uint32_t rx_elapsed_ms = (rx_dt < 0) ? 0U : (uint32_t)rx_dt;
     const uint32_t total_delay_ms =
         (uint32_t)snap->detection.age_ms + wire_delay_ms +
         VISION_CAPTURE_EXP_HALF_MS + rx_elapsed_ms;
@@ -363,6 +367,15 @@ bool motion_history_is_cruise_steady(void)
     const bool steady = status.cruise_steady;
     taskEXIT_CRITICAL();
     return steady;
+}
+
+bool motion_history_was_steady_at(uint32_t capture_ms)
+{
+    motion_pose_sample_t sample;
+    taskENTER_CRITICAL();
+    const bool ok = lookup_pose_locked(capture_ms, &sample);
+    taskEXIT_CRITICAL();
+    return ok && sample.steady;
 }
 
 void motion_history_set_base_yaw_anchor(float yaw_rad, uint32_t now_ms)

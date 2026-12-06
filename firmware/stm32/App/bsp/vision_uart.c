@@ -151,15 +151,19 @@ void vision_uart_task_run(void)
             }
             for (size_t i = 0U; i < count; i++)
             {
-                const vision_parse_status_t status =
+                vision_parse_status_t status =
                     vision_parser_feed(&parser, chunk[i], &parsed_frame);
-                if (status == VISION_PARSE_OK)
+                while (status != VISION_PARSE_NONE)
                 {
-                    (void)vision_obs_on_frame(HAL_GetTick(), &parsed_frame);
-                }
-                else if (status != VISION_PARSE_NONE)
-                {
-                    vision_obs_on_parse_error(status);
+                    if (status == VISION_PARSE_OK)
+                    {
+                        (void)vision_obs_on_frame(HAL_GetTick(), &parsed_frame);
+                    }
+                    else
+                    {
+                        vision_obs_on_parse_error(status);
+                    }
+                    status = vision_parser_drain(&parser, &parsed_frame);
                 }
             }
         }

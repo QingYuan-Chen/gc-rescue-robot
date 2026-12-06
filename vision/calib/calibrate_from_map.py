@@ -27,9 +27,27 @@ def load_json(path: str) -> dict:
         return json.load(f)
 
 
+def _is_upright_corners(c4: np.ndarray) -> bool:
+    """校验标定码角点是否符合地图直立方向约定（c0远左、c1远右、c2近右、c3近左），防倒贴或旋转污染外参。"""
+    e_right = 0.5 * ((c4[1] - c4[0]) + (c4[2] - c4[3]))
+    e_down = 0.5 * ((c4[3] - c4[0]) + (c4[2] - c4[1]))
+    cross = float(e_right[0] * e_down[1] - e_right[1] * e_down[0])
+    return bool(
+        c4[0, 1] < c4[3, 1]
+        and c4[1, 1] < c4[2, 1]
+        and c4[0, 0] < c4[1, 0]
+        and c4[3, 0] < c4[2, 0]
+        and e_right[0] > abs(e_right[1])
+        and e_down[1] > 0.0
+        and e_down[1] > abs(e_right[1])
+        and cross > 0.0
+    )
+
+
 def detect_markers_in_image(gray: np.ndarray, dictionary, valid_ids: set) -> Dict[int, np.ndarray]:
     """在单帧 640×480 灰度图中检出所有合法 ID 的亚像素角点（近中距原图优先，漏检远码自动纵向超采样）。"""
     found: Dict[int, np.ndarray] = {}
+    ambiguous_ids: set = set()
 
     p1 = cv2.aruco.DetectorParameters()
     p1.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_CONTOUR
@@ -38,10 +56,17 @@ def detect_markers_in_image(gray: np.ndarray, dictionary, valid_ids: set) -> Dic
     p1.cornerRefinementMinAccuracy = 1e-4
     corners, ids, _ = cv2.aruco.ArucoDetector(dictionary, p1).detectMarkers(gray)
     if ids is not None:
+        raw_hits: Dict[int, List[np.ndarray]] = defaultdict(list)
         for c, mid_arr in zip(corners, ids):
             mid = int(mid_arr[0])
             if mid in valid_ids:
-                found[mid] = c[0].astype(np.float64)
+                raw_hits[mid].append(c[0].astype(np.float64))
+        for mid, hits in raw_hits.items():
+            if len(hits) != 1:
+                ambiguous_ids.add(mid)
+                continue
+            if _is_upright_corners(hits[0]):
+                found[mid] = hits[0]
 
     # 仅对尚未检出的远距小纵高标定码启用 2x / 3x 纵向插值补检
     for sy in (2.0, 3.0):
@@ -60,11 +85,19 @@ def detect_markers_in_image(gray: np.ndarray, dictionary, valid_ids: set) -> Dic
         p2.perspectiveRemoveIgnoredMarginPerCell = 0.2
         cs2, ids2, _ = cv2.aruco.ArucoDetector(dictionary, p2).detectMarkers(up)
         if ids2 is not None:
+            up_hits: Dict[int, List[np.ndarray]] = defaultdict(list)
             for c, mid_arr in zip(cs2, ids2):
                 mid = int(mid_arr[0])
-                if mid in valid_ids and mid not in found:
-                    pts = c[0].astype(np.float64)
-                    pts[:, 1] /= sy
+                if mid in valid_ids and mid not in found and mid not in ambiguous_ids:
+                    up_hits[mid].append(c[0].astype(np.float64))
+            for mid, hits in up_hits.items():
+                if len(hits) != 1:
+                    ambiguous_ids.add(mid)
+                    continue
+                pts = hits[0]
+                # OpenCV cv2.resize 像素中心对齐模型：v_src = (v_up + 0.5) / sy - 0.5。
+                pts[:, 1] = (pts[:, 1] + 0.5) / sy - 0.5
+                if _is_upright_corners(pts):
                     found[mid] = pts
 
     return found
@@ -74,6 +107,7 @@ def aggregate_observations(
     img_dir: str,
     dictionary,
     valid_ids: set,
+    expected_size: Optional[Tuple[int, int]] = None,
     border_margin_px: float = 4.0,
 ) -> Tuple[int, Dict[int, np.ndarray], Dict[int, int]]:
     """读取目录下全部图片，按 marker_id 做多帧鲁棒中值筛选与均值融合。"""
@@ -92,6 +126,10 @@ def aggregate_observations(
         if img is None:
             continue
         h, w = img.shape[:2]
+        if expected_size is not None and (w, h) != expected_size:
+            raise ValueError(
+                f"图像分辨率 {w}x{h} 与内参 {expected_size[0]}x{expected_size[1]} 不一致: {path}"
+            )
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         det = detect_markers_in_image(gray, dictionary, valid_ids)
         for mid, c4 in det.items():
@@ -127,12 +165,14 @@ def aggregate_observations(
 def build_scaled_marker_world_map(
     layout: dict, scale_x: float, scale_y: float, z_sticker_mm: float
 ) -> Dict[int, Tuple[dict, np.ndarray]]:
-    """从布局 JSON 构建每个 ID 的 4 个黑码角点三维坐标（含可选喷绘缩放与纸厚补偿）。"""
+    """从布局 JSON 构建每个 ID 的 4 个黑码角点三维坐标（仅缩放喷绘定位中心，保持 A4 贴纸真实尺寸）。"""
     out: Dict[int, Tuple[dict, np.ndarray]] = {}
     for m in layout["markers"]:
         c4 = np.array(m["black_corners_xyz_mm"], dtype=np.float64)
-        c4[:, 0] *= scale_x
-        c4[:, 1] *= scale_y
+        cx = float(m["x_center_mm"])
+        cy = float(m["y_center_mm"])
+        c4[:, 0] = (c4[:, 0] - cx) + cx * scale_x
+        c4[:, 1] = (c4[:, 1] - cy) + cy * scale_y
         c4[:, 2] = z_sticker_mm
         out[int(m["id"])] = (m, c4)
     return out
@@ -170,10 +210,15 @@ def solve_pose_and_homography(
     yaw_left_deg = float(math.degrees(math.atan2(z_cam_robot[1], z_cam_robot[0])))
     roll_deg = float(math.degrees(math.asin(max(-1.0, min(1.0, x_cam_robot[2])))))
 
+    def homography_at_z(R_mat: np.ndarray, t_vec: np.ndarray, z_plane_mm: float) -> np.ndarray:
+        H_mat = np.linalg.inv(
+            np.column_stack([R_mat[:, 0], R_mat[:, 1], R_mat[:, 2] * z_plane_mm + t_vec.reshape(3)])
+        )
+        H_mat /= H_mat[2, 2]
+        return H_mat
+
     # 归一化去畸变射线 -> Z=0 地面单应矩阵（与 vision_geo.c 完全一致）
-    H_ground_to_norm = np.column_stack([R[:, 0], R[:, 1], t])
-    H_norm_to_ground = np.linalg.inv(H_ground_to_norm)
-    H_norm_to_ground /= H_norm_to_ground[2, 2]
+    H_norm_to_ground = homography_at_z(R, t, 0.0)
 
     # 角点重投影 RMS
     reproj, _ = cv2.projectPoints(obj_pts, rvec, tvec, K, D)
@@ -185,10 +230,11 @@ def solve_pose_and_homography(
         g = (H_mat @ hom.T).T
         return g[:, :2] / g[:, 2:3]
 
-    # 留一标定码交叉验证（LOOCV）
+    # 留一标定码交叉验证（LOOCV）：严格在标定码实际所在的 Z=z_sticker 平面上评估，避免纸/板厚引入假误差
     loocv_errs = []
     per_marker_res = []
     for hold_mid in marker_ids:
+        z_hold = float(world_map[hold_mid][1][0, 2])
         train_ids = [m for m in marker_ids if m != hold_mid]
         if len(train_ids) >= 2:
             o_tr = np.vstack([world_map[m][1] for m in train_ids])
@@ -196,15 +242,14 @@ def solve_pose_and_homography(
             _, rv_tr, tv_tr = cv2.solvePnP(o_tr, i_tr, K, D, flags=cv2.SOLVEPNP_ITERATIVE)
             rv_tr, tv_tr = cv2.solvePnPRefineLM(o_tr, i_tr, K, D, rv_tr, tv_tr)
             R_tr, _ = cv2.Rodrigues(rv_tr)
-            H_tr = np.linalg.inv(np.column_stack([R_tr[:, 0], R_tr[:, 1], tv_tr.reshape(3)]))
-            H_tr /= H_tr[2, 2]
+            H_tr = homography_at_z(R_tr, tv_tr, z_hold)
             pred_tr = project_uv_to_ground(H_tr, obs_corners[hold_mid])
             gt = world_map[hold_mid][1][:, :2]
-            # 标定码若为纸厚 z_sticker_mm，则先在相同 z 平面上评估
             err_vec = pred_tr.mean(axis=0) - gt.mean(axis=0)
             loocv_errs.append(err_vec)
 
-        pred_all = project_uv_to_ground(H_norm_to_ground, obs_corners[hold_mid])
+        H_eval = homography_at_z(R, t, z_hold)
+        pred_all = project_uv_to_ground(H_eval, obs_corners[hold_mid])
         gt_c = world_map[hold_mid][1][:, :2].mean(axis=0)
         err_all = pred_all.mean(axis=0) - gt_c
         per_marker_res.append({
@@ -243,6 +288,17 @@ def solve_pose_and_homography(
     }
 
 
+def format_c_float(v: float) -> str:
+    """将浮点数格式化为合法 C11 单精度浮点字面量，防止整数值输出非法 0f / 123f。"""
+    if abs(v) < 1e-12:
+        v = 0.0
+    s = f"{v:.9g}"
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    s += "f"
+    return f"({s})" if v < 0.0 else s
+
+
 def format_c_macros(prefix: str, result: dict) -> str:
     pos = result["camera_pose_in_robot"]["position_mm"]
     H = result["H_norm_to_ground_z0_mm"]
@@ -253,9 +309,7 @@ def format_c_macros(prefix: str, result: dict) -> str:
     for r in range(3):
         for c in range(3):
             v = H[r][c]
-            v_str = f"({v:.9g}f)" if v < 0 else f"{v:.9g}f"
-            if r == 2 and c == 2:
-                v_str = "1.0f"
+            v_str = "1.0f" if (r == 2 and c == 2) else format_c_float(float(v))
             lines.append(f"#define VISION_CALIB_H_{prefix}_{r}{c} {v_str}")
     return "\n".join(lines)
 
@@ -289,6 +343,7 @@ def main() -> None:
     valid_ids = set(world_map.keys())
     print(f"标定地图缩放系数: scale_x={scale_x:.6f}, scale_y={scale_y:.6f}, z_sticker={args.z_sticker_mm:.2f} mm")
 
+    expected_size = (int(intr["image_width"]), int(intr["image_height"]))
     results: Dict[str, dict] = {}
     for pose_key, img_dir, out_path in [
         ("P1", args.p1_dir, args.out_p1),
@@ -296,7 +351,9 @@ def main() -> None:
     ]:
         if not img_dir:
             continue
-        n_frames, obs, counts = aggregate_observations(img_dir, dictionary, valid_ids)
+        n_frames, obs, counts = aggregate_observations(
+            img_dir, dictionary, valid_ids, expected_size=expected_size
+        )
         mids = sorted(obs.keys())
         if len(mids) < 2:
             raise RuntimeError(f"{pose_key} 有效检出标定码不足 2 个: {mids}")

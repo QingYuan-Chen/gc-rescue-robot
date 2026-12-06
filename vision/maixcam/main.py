@@ -336,8 +336,9 @@ class VisionNode:
                     time.sleep_ms(config.FAULT_REPORT_INTERVAL_MS)
                     continue
 
-                capture_ms = time.ticks_ms()
+                # 在阻塞等待 cam.read() 返回后再采样 capture_ms，避免把帧间 VSYNC 阻塞时间误计入 age_ms。
                 img = self._cam.read()
+                capture_ms = time.ticks_ms()
                 if img is None:
                     pkt = encode_detection(
                         session_id=self._session_id,
