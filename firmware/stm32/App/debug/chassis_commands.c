@@ -253,7 +253,7 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
         if (!set_heading_parameter(second, third, &config, false) ||
             !chassis_set_turn_config(&config))
         {
-            snprintf(response, capacity, "ERR turn parameter or range\r\n");
+            snprintf(response, capacity, "ERR turn parameter or range/busy\r\n");
             return true;
         }
         snprintf(response, capacity, "OK turn set %s=%s\r\n", second, third);
@@ -267,7 +267,7 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
         if (!set_heading_parameter(second, third, &config, true) ||
             !chassis_set_hold_config(&config))
         {
-            snprintf(response, capacity, "ERR hold parameter or range\r\n");
+            snprintf(response, capacity, "ERR hold parameter or range/busy\r\n");
             return true;
         }
         snprintf(response, capacity, "OK hold set %s=%s\r\n", second, third);

@@ -722,11 +722,29 @@ static void test_off_axis_scan_cli_and_estop(void)
     assert(saw_scan);
     assert(st.state == OPENING_IDLE && st.result == OPENING_RES_UNLOCKED && st.unlocked);
 
-    /* 3b. 配置门限校验：bump_clear >= obs_dist - 50 必须被拒收，防跳过 TO_CENTER 哨兵。 */
-    mission_opening_config_t bad_cfg;
-    mission_opening_get_config(&bad_cfg);
+    /* 3b. 配置门限校验：bump_clear >= obs_dist - 50 及速度/里程组合超 5000 ms 均须被拒收（P2-1）。 */
+    mission_opening_config_t orig_cfg, bad_cfg, ok_cfg;
+    mission_opening_get_config(&orig_cfg);
+    bad_cfg = orig_cfg;
     bad_cfg.bump_clear_mm = bad_cfg.obs_dist_mm;
     assert(!mission_opening_set_config(&bad_cfg));
+    /* 低速长距（150 mm/s 跑 1250 mm 匀速就需 8.33 s > 5000 ms）必须拒收。 */
+    bad_cfg = orig_cfg;
+    bad_cfg.v_bump_mm_s = 150.0f;
+    bad_cfg.obs_dist_mm = 1250.0f;
+    assert(!mission_opening_set_config(&bad_cfg));
+    /* 中高速过长距离（600 mm/s 跑 1800 mm 含减速与余量超 5000 ms）必须拒收。 */
+    bad_cfg = orig_cfg;
+    bad_cfg.v_bump_mm_s = 600.0f;
+    bad_cfg.obs_dist_mm = 1800.0f;
+    assert(!mission_opening_set_config(&bad_cfg));
+    /* 低速短距（150 mm/s 跑 450 mm，约 4.08 s <= 5000 ms）合法通过。 */
+    ok_cfg = orig_cfg;
+    ok_cfg.v_bump_mm_s = 150.0f;
+    ok_cfg.bump_clear_mm = 200.0f;
+    ok_cfg.obs_dist_mm = 450.0f;
+    assert(mission_opening_set_config(&ok_cfg));
+    assert(mission_opening_set_config(&orig_cfg));
 
     /* 3c. 运行中发 mission stop 立即急停中止。 */
     reset_sim(-1350.0, 1350.0, -45.0 * SIM_DEG_TO_RAD, ROBOT_MODE_RED);

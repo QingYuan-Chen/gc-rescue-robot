@@ -260,11 +260,18 @@ def solve_pose_and_homography(
             "fit_err_2d_mm": round(float(np.linalg.norm(err_all)), 3),
         })
 
-    loocv_arr = np.array(loocv_errs, dtype=np.float64) if loocv_errs else np.zeros((1, 2))
-    loocv_ex_rms = float(np.sqrt(np.mean(loocv_arr[:, 0] ** 2)))
-    loocv_ey_rms = float(np.sqrt(np.mean(loocv_arr[:, 1] ** 2)))
-    loocv_2d_rms = float(np.sqrt(np.mean(np.sum(loocv_arr ** 2, axis=1))))
-    loocv_2d_max = float(np.max(np.linalg.norm(loocv_arr, axis=1)))
+    loocv_evaluated = len(loocv_errs) > 0
+    if loocv_evaluated:
+        loocv_arr = np.array(loocv_errs, dtype=np.float64)
+        loocv_ex_rms = round(float(np.sqrt(np.mean(loocv_arr[:, 0] ** 2))), 3)
+        loocv_ey_rms = round(float(np.sqrt(np.mean(loocv_arr[:, 1] ** 2))), 3)
+        loocv_2d_rms = round(float(np.sqrt(np.mean(np.sum(loocv_arr ** 2, axis=1)))), 3)
+        loocv_2d_max = round(float(np.max(np.linalg.norm(loocv_arr, axis=1))), 3)
+    else:
+        loocv_ex_rms = None
+        loocv_ey_rms = None
+        loocv_2d_rms = None
+        loocv_2d_max = None
 
     return {
         "marker_ids": marker_ids,
@@ -279,10 +286,11 @@ def solve_pose_and_homography(
         "H_norm_to_ground_z0_mm": H_norm_to_ground.tolist(),
         "metrics_mm": {
             "corner_reproj_rms_px": round(reproj_rms_px, 4),
-            "loocv_ex_rms_mm": round(loocv_ex_rms, 3),
-            "loocv_ey_rms_mm": round(loocv_ey_rms, 3),
-            "loocv_2d_rms_mm": round(loocv_2d_rms, 3),
-            "loocv_2d_max_mm": round(loocv_2d_max, 3),
+            "loocv_evaluated": loocv_evaluated,
+            "loocv_ex_rms_mm": loocv_ex_rms,
+            "loocv_ey_rms_mm": loocv_ey_rms,
+            "loocv_2d_rms_mm": loocv_2d_rms,
+            "loocv_2d_max_mm": loocv_2d_max,
         },
         "per_marker": per_marker_res,
     }
@@ -302,9 +310,14 @@ def format_c_float(v: float) -> str:
 def format_c_macros(prefix: str, result: dict) -> str:
     pos = result["camera_pose_in_robot"]["position_mm"]
     H = result["H_norm_to_ground_z0_mm"]
+
+    def fmt_pos(v: float) -> str:
+        return f"({v:.3f}f)" if v < 0.0 else f"{v:.3f}f"
+
     lines = [
-        f"#define VISION_CALIB_{prefix}_CAM_X_MM {pos[0]:.3f}f",
-        f"#define VISION_CALIB_{prefix}_CAM_Y_MM ({pos[1]:.3f}f)" if pos[1] < 0 else f"#define VISION_CALIB_{prefix}_CAM_Y_MM {pos[1]:.3f}f",
+        f"#define VISION_CALIB_{prefix}_CAM_X_MM {fmt_pos(float(pos[0]))}",
+        f"#define VISION_CALIB_{prefix}_CAM_Y_MM {fmt_pos(float(pos[1]))}",
+        f"#define VISION_CALIB_{prefix}_CAM_Z_MM {fmt_pos(float(pos[2]))}",
     ]
     for r in range(3):
         for c in range(3):
@@ -366,11 +379,17 @@ def main() -> None:
         p = res["camera_pose_in_robot"]
         print(f"\n=== {pose_key} 解算结果 ({n_frames} 帧, {len(mids)} 个标定码 / {len(mids) * 4} 角点) ===")
         print(f"  相机位置(mm): {p['position_mm']}  俯角={p['pitch_down_deg']}° 偏航={p['yaw_left_deg']}° 横滚={p['roll_deg']}°")
-        print(
-            f"  重投影 RMS={m['corner_reproj_rms_px']:.3f} px | "
-            f"LOOCV: ex={m['loocv_ex_rms_mm']:.3f} mm, ey={m['loocv_ey_rms_mm']:.3f} mm, "
-            f"2D_rms={m['loocv_2d_rms_mm']:.3f} mm, max={m['loocv_2d_max_mm']:.3f} mm"
-        )
+        if m.get("loocv_evaluated"):
+            print(
+                f"  重投影 RMS={m['corner_reproj_rms_px']:.3f} px | "
+                f"LOOCV: ex={m['loocv_ex_rms_mm']:.3f} mm, ey={m['loocv_ey_rms_mm']:.3f} mm, "
+                f"2D_rms={m['loocv_2d_rms_mm']:.3f} mm, max={m['loocv_2d_max_mm']:.3f} mm"
+            )
+        else:
+            print(
+                f"  重投影 RMS={m['corner_reproj_rms_px']:.3f} px | "
+                "LOOCV: N/A (标定码少于 3 个，未评估留一误差)"
+            )
         print(f"\n  --- 可粘贴至 vision_calib_config.h ({pose_key}) ---")
         print(format_c_macros(pose_key, res))
 

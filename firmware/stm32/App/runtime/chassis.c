@@ -620,6 +620,12 @@ bool chassis_set_turn_config(const chassis_turn_config_t *config)
 {
     if (!heading_control_config_valid(config)) { return false; }
     taskENTER_CRITICAL();
+    /* 禁止在底盘运行期间热改转向环参数，避免扰动在用控制环路。 */
+    if (status.mode != CHASSIS_IDLE)
+    {
+        taskEXIT_CRITICAL();
+        return false;
+    }
     turn_config = *config;
     taskEXIT_CRITICAL();
     return true;
@@ -629,6 +635,12 @@ bool chassis_set_hold_config(const chassis_hold_config_t *config)
 {
     if (!heading_control_config_valid(config)) { return false; }
     taskENTER_CRITICAL();
+    /* 禁止在底盘运行期间热改保向环参数，避免扰动在用控制环路。 */
+    if (status.mode != CHASSIS_IDLE)
+    {
+        taskEXIT_CRITICAL();
+        return false;
+    }
     hold_config = *config;
     taskEXIT_CRITICAL();
     return true;

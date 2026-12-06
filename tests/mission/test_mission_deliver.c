@@ -2,6 +2,7 @@
 #include "config/chassis_config.h"
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
+#include "config/vision_config.h"
 #include "config/wheel_config.h"
 #include "debug/capture_commands.h"
 #include "debug/deliver_commands.h"
@@ -1489,6 +1490,69 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(turn_away_close_ms > 0U && turn_away_motion_ms > 0U);
     assert((turn_away_motion_ms - turn_away_close_ms) >= MISSION_GRIPPER_CLOSE_MS);
+
+    /* 6p. 附件 P2-9 回归：制动期间曝光（motion_history steady=false）、停稳后才到达的在途帧，
+     *     即使此时 wheel_io_is_stopped()==true 也绝不能进入隔板对齐 3 帧锁定；仅停稳后拍到的稳态帧才可锁。 */
+    reset_sim(800.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    /* 用真实底盘起速 + 主动电制动制造一段非稳态制动历史，待完全停稳后再启动静态对齐。 */
+    assert(chassis_start_vw(300.0f, 0.0f, 500U));
+    for (unsigned i = 0U; i < 6U; i++)
+    {
+        step_10ms();
+    }
+    const uint32_t brake_mid_ms = sim_ms;
+    chassis_brake_stop();
+    for (unsigned i = 0U; i < 30U && !wheel_io_is_stopped(); i++)
+    {
+        step_10ms();
+    }
+    const double stopped_x_mm = sim_x_mm;
+    assert(wheel_io_is_stopped());
+    assert(!motion_history_was_steady_at(brake_mid_ms));
+
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    /* 推进 2 拍完成 PREPARE 进入静止 DELIVER_ALIGN_DIVIDER。 */
+    step_10ms();
+    step_10ms();
+    mission_deliver_get_status(&st);
+    assert(st.state == DELIVER_ALIGN_DIVIDER && wheel_io_is_stopped());
+
+    /* 连续注入 4 帧在制动瞬间曝光、停稳后到达且新鲜（age<250ms）的畸变在途帧（故意把基地偏移 350 mm）。 */
+    for (unsigned i = 0U; i < 4U; i++)
+    {
+        vision_target_t tgts[4];
+        uint8_t n = append_base_and_divider(base_x - 350.0, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+        const uint32_t desired_delay = sim_ms - brake_mid_ms;
+        const uint16_t age_ms = (desired_delay > 13U) ? (uint16_t)(desired_delay - 13U) : 10U;
+        assert(age_ms < VISION_OBS_MAX_AGE_MS);
+        inject_frame_ex(tgts, n, age_ms, VISION_STATUS_OK);
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    /* 所有制动在途帧必须被拒收：仍留在 DELIVER_ALIGN_DIVIDER 且未锁定被污染坐标。 */
+    assert(st.state == DELIVER_ALIGN_DIVIDER && st.divider_x_mm == 0.0f);
+
+    /* 再补发停稳后的真实稳态帧（age=10 ms），应正常锁定真实隔板距离并完成投递。 */
+    float first_locked_div_x = 0.0f;
+    for (unsigned step = 0U; step < 1200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (first_locked_div_x == 0.0f && cur.divider_x_mm > 0.0f)
+        {
+            first_locked_div_x = cur.divider_x_mm;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame_ex(tgts, n, 10U, VISION_STATUS_OK);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabsf(first_locked_div_x - (float)(base_x - stopped_x_mm)) < 25.0f);
 }
 
 int main(void)

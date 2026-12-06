@@ -315,6 +315,29 @@ int main(void)
     chassis_get_status(&status);
     assert(braked && status.mode == CHASSIS_IDLE && status.stop_reason == 2U);
 
+    /* P1-8 回归：底盘运动中禁止热改转向/保向环参数，空闲态恢复可写。 */
+    tick = 90000U;
+    heading = (heading_status_t){.valid = true, .fresh = true, .yaw_rad = 0.0f};
+    chassis_turn_config_t tc_orig, tc_new, tc_chk;
+    chassis_hold_config_t hc_orig, hc_new, hc_chk;
+    chassis_get_turn_config(&tc_orig);
+    chassis_get_hold_config(&hc_orig);
+    tc_new = tc_orig;
+    tc_new.kp = 4.2f;
+    hc_new = hc_orig;
+    hc_new.kp = 1.8f;
+    assert(chassis_start_turn(45.0f));
+    assert(!chassis_set_turn_config(&tc_new));
+    assert(!chassis_set_hold_config(&hc_new));
+    chassis_get_turn_config(&tc_chk);
+    chassis_get_hold_config(&hc_chk);
+    assert(fabsf(tc_chk.kp - tc_orig.kp) < 1e-4f && fabsf(hc_chk.kp - hc_orig.kp) < 1e-4f);
+    chassis_stop();
+    assert(chassis_set_turn_config(&tc_new));
+    assert(chassis_set_hold_config(&hc_new));
+    assert(chassis_set_turn_config(&tc_orig));
+    assert(chassis_set_hold_config(&hc_orig));
+
     assert(critical == 0U);
     puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");
     return 0;

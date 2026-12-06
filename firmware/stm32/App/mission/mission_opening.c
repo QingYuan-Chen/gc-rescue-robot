@@ -88,30 +88,54 @@ static mission_opening_config_t default_config(void)
     };
 }
 
+/* 梯形/三角形加减速行程估时（含 700 ms 越带阻力与余量），同时用于配置组合校验与直行超时计算。 */
+static uint32_t calc_raw_opening_drive_timeout_ms(float v_mm_s, float dist_mm)
+{
+    const float a_acc = 850.0f;
+    const float a_dec = CHASSIS_STRAIGHT_DECEL_MM_S2;
+    const float inv_a_sum = (1.0f / a_acc) + (1.0f / a_dec);
+    const float ramp_dist = 0.5f * v_mm_s * v_mm_s * inv_a_sum;
+    float travel_s;
+    if (dist_mm >= ramp_dist)
+    {
+        travel_s = (dist_mm / v_mm_s) + 0.5f * v_mm_s * inv_a_sum;
+    }
+    else
+    {
+        travel_s = sqrtf(2.0f * dist_mm * inv_a_sum);
+    }
+    return (uint32_t)(travel_s * 1000.0f + 0.5f) + 700U;
+}
+
 static bool config_valid(const mission_opening_config_t *c)
 {
     if (c == NULL)
     {
         return false;
     }
-    return isfinite(c->v_bump_mm_s) && c->v_bump_mm_s >= 150.0f &&
-           c->v_bump_mm_s <= CHASSIS_MAX_LINEAR_SPEED_MM_S &&
-           isfinite(c->bump_clear_mm) && c->bump_clear_mm >= 150.0f &&
-           c->bump_clear_mm <= 1200.0f &&
-           isfinite(c->obs_dist_mm) && c->obs_dist_mm >= 300.0f &&
-           c->obs_dist_mm <= 1800.0f &&
-           (c->bump_clear_mm + 50.0f) <= c->obs_dist_mm &&
-           isfinite(c->obs_stop_x_mm) && c->obs_stop_x_mm >= 260.0f &&
-           c->obs_stop_x_mm <= 900.0f &&
-           isfinite(c->obs_corridor_y_mm) && c->obs_corridor_y_mm >= 80.0f &&
-           c->obs_corridor_y_mm <= 400.0f;
+    const bool bounds_ok =
+        isfinite(c->v_bump_mm_s) && c->v_bump_mm_s >= 150.0f &&
+        c->v_bump_mm_s <= CHASSIS_MAX_LINEAR_SPEED_MM_S &&
+        isfinite(c->bump_clear_mm) && c->bump_clear_mm >= 150.0f &&
+        c->bump_clear_mm <= 1200.0f &&
+        isfinite(c->obs_dist_mm) && c->obs_dist_mm >= 300.0f &&
+        c->obs_dist_mm <= 1800.0f &&
+        (c->bump_clear_mm + 50.0f) <= c->obs_dist_mm &&
+        isfinite(c->obs_stop_x_mm) && c->obs_stop_x_mm >= 260.0f &&
+        c->obs_stop_x_mm <= 900.0f &&
+        isfinite(c->obs_corridor_y_mm) && c->obs_corridor_y_mm >= 80.0f &&
+        c->obs_corridor_y_mm <= 400.0f;
+    if (!bounds_ok)
+    {
+        return false;
+    }
+    return calc_raw_opening_drive_timeout_ms(c->v_bump_mm_s, c->obs_dist_mm) <=
+           CHASSIS_COMMAND_MAX_MS;
 }
 
 static uint32_t calc_opening_drive_timeout_ms(float v_mm_s, float dist_mm)
 {
-    const float cruise_ms = (dist_mm * 1000.0f) / v_mm_s;
-    const float decel_ms = (v_mm_s * 1000.0f) / CHASSIS_STRAIGHT_DECEL_MM_S2;
-    uint32_t timeout_ms = (uint32_t)(cruise_ms + decel_ms) + 1500U;
+    uint32_t timeout_ms = calc_raw_opening_drive_timeout_ms(v_mm_s, dist_mm);
     if (timeout_ms < MISSION_OPENING_DRIVE_TIMEOUT_MS)
     {
         timeout_ms = MISSION_OPENING_DRIVE_TIMEOUT_MS;

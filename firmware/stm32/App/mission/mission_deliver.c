@@ -1441,8 +1441,9 @@ static void step_align_divider(uint32_t now_ms)
         return;
     }
 
-    /* 反俯仰门控：仅在静止或曝光时刻 capture_ms 处于匀速稳态下采信贴地隔板坐标与 r 值。 */
-    if (!wheel_io_is_stopped() && !motion_history_was_steady_at(capture_ms))
+    /* 反俯仰门控：仅在曝光时刻 capture_ms 处于静止或匀速稳态下采信贴地隔板坐标与 r 值，
+     * 即使当前时刻车轮已停稳，也绝不采纳制动瞬间拍到的在途帧。 */
+    if (!motion_history_was_steady_at(capture_ms))
     {
         return;
     }

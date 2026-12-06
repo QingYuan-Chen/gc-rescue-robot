@@ -2,6 +2,7 @@
 #include "approach_commands.h"
 #include "capture_commands.h"
 #include "chassis_commands.h"
+#include "cli_guard.h"
 #include "deliver_commands.h"
 #include "mission_commands.h"
 #include "motor_commands.h"
@@ -59,101 +60,10 @@ static bool any_mission_active(void)
            deliver_commands_auto_active();
 }
 
-static size_t extract_cli_tokens(const char *line, char toks[3][16])
+static bool cli_is_busy_or_armed(void)
 {
-    size_t n = 0U;
-    const char *p = line;
-    while (n < 3U)
-    {
-        while (*p == ' ' || *p == '\t' || *p == ':')
-        {
-            p++;
-        }
-        if (*p == '\0')
-        {
-            break;
-        }
-        size_t len = 0U;
-        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != ':')
-        {
-            if (len + 1U < 16U)
-            {
-                toks[n][len++] = *p;
-            }
-            p++;
-        }
-        toks[n][len] = '\0';
-        n++;
-    }
-    return n;
-}
-
-static bool is_motion_or_mission_start_cmd(const char *line)
-{
-    char toks[3][16] = {{0}, {0}, {0}};
-    const size_t n = extract_cli_tokens(line, toks);
-    if (n == 0U)
-    {
-        return false;
-    }
-    const char *t0 = toks[0];
-    const char *t1 = (n >= 2U) ? toks[1] : "";
-    const char *t2 = (n >= 3U) ? toks[2] : "";
-
-    if (strcmp(t0, "motor") == 0)
-    {
-        return n >= 2U && strcmp(t1, "status") != 0 && strcmp(t1, "stop") != 0;
-    }
-    if (strcmp(t0, "speed") == 0)
-    {
-        return n >= 2U && strcmp(t1, "get") != 0 && strcmp(t1, "stop") != 0;
-    }
-    if (strcmp(t0, "chassis") == 0)
-    {
-        if (strcmp(t1, "vw") == 0 || strcmp(t1, "straight") == 0)
-        {
-            return true;
-        }
-        if (strcmp(t1, "push") == 0)
-        {
-            return strcmp(t2, "get") != 0;
-        }
-        if (strcmp(t1, "turn") == 0)
-        {
-            return strcmp(t2, "get") != 0 && strcmp(t2, "set") != 0;
-        }
-        return false;
-    }
-    if (strcmp(t0, "straight") == 0)
-    {
-        return true;
-    }
-    if (strcmp(t0, "turn") == 0)
-    {
-        return n >= 2U && strcmp(t1, "get") != 0 && strcmp(t1, "set") != 0;
-    }
-    if (strcmp(t0, "approach") == 0)
-    {
-        return strcmp(t1, "start") == 0;
-    }
-    if (strcmp(t0, "capture") == 0)
-    {
-        return strcmp(t1, "start") == 0 || strcmp(t1, "auto") == 0;
-    }
-    if (strcmp(t0, "deliver") == 0)
-    {
-        return strcmp(t1, "start") == 0 || strcmp(t1, "push") == 0 ||
-               strcmp(t1, "auto") == 0 || strcmp(t1, "anchor") == 0;
-    }
-    if (strcmp(t0, "mission") == 0)
-    {
-        return strcmp(t1, "first") == 0;
-    }
-    if (strcmp(t0, "servo") == 0)
-    {
-        return n >= 2U && strcmp(t1, "get") != 0;
-    }
-    return false;
+    const robot_ui_state_t ui_state = mode_ui_get_ui_state();
+    return any_mission_active() || ui_state == ROBOT_UI_ARMED || ui_state == ROBOT_UI_RUNNING;
 }
 
 static void report_status(void)
@@ -311,7 +221,7 @@ static void report_servo(void)
 
 static void execute_servo_command(const char *args)
 {
-    if (any_mission_active() || mode_ui_get_ui_state() == ROBOT_UI_ARMED)
+    if (cli_is_busy_or_armed())
     {
         write_text("ERR servo busy (mission/armed)\r\n");
         return;
@@ -424,9 +334,8 @@ static void execute_line(char *line)
     {
         return;
     }
-    /* 任务运行中或待发武装态下统一拒绝一切运动/舵机/子任务启动命令（放行 stop/get/status 等查询与急停）。 */
-    if ((any_mission_active() || mode_ui_get_ui_state() == ROBOT_UI_ARMED) &&
-        is_motion_or_mission_start_cmd(line))
+    /* 任务运行中或待发武装态下启用严格白名单：仅放行查询、停止与纯串口遥测，拒绝一切控制与参数写入。 */
+    if (cli_is_busy_or_armed() && !cli_guard_allows_when_busy(line))
     {
         write_text("ERR rejected (mission active or armed)\r\n");
         return;

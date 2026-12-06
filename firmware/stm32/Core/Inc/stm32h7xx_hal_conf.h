@@ -165,7 +165,9 @@
   * @brief This is the HAL system configuration section
   */
 #define  VDD_VALUE                    (3300UL) /*!< Value of VDD in mv */
-#define  TICK_INT_PRIORITY            (15UL) /*!< tick interrupt priority */
+/* TIM6 时基与电机守护中断优先级设为 5（与 FreeRTOS MAX_SYSCALL 齐平），高于 TIM7(6) 与各 UART(7)，
+ * 防止外设中断风暴饿死电机守护，同时仍受 taskENTER_CRITICAL 屏蔽以保证电机临界区无竞态。 */
+#define  TICK_INT_PRIORITY            (5UL) /*!< tick interrupt priority */
 #define  USE_RTOS                     0
 #define  USE_SD_TRANSCEIVER           0U               /*!< use uSD Transceiver */
 #define  USE_SPI_CRC	              0U               /*!< use CRC in SPI */
