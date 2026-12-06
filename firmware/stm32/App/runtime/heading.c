@@ -27,6 +27,12 @@ static float wrap_pi(float value)
     return value;
 }
 
+static uint32_t clamped_age_ms(uint32_t now_ms, uint32_t ts_ms)
+{
+    const int32_t dt = (int32_t)(now_ms - ts_ms);
+    return (dt < 0) ? 0U : (uint32_t)dt;
+}
+
 void heading_init(void)
 {
     latest = (heading_status_t){0};
@@ -106,8 +112,8 @@ void heading_update(uint32_t now_ms)
         latest.gyro_frames = imu.gyro_frames;
     }
 
-    latest.age_ms = now_ms - imu.angle_ms;
-    const uint32_t gyro_age = now_ms - imu.gyro_ms;
+    latest.age_ms = clamped_age_ms(now_ms, imu.angle_ms);
+    const uint32_t gyro_age = clamped_age_ms(now_ms, imu.gyro_ms);
     const bool frames_ok = has_angle && imu.receiving &&
                            imu.angle_frames != 0U && imu.gyro_frames != 0U;
     /* 超过 STALE 视为短时丢帧（降级保持），超过 TIMEOUT 才判航向失联；单帧毛刺不拉低 valid。 */

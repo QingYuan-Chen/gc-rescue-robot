@@ -99,6 +99,13 @@ int main(void)
     heading_get_status(&status);
     assert(status.fresh && status.valid);
 
+    /* 中断更新晚于任务入口采样（angle_ms / gyro_ms = now_ms + 1）不得无符号下溢误判失联。 */
+    imu.angle_ms = now_ms + 1U;
+    imu.gyro_ms = now_ms + 1U;
+    heading_update(now_ms);
+    heading_get_status(&status);
+    assert(status.age_ms == 0U && status.fresh && status.valid);
+
     assert(critical == 0U);
     puts("PASS: heading unwrap, two-stage jump filter and tiered timeout");
     return 0;

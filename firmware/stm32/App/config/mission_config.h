@@ -133,7 +133,7 @@
 /* 倒车复核残留判定：divider_x 已位于 30 mm 紫色斜坡内沿，仅将前缘落在斜坡上/坡外（<= divider_x - 8 mm）判为残留，
  * 避免刚越过斜坡停在基地前内沿的浅推物块被误判补推；可通过 deliver set resid_x <mm> 在线微调。 */
 #define MISSION_DELIVER_RESIDUAL_EXTRA_X_MM (-8.0f)
-#define MISSION_DELIVER_RESIDUAL_HALF_Y_MM 120.0f
+#define MISSION_DELIVER_RESIDUAL_HALF_Y_MM 150.0f
 #define MISSION_DELIVER_SEARCH_TIMEOUT_MS 8000U
 #define MISSION_DELIVER_APPROACH_TIMEOUT_MS 8000U
 #define MISSION_DELIVER_ALIGN_TIMEOUT_MS 7000U

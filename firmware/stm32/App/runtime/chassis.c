@@ -25,6 +25,7 @@ static uint32_t started_ms, last_update_ms, duration_ms, stop_started_ms;
 static int64_t distance_start_left, distance_start_right;
 static float straight_target_v_mm_s, straight_stop_v_mm_s;
 static bool straight_stopping;
+static bool straight_timed_out;
 static chassis_push_metrics_t push_metrics;
 static int64_t push_start_left, push_start_right;
 static bool push_tracking;
@@ -66,6 +67,7 @@ static chassis_hold_config_t default_hold_config(void)
 static void reset_straight_stop_state(void)
 {
     straight_stopping = false;
+    straight_timed_out = false;
     stop_started_ms = 0U;
     straight_target_v_mm_s = 0.0f;
     straight_stop_v_mm_s = 0.0f;
@@ -460,6 +462,7 @@ void chassis_step(uint32_t now_ms)
         {
             if (!straight_stopping)
             {
+                straight_timed_out = (status.distance_target_mm > 0.0f);
                 begin_straight_stop(now_ms);
             }
         }
@@ -512,9 +515,10 @@ void chassis_step(uint32_t now_ms)
         float v_cmd = straight_target_v_mm_s;
         if (straight_stopping)
         {
+            const uint8_t stop_code = straight_timed_out ? 2U : 1U;
             if (now_ms - stop_started_ms >= CHASSIS_STRAIGHT_STOP_TIMEOUT_MS)
             {
-                finish_brake(1U);
+                finish_brake(stop_code);
                 return;
             }
             const float clamped_dt_ms = dt_ms > 100U ? 100.0f : (float)dt_ms;
@@ -533,7 +537,7 @@ void chassis_step(uint32_t now_ms)
             }
             if (fabsf(straight_stop_v_mm_s) <= CHASSIS_STRAIGHT_STOP_V_MM_S)
             {
-                finish_brake(1U);
+                finish_brake(stop_code);
                 return;
             }
             v_cmd = straight_stop_v_mm_s;

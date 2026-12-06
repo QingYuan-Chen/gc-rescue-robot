@@ -11,6 +11,7 @@ typedef struct
     bool has_session;
     uint8_t session_id;
     uint16_t last_seq;
+    uint32_t last_rx_ms;
     bool has_det;
     uint8_t det_flags;
     uint8_t det_session_id;
@@ -29,13 +30,16 @@ void vision_obs_init(void)
     taskEXIT_CRITICAL();
 }
 
-static bool accept_sequence_locked(uint8_t session_id, uint16_t seq)
+static bool accept_sequence_locked(uint32_t rx_ms, const vision_frame_t *frame)
 {
+    const uint8_t session_id = frame->session_id;
+    const uint16_t seq = frame->seq;
     if (!state.has_session)
     {
         state.has_session = true;
         state.session_id = session_id;
         state.last_seq = seq;
+        state.last_rx_ms = rx_ms;
         return true;
     }
 
@@ -45,10 +49,24 @@ static bool accept_sequence_locked(uint8_t session_id, uint16_t seq)
         state.stats.session_reboots++;
         state.session_id = session_id;
         state.last_seq = seq;
+        state.last_rx_ms = rx_ms;
         return true;
     }
 
+    const int32_t silence_dt = (int32_t)(rx_ms - state.last_rx_ms);
+    const bool hello_reboot =
+        (frame->msg_type == VISION_MSG_HELLO && state.stats.has_hello &&
+         frame->payload.hello.uptime_ms < state.stats.last_hello.uptime_ms);
     const int16_t delta = (int16_t)(seq - state.last_seq);
+    if (hello_reboot || (delta <= 0 && silence_dt > (int32_t)VISION_FRAME_TIMEOUT_MS))
+    {
+        /* 同 session_id 重启或超断流窗口后的序号重置，避免长时间误拒新帧黑屏。 */
+        state.stats.session_reboots++;
+        state.last_seq = seq;
+        state.last_rx_ms = rx_ms;
+        return true;
+    }
+
     if (delta == 0)
     {
         state.stats.dup_frames++;
@@ -64,6 +82,7 @@ static bool accept_sequence_locked(uint8_t session_id, uint16_t seq)
         state.stats.dropped_frames += (uint32_t)(delta - 1);
     }
     state.last_seq = seq;
+    state.last_rx_ms = rx_ms;
     return true;
 }
 
@@ -76,7 +95,7 @@ bool vision_obs_on_frame(uint32_t rx_ms, const vision_frame_t *frame)
 
     bool accepted = false;
     taskENTER_CRITICAL();
-    if (accept_sequence_locked(frame->session_id, frame->seq))
+    if (accept_sequence_locked(rx_ms, frame))
     {
         accepted = true;
         if (frame->msg_type == VISION_MSG_HELLO)
@@ -178,7 +197,8 @@ void vision_obs_get_snapshot(uint32_t now_ms, vision_snapshot_t *out)
         return;
     }
 
-    const uint32_t rx_elapsed_ms = now_ms - rx_ms;
+    const int32_t rx_dt = (int32_t)(now_ms - rx_ms);
+    const uint32_t rx_elapsed_ms = (rx_dt < 0) ? 0U : (uint32_t)rx_dt;
     const uint32_t base_age_ms = (uint32_t)det.age_ms + VISION_UART_WIRE_DELAY_MS;
     const uint32_t obs_age_ms = (rx_elapsed_ms > UINT32_MAX - base_age_ms)
                                     ? UINT32_MAX

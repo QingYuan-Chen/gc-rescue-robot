@@ -257,14 +257,26 @@ int main(void)
                                           &haz));
     assert_near(haz.x_mm, 386.39f, 0.25f);
 
-    /* 底边贴底的蓝块（已非常近）同样触发走廊报警。 */
+    /* 底边贴底的蓝块（已非常近）即使 max_x < 194 mm 同样触发走廊报警。 */
     snap.detection.targets[0] = (vision_target_t){
         .class_id = VISION_CLASS_BLUE_CUBE, .score_permille = 800U,
         .cx = 320U, .cy = 460U, .w = 80U, .h = 50U};
     assert(vision_geo_has_corridor_hazard(&snap, &servo_p0, 1500U, VISION_MASK_BLUE_ONLY,
-                                          VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, 500.0f, 150.0f,
+                                          VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, 140.0f, 150.0f,
                                           &haz));
     assert_near(haz.x_mm, 193.97f, 0.5f);
+
+    /* 宽合并蓝块中心在走廊外（|y| > 150 mm），但内侧边缘已侵入走廊，也必须报警。 */
+    snap.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_BLUE_CUBE, .score_permille = 800U,
+        .cx = 90U, .cy = 210U, .w = 140U, .h = 60U};
+    assert(vision_geo_has_corridor_hazard(&snap, &servo_p0, 1500U, VISION_MASK_BLUE_ONLY,
+                                          VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, 500.0f, 150.0f,
+                                          &haz));
+
+    /* now_ms 早于 gimbal_changed_ms（跨任务 1 ms 节拍差或切档前旧帧）必须仍判为未稳态。 */
+    const servo_status_t servo_future = make_settled_servo(SERVO_GIMBAL_SEARCH, 1505U);
+    assert(vision_geo_is_settling(&servo_future, 1500U));
 
     /* 7. M4 投递倒车复核：区左半区入区确认 + 门口/紫色围栏残留检测（含合并宽框）+ 异侧不误计。 */
     snap.detection.target_count = 4U;
@@ -307,10 +319,30 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 850U,
         .cx = 190U, .cy = 240U, .w = 110U, .h = 40U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -8.0f, 120.0f, VISION_MASK_GREEN_ONLY,
+                                -8.0f, 150.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 1U);
+
+    /* 门口外物块上半身重叠基地框（cy <= base_b 但接地底边 v_bot > base_b）绝不得误计入 in_slot。 */
+    snap.detection.target_count = 3U;
+    snap.detection.targets[2] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
+        .cx = 230U, .cy = 250U, .w = 40U, .h = 40U}; /* v_bot=270 > base_b=260 */
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                -8.0f, 150.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
+
+    /* 无隔板兜底校验：倒车后卡在 540 mm 斜坡上的物块（v_bot=165 -> X≈540 mm）仍须判为残留。 */
+    snap.detection.target_count = 1U;
+    snap.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
+        .cx = 320U, .cy = 150U, .w = 34U, .h = 30U};
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                -8.0f, 150.0f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(!dv.divider_valid && dv.residual_count == 1U && dv.in_slot_count == 0U);
 
     puts("PASS: vision_geo M1+M4 (OpenCV parity, settling, merged-box, mask/cost, base nav, hazard, drop verify)");
     return 0;

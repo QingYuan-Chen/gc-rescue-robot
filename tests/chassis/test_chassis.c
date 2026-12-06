@@ -299,6 +299,22 @@ int main(void)
     assert(fabsf(pm.slide_mm - 54.0f) < 0.5f);
     assert(fabsf(pm.total_mm - 405.0f) < 0.5f);
 
+    /* 带目标里程直行卡滞超时（未到达 target_mm）：减速停稳后应报 stop_reason=2（超时）而非 1（正常到达）。 */
+    tick = 80000U;
+    braked = false;
+    wheel.speed[0].effective_rpm = 40.0f;
+    wheel.speed[1].effective_rpm = 40.0f;
+    assert(chassis_start_straight(300.0f, 500U, 800.0f));
+    tick = 80500U;
+    chassis_step(tick);
+    for (unsigned i = 0U; i < 80U && !braked; i++)
+    {
+        tick += 20U;
+        chassis_step(tick);
+    }
+    chassis_get_status(&status);
+    assert(braked && status.mode == CHASSIS_IDLE && status.stop_reason == 2U);
+
     assert(critical == 0U);
     puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");
     return 0;

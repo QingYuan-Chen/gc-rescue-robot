@@ -142,7 +142,13 @@ bool vision_geo_is_settling(const servo_status_t *servo, uint32_t now_ms)
     {
         return false;
     }
-    return (uint32_t)(now_ms - servo->gimbal_changed_ms) < VISION_GIMBAL_SETTLE_MS;
+    const int32_t dt = (int32_t)(now_ms - servo->gimbal_changed_ms);
+    if (dt < 0)
+    {
+        /* 查询时刻早于切档时刻（60 s 窗口内）仍视为未稳态，防无符号下溢误放行。 */
+        return (uint32_t)(servo->gimbal_changed_ms - now_ms) <= 60000U;
+    }
+    return (uint32_t)dt < VISION_GIMBAL_SETTLE_MS;
 }
 
 vision_geo_status_t vision_geo_project_pixel(servo_gimbal_pose_t gimbal_pose, uint16_t img_w,
@@ -591,6 +597,7 @@ bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_s
 
         const int32_t top = (int32_t)t->cy - (int32_t)(t->h / 2U);
         const int32_t bot = top + (int32_t)t->h;
+        const bool bottom_clipped = (bot >= (int32_t)snap->detection.img_h - 4);
         float v_px = (float)bot;
         const float max_v = (snap->detection.img_h > 0U) ? (float)(snap->detection.img_h - 1U) : 0.0f;
         if (v_px > max_v)
@@ -602,8 +609,36 @@ bool vision_geo_has_corridor_hazard(const vision_snapshot_t *snap, const servo_s
         const vision_geo_status_t st = vision_geo_project_pixel(
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
             (float)t->cx, v_px, &pt);
-        if (vision_geo_is_valid(st) && pt.x_mm > 0.0f && pt.x_mm <= max_x_mm &&
-            fabsf(pt.y_mm) <= half_width_y_mm)
+        if (!vision_geo_is_valid(st) || pt.x_mm <= 0.0f ||
+            (!bottom_clipped && pt.x_mm > max_x_mm))
+        {
+            continue;
+        }
+
+        /* 同时投影底边左右角，防止合并蓝块或偏心蓝块中心在走廊外但边缘已侵入车宽。 */
+        float y_min = pt.y_mm;
+        float y_max = pt.y_mm;
+        const float max_u = (snap->detection.img_w > 0U) ? (float)(snap->detection.img_w - 1U) : 0.0f;
+        const float u_l = clamp_f((float)t->cx - 0.5f * (float)t->w, 0.0f, max_u);
+        const float u_r = clamp_f((float)t->cx + 0.5f * (float)t->w, 0.0f, max_u);
+        vision_geo_point_t pt_l;
+        vision_geo_point_t pt_r;
+        if (vision_geo_is_valid(vision_geo_project_pixel(
+                servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
+                u_l, v_px, &pt_l)))
+        {
+            if (pt_l.y_mm < y_min) { y_min = pt_l.y_mm; }
+            if (pt_l.y_mm > y_max) { y_max = pt_l.y_mm; }
+        }
+        if (vision_geo_is_valid(vision_geo_project_pixel(
+                servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
+                u_r, v_px, &pt_r)))
+        {
+            if (pt_r.y_mm < y_min) { y_min = pt_r.y_mm; }
+            if (pt_r.y_mm > y_max) { y_max = pt_r.y_mm; }
+        }
+
+        if (y_min <= half_width_y_mm && y_max >= -half_width_y_mm)
         {
             if (!found || pt.x_mm < nearest.x_mm)
             {
@@ -739,32 +774,11 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
             (float)t->cx, v_bot, &pt));
 
-        /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）。
-         *    divider_x 已位于斜坡内沿，默认 residual_extra_x_mm <= 0 时叠加纯框下沿辅判：
-         *    物块下沿须不高于隔板前底沿且贴近基地框前外沿带（base_b - 16..24 px），
-         *    防止 20 mm 紫边框遮挡隔板底边致测距偏远时把浅入区物块误判为残留。 */
-        bool near_base_front = true;
-        if (residual_extra_x_mm <= 0.0f)
-        {
-            if (div_best != NULL)
-            {
-                const float div_v_bot = (float)div_best->cy + 0.5f * (float)div_best->h;
-                if (v_bot < div_v_bot)
-                {
-                    near_base_front = false;
-                }
-            }
-            if (out->own_base_seen)
-            {
-                const float bottom_band_px = clamp_f(0.25f * (float)own_best->h, 16.0f, 24.0f);
-                if (v_bot < (float)base_b - bottom_band_px)
-                {
-                    near_base_front = false;
-                }
-            }
-        }
+        /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）：
+         *    直接基于去畸变地面投影距离判定，避免桶形畸变与 5° 航向偏角下的原始像素 v_bot 误抑制；
+         *    隔板不可用时按 600 mm 兜底覆盖倒车 350 mm 后的全斜坡区（500～575 mm）。 */
         bool is_residual = false;
-        if (pt_ok && near_base_front)
+        if (pt_ok)
         {
             if (out->divider_valid)
             {
@@ -774,7 +788,7 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
                     is_residual = true;
                 }
             }
-            else if (pt.x_mm <= 480.0f && fabsf(pt.y_mm) <= residual_half_y_mm + 20.0f)
+            else if (pt.x_mm <= 600.0f && fabsf(pt.y_mm) <= residual_half_y_mm + 20.0f)
             {
                 is_residual = true;
             }
@@ -785,17 +799,21 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             continue;
         }
 
-        /* 2) 本方基地目标半区入区确认：框中心在本方基地框内且位于隔板目标侧。 */
+        /* 2) 本方基地目标半区入区确认：校验接地底边中点 (cx, v_bot) 落在本方基地框内且位于隔板目标侧，
+         *    并要求地面前向距严禁落在残留线之前，防门口外或卡坡物块误计入区导致首趟误解锁。 */
         if (out->own_base_seen && div_best != NULL)
         {
             const int32_t cx = (int32_t)t->cx;
-            const int32_t cy = (int32_t)t->cy;
+            const int32_t bot_i = (int32_t)v_bot;
             const bool in_base = (cx >= base_l) && (cx <= base_r) &&
-                                 (cy >= base_t) && (cy <= base_b);
+                                 (bot_i >= base_t) && (bot_i <= base_b);
             const bool on_side = (slot_side == VISION_BASE_SIDE_LEFT)
                                      ? (cx < (int32_t)div_best->cx)
                                      : (cx > (int32_t)div_best->cx);
-            if (in_base && on_side)
+            const bool past_front =
+                !pt_ok || !out->divider_valid ||
+                pt.x_mm > out->divider_x_mm + residual_extra_x_mm;
+            if (in_base && on_side && past_front)
             {
                 out->in_slot_count++;
             }

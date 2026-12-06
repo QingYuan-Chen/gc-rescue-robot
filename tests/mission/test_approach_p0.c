@@ -403,12 +403,12 @@ static void test_full_closed_loop_and_cli(void)
             vision_target_t t;
             double wx = tgt_wx;
             double wy = tgt_wy;
-            /* 在稳定后第 2 帧故意加入 +60 mm 单帧毛刺，验证 3 帧中值锁点能滤除。 */
-            if (sim_ms >= 1400U && lock_frame_idx == 1U)
+            /* 在扣除管道延迟稳态后第 2 帧故意加入 +60 mm 单帧毛刺，验证 3 帧中值锁点能滤除。 */
+            if (sim_ms >= 1480U && lock_frame_idx == 1U)
             {
                 wx += 60.0;
             }
-            if (sim_ms >= 1400U)
+            if (sim_ms >= 1480U)
             {
                 lock_frame_idx++;
             }
@@ -712,6 +712,57 @@ static void test_external_stop_clean_abort(void)
     assert(sim_chassis_set_count == sets_at_stop); /* 急停后绝不重新发车 */
 }
 
+/* ======================== 10. 目标前 80 mm 重叠带蓝块拒发 + 视觉断流电制动 ======================== */
+static void test_overlap_blue_and_vision_timeout_brakes(void)
+{
+    /* 10a. 目标绿块 800 mm，蓝块位于目标前 80 mm（720 mm，落在原 130 mm 盲区）必须直接拒发。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 30U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_cube_target_body(VISION_CLASS_GREEN_CUBE, 800.0f, 0.0f, &tgts[0]));
+            assert(make_cube_target_body(VISION_CLASS_BLUE_CUBE, 720.0f, 20.0f, &tgts[1]));
+            inject_vision_frame(tgts, 2U, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+    assert(sim_chassis_set_count == 0U);
+
+    /* 10b. 直冲途中视觉彻底断流（>500 ms 无新帧）：必须立刻电制动停车而非盲冲到底。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start(VISION_MASK_GREEN_ONLY, 500.0f, true, sim_ms));
+    bool stopped_feed = false;
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 60.0)
+        {
+            stopped_feed = true;
+        }
+        if (!stopped_feed && step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 1100.0, 0.0, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(stopped_feed);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_TARGET_LOST);
+    assert(sim_brake_stop_count >= 1U);
+    assert(sim_x_mm < 700.0);
+}
+
 int main(void)
 {
     test_full_closed_loop_and_cli();
@@ -723,6 +774,7 @@ int main(void)
     test_driving_target_vanished_brakes();
     test_near_zone_disappear_no_false_trigger();
     test_external_stop_clean_abort();
+    test_overlap_blue_and_vision_timeout_brakes();
     assert(critical == 0U);
     puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, external stop, CLI)");
     return 0;

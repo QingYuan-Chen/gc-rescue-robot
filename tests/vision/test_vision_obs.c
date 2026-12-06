@@ -102,6 +102,18 @@ int main(void)
     assert(stats.session_reboots == 1U);
     assert(stats.crc_errors == 1U);
     assert(stats.semantic_errors == 1U);
+
+    /* 跨任务抢占致 now_ms < rx_ms 时不得下溢为 TIMEOUT；同 session_id 超断流窗口后 seq 归零应自动重同步。 */
+    vision_frame_t f_now = make_det_frame(0x33U, 100U, 20U, VISION_STATUS_OK, 1U);
+    assert(vision_obs_on_frame(2000U, &f_now));
+    vision_obs_get_snapshot(1998U, &snap);
+    assert(snap.link_state == VISION_LINK_OK_TARGETS && snap.fresh && snap.rx_elapsed_ms == 0U);
+
+    vision_frame_t f_same_sid_reboot = make_det_frame(0x33U, 0U, 15U, VISION_STATUS_OK, 1U);
+    assert(vision_obs_on_frame(2600U, &f_same_sid_reboot));
+    vision_obs_get_snapshot(2610U, &snap);
+    assert(snap.link_state == VISION_LINK_OK_TARGETS && snap.fresh && snap.seq == 0U);
+
     assert(critical == 0U);
 
     puts("PASS: vision observation snapshot, seq wrap, reboot, fault and timeout");

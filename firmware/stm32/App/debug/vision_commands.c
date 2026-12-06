@@ -277,6 +277,8 @@ static void emit_vision_stat(uint32_t now_ms, vision_commands_emit_t emit)
 
     if (stats.has_hello)
     {
+        const int32_t hello_dt = (int32_t)(now_ms - stats.hello_rx_ms);
+        const uint32_t hello_age_ms = (hello_dt < 0) ? 0U : (uint32_t)hello_dt;
         snprintf(line_buf, sizeof(line_buf),
                  "OK vision hello model=%u classes=%u max_tgt=%u calib=%u "
                  "img=%ux%u uptime_ms=%lu age_ms=%lu\r\n",
@@ -287,18 +289,20 @@ static void emit_vision_stat(uint32_t now_ms, vision_commands_emit_t emit)
                  (unsigned)stats.last_hello.img_w,
                  (unsigned)stats.last_hello.img_h,
                  (unsigned long)stats.last_hello.uptime_ms,
-                 (unsigned long)(now_ms - stats.hello_rx_ms));
+                 (unsigned long)hello_age_ms);
         emit(line_buf);
     }
 
     if (stats.has_ack)
     {
+        const int32_t ack_dt = (int32_t)(now_ms - stats.ack_rx_ms);
+        const uint32_t ack_age_ms = (ack_dt < 0) ? 0U : (uint32_t)ack_dt;
         snprintf(line_buf, sizeof(line_buf),
                  "OK vision ack seq=%u type=0x%02X res=%u age_ms=%lu\r\n",
                  (unsigned)stats.last_ack.acked_seq,
                  (unsigned)stats.last_ack.acked_type,
                  (unsigned)stats.last_ack.result_code,
-                 (unsigned long)(now_ms - stats.ack_rx_ms));
+                 (unsigned long)ack_age_ms);
         emit(line_buf);
     }
 }

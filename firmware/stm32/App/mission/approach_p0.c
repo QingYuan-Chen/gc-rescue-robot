@@ -32,6 +32,7 @@ typedef struct
     approach_p0_result_t pending_result;
     bool abort_requested;
     bool turn_waiting_release;
+    bool saw_moving_before_lock;
     uint32_t turn_release_ms;
     uint32_t start_ms;
     bool has_last_frame;
@@ -51,6 +52,15 @@ static vision_geo_primary_t work_primary;
 static vision_base_nav_t work_base_nav;
 static wheel_io_status_t work_wheel;
 static chassis_status_t work_chassis;
+
+static bool is_settled_at(uint32_t changed_ms, uint32_t wait_ms, uint32_t query_ms, uint32_t now_ms)
+{
+    if ((uint32_t)(now_ms - changed_ms) >= 60000U)
+    {
+        return true;
+    }
+    return (int32_t)(query_ms - changed_ms) >= (int32_t)wait_ms;
+}
 
 static float median3f(float a, float b, float c)
 {
@@ -232,7 +242,13 @@ static void step_locking(uint32_t now_ms)
 
     if (!wheel_io_is_stopped())
     {
+        ctx.saw_moving_before_lock = true;
         return;
+    }
+    if (ctx.saw_moving_before_lock)
+    {
+        ctx.saw_moving_before_lock = false;
+        sync_last_frame(now_ms);
     }
 
     servo_status_t servo;
@@ -247,7 +263,8 @@ static void step_locking(uint32_t now_ms)
     {
         return;
     }
-    if (vision_geo_is_settling(&servo, work_snap.rx_ms))
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
+    if (!is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms))
     {
         return;
     }
@@ -307,10 +324,11 @@ static void step_locking(uint32_t now_ms)
     ctx.status.remaining_mm = drive_mm;
     taskEXIT_CRITICAL();
 
-    /* 启动前安全预检：走廊蓝块或对方基地过近时直接拒绝发车。 */
-    if (drive_mm > MISSION_APPROACH_MIN_DRIVE_MM)
+    /* 启动前安全预检：走廊蓝块或对方基地过近时直接拒绝发车（含小距原地转向扫掠及目标前重叠区）。 */
+    if (drive_mm > MISSION_APPROACH_MIN_DRIVE_MM ||
+        fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG)
     {
-        const float max_x = drive_mm + MISSION_APPROACH_CORRIDOR_EXTRA_X_MM;
+        const float max_x = drive_mm + MISSION_APPROACH_OVERLAP_X_MM + 40.0f;
         const bool blue_hazard =
             (fabsf(turn_deg) <= MISSION_APPROACH_TURN_DEADBAND_DEG)
                 ? vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
@@ -440,13 +458,21 @@ static void step_driving(uint32_t now_ms)
     }
 
     vision_obs_get_snapshot(now_ms, &work_snap);
+    /* 视觉断流或设备故障时绝不盲冲，立即主动电制动停车。 */
+    if (work_snap.link_state == VISION_LINK_TIMEOUT ||
+        work_snap.link_state == VISION_LINK_DEVICE_FAULT)
+    {
+        trigger_brake_and_wait(APPROACH_P0_RES_TARGET_LOST, now_ms);
+        return;
+    }
     if (!work_snap.fresh ||
         (work_snap.link_state != VISION_LINK_OK_TARGETS &&
          work_snap.link_state != VISION_LINK_OK_EMPTY))
     {
         return;
     }
-    if (vision_geo_is_settling(&servo, work_snap.rx_ms))
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
+    if (!is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms, now_ms))
     {
         return;
     }
@@ -459,8 +485,8 @@ static void step_driving(uint32_t now_ms)
     ctx.last_session_id = work_snap.session_id;
     ctx.last_seq = work_snap.seq;
 
-    /* 哨兵 1：蓝块走廊侵入（跳过合并框剔除并含底边贴边蓝块）。 */
-    const float corridor_max_x = rem + MISSION_APPROACH_CORRIDOR_EXTRA_X_MM;
+    /* 哨兵 1：蓝块走廊侵入（覆盖至目标前重叠区及延迟裕量，并含贴底边与宽框侧缘侵入）。 */
+    const float corridor_max_x = rem + MISSION_APPROACH_OVERLAP_X_MM + 60.0f;
     if (vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
                                        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
                                        corridor_max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL))
@@ -486,7 +512,6 @@ static void step_driving(uint32_t now_ms)
 
     const float exp_x = rem + MISSION_APPROACH_OVERLAP_X_MM;
     const float exp_y = 0.0f;
-    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
     const uint8_t count = work_snap.detection.target_count <= VISION_MAX_TARGETS
                               ? work_snap.detection.target_count
                               : VISION_MAX_TARGETS;
