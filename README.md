@@ -19,6 +19,6 @@ STM32H750 与 MaixCAM Pro 救援机器人。当前驱动板采用 TB67H450，配
 
 ## 构建与测试
 
-在 `firmware/stm32/` 下运行 `cmake --build --preset stm32-debug` 或 `stm32-release`。历史按键测试说明见[测试记录](docs/validation/2026-11-11-gripper-key-test.md)。
+在 `firmware/stm32/` 下使用 CMake 预设构建：片内 Flash 回退预设为 `stm32-debug` 与 `stm32-release`（均满足 128 KiB 容量上限）；QSPI + AXI SRAM 启动链路预设为 `stm32-ram`（应用与 `rescue.qspi.bin`）、`stm32-boot`（片内引导）和 `stm32-boot-ram`（SRAM 调试/读写引导）。详细内存布局、部署顺序、单槽中断恢复及回退步骤见[工程构建入口与部署说明](firmware/stm32/BUILD_NOTES.md)，最新上板验收记录见[QSPI 启动验收记录](docs/validation/2026-12-06-qspi-boot-acceptance.md)。历史按键测试说明见[测试记录](docs/validation/2026-11-11-gripper-key-test.md)。
 
 `rescue.ioc` 已同步资源分配；完整 CubeMX 重生成和故障关闭瞬态仍待验证。底盘、航向与夹爪的实车验收结果见[验收记录](docs/validation/2026-11-19-chassis-field-acceptance.md)，以功能验收结项，不做量化精度补测，下一阶段推进 P3 视觉处理。历史资料保存在 `docs/validation/` 和 Git 历史中。

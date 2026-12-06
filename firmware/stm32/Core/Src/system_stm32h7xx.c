@@ -307,9 +307,15 @@ void SystemInit (void)
   }
 
   /* Configure the Vector Table location -------------------------------------*/
-#if defined(USER_VECT_TAB_ADDRESS)
+#if defined(RESCUE_VTOR_AT_VECTOR)
+  /* SRAM 调试和引导交接使用各自镜像的已链接向量表。 */
+  extern const uint32_t g_pfnVectors[];
+  SCB->VTOR = (uint32_t)g_pfnVectors;
+  __DSB();
+  __ISB();
+#elif defined(USER_VECT_TAB_ADDRESS)
   SCB->VTOR = VECT_TAB_BASE_ADDRESS | VECT_TAB_OFFSET; /* Vector Table Relocation in Internal D1 AXI-RAM or in Internal FLASH */
-#endif /* USER_VECT_TAB_ADDRESS */
+#endif /* RESCUE_VTOR_AT_VECTOR */
 
 #endif /*DUAL_CORE && CORE_CM4*/
 }

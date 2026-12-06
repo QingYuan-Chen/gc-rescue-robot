@@ -40,12 +40,18 @@ _estack = ORIGIN(RAM_D1) + LENGTH(RAM_D1);    /* end of RAM */
 _Min_Heap_Size = 0x200;      /* required amount of heap  */
 _Min_Stack_Size = 0x400; /* required amount of stack */
 
-/* Specify the memory areas */
+/* RAM 应用将代码及 .data 初值放在 AXI SRAM 前 320 KiB，后 192 KiB 存放运行时数据和栈。
+   引导程序用 DTCM 存放可写数据，为应用搬运预留整个 AXI SRAM。 */
+APP_IN_SRAM = DEFINED(__rescue_app_in_sram);
+BOOT_IN_SRAM = DEFINED(__rescue_boot_in_sram);
+BOOT_IMAGE = DEFINED(__rescue_boot_image);
+
 MEMORY
 {
-  FLASH (rx)     : ORIGIN = 0x08000000, LENGTH = 128K
-  DTCMRAM (xrw)  : ORIGIN = 0x20000000, LENGTH = 128K
-  RAM_D1 (xrw)   : ORIGIN = 0x24000000, LENGTH = 512K
+  FLASH (rx)  : ORIGIN = APP_IN_SRAM ? 0x24000000 : (BOOT_IN_SRAM ? 0x30000000 : 0x08000000),
+                LENGTH = APP_IN_SRAM ? 320K : (BOOT_IN_SRAM ? 64K : 128K)
+  RAM_D1 (xrw): ORIGIN = BOOT_IMAGE ? 0x20000000 : (APP_IN_SRAM ? 0x24050000 : 0x24000000),
+                LENGTH = BOOT_IMAGE ? 128K : (APP_IN_SRAM ? 192K : 512K)
   RAM_D2 (xrw)   : ORIGIN = 0x30000000, LENGTH = 288K
   RAM_D3 (xrw)   : ORIGIN = 0x38000000, LENGTH = 64K
   ITCMRAM (xrw)  : ORIGIN = 0x00000000, LENGTH = 64K

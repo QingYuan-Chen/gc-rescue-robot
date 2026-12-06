@@ -37,6 +37,33 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "stm32-ram",
+      "displayName": "STM32 AXI SRAM 应用",
+      "inherits": "stm32-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STM32_RAM_APP": true
+      }
+    },
+    {
+      "name": "stm32-boot",
+      "displayName": "STM32 片内 QSPI 引导",
+      "inherits": "stm32-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STM32_QSPI_BOOT": "FLASH"
+      }
+    },
+    {
+      "name": "stm32-boot-ram",
+      "displayName": "STM32 SRAM 引导与 QSPI 调试",
+      "inherits": "stm32-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STM32_QSPI_BOOT": "RAM"
+      }
     }
   ],
   "buildPresets": [
@@ -47,6 +74,18 @@
     {
       "name": "stm32-release",
       "configurePreset": "stm32-release"
+    },
+    {
+      "name": "stm32-ram",
+      "configurePreset": "stm32-ram"
+    },
+    {
+      "name": "stm32-boot",
+      "configurePreset": "stm32-boot"
+    },
+    {
+      "name": "stm32-boot-ram",
+      "configurePreset": "stm32-boot-ram"
     }
   ]
 }

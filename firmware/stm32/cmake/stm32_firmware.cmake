@@ -3,6 +3,11 @@ set(hal_dir Drivers/STM32H7xx_HAL_Driver)
 set(freertos_dir Middlewares/Third_Party/FreeRTOS/Source)
 set(linker_script ${CMAKE_CURRENT_SOURCE_DIR}/STM32H750VBTX_FLASH.ld)
 
+if(STM32_QSPI_BOOT)
+    include(cmake/qspi_boot.cmake)
+    return()
+endif()
+
 set(vendor_sources
     ${hal_dir}/Src/stm32h7xx_hal.c
     ${hal_dir}/Src/stm32h7xx_hal_cortex.c
@@ -92,6 +97,11 @@ target_link_options(rescue.elf PRIVATE
     -T${linker_script}
 )
 
+if(STM32_RAM_APP)
+    target_compile_definitions(rescue.elf PRIVATE RESCUE_VTOR_AT_VECTOR)
+    target_link_options(rescue.elf BEFORE PRIVATE -Wl,--defsym=__rescue_app_in_sram=1)
+endif()
+
 add_subdirectory(App)
 
 add_custom_command(TARGET rescue.elf POST_BUILD
@@ -101,3 +111,17 @@ add_custom_command(TARGET rescue.elf POST_BUILD
     COMMENT "生成 HEX 和 BIN 固件"
     VERBATIM
 )
+
+if(STM32_RAM_APP)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(rescue_bin ${PROJECT_BINARY_DIR}/rescue.bin)
+    set(qspi_image ${PROJECT_BINARY_DIR}/rescue.qspi.bin)
+    set(pack_script ${PROJECT_SOURCE_DIR}/Boot/pack_image.py)
+    add_custom_command(OUTPUT ${qspi_image}
+        COMMAND ${Python3_EXECUTABLE} ${pack_script} ${rescue_bin} ${qspi_image}
+        DEPENDS rescue.elf ${rescue_bin} ${pack_script}
+        COMMENT "封装 QSPI 应用镜像"
+        VERBATIM
+    )
+    add_custom_target(rescue-qspi ALL DEPENDS ${qspi_image})
+endif()

@@ -1,19 +1,46 @@
 # 工程构建入口与历史记录
 
-## 当前有效入口（2026-11-15）
+## 当前有效入口（2026-12-06）
 
-当前为 TB67H450 底盘：左 M2、右 M1；HAL 时基使用 TIM6，TIM2/TIM1 分别用于左右轮 PWM。有效构建由 `CMakePresets.json`、`cmake/` 和 `App/CMakeLists.txt` 共同定义，没有链接旧 PID、旧车轮控制器或视觉协议。
+当前为 TB67H450 底盘：左 M2、右 M1；HAL 时基与电机守护使用 TIM6（中断优先级 5），TIM2/TIM1 分别用于左右轮 PWM，QSPI Flash（8 MiB，JEDEC ID `85 20 17`）用于存放 AXI SRAM 启动镜像。有效构建由 `CMakePresets.json`、`cmake/`、`Boot/` 和 `App/CMakeLists.txt` 共同定义。
 
-在 `firmware/stm32/` 执行：
+在 `firmware/stm32/` 下执行 `cmake --preset <预设>` 与 `cmake --build --preset <预设> --parallel 8`，输出统一位于仓库根 `build/<预设>/`：
 
-```powershell
-cmake --preset stm32-debug
-cmake --build --preset stm32-debug --parallel 8
-```
+| 预设 | 用途 | 产物 |
+| --- | --- | --- |
+| `stm32-debug` | 片内 Flash 回退应用（含调试符号，<= 128 KiB） | `build/stm32-debug/rescue.{elf,hex,bin}` |
+| `stm32-release` | 片内 Flash 回退应用（优化版，<= 128 KiB） | `build/stm32-release/rescue.{elf,hex,bin}` |
+| `stm32-ram` | AXI SRAM 运行应用及带 CRC 的 QSPI 封装镜像 | `build/stm32-ram/rescue.bin`、`rescue.qspi.bin` |
+| `stm32-boot` | 烧录至片内 `0x08000000` 的 QSPI 引导程序 | `build/stm32-boot/qspi_boot.{elf,bin}` |
+| `stm32-boot-ram` | D2 SRAM 运行的 SWD 调试与 QSPI 分区读写工具镜像 | `build/stm32-boot-ram/qspi_boot.{elf,bin}` |
 
-Release 使用 `stm32-release`；输出在仓库根 `build/stm32-debug/` 和 `build/stm32-release/`。工具链路径从 PATH 发现。当前接口见[基础电机与编码器接口](../../docs/基础电机与编码器接口.md)，最近的实现验证见[2026-11-16 差速与转向环记录](../../docs/validation/2026-11-16-chassis-heading.md)、[2026-11-16 仅速度环回退记录](../../docs/validation/2026-11-16-speed-only-rollback.md)和[2026-11-12 速度环低通记录](../../docs/validation/2026-11-12-wheel-speed-low-pass.md)；位置环已撤出当前固件，相关实验记录仅保留在验证历史中。
+### 内存布局与 QSPI 分区
 
-协作规则以[工程规范](../../docs/工程规范.md)为准：修改与验证完成后供用户审核，获得对应授权才提交、推送或烧录。
+- **AXI SRAM（512 KiB）**：应用向量表起自 `0x24000000`，前 320 KiB（`0x24000000..0x2404FFFF`）存放代码、常量与 `.data` 初值，后 192 KiB（`0x24050000..0x2407FFFF`）存放运行时数据与栈。片内引导使用 DTCM（`0x20000000`，128 KiB）存放可写数据与栈，给应用搬运留出完整 AXI SRAM。
+- **QSPI 分区**：偏移 `0x00780000..0x007FEFFF`（508 KiB，保留末尾 4 KiB 扇区）。16 字节头依次为魔数 `GCQ1`、小端镜像字节长、CRC-32/IEEE 和保留零字段。引导启动时先关闭全部电机与舵机输出，校验头、长度、CRC 与启动向量全部通过后再关闭并清理 SysTick，切换 `SCB->VTOR`、MSP 与 `Reset_Handler`。
+
+### 烧录顺序、单槽恢复与回退步骤
+
+从仓库根目录使用 `firmware/stm32/Boot/swd_qspi.py`（依赖 OpenOCD、`arm-none-eabi-nm` 与 `stm32h750vbt6.cfg`，支持 `--uid <w0> <w1> <w2>` 锁定目标芯片）：
+
+1. **首次部署片内引导**：
+   - 先完整备份当前片内 128 KiB Flash 至 `build/` 之外（如外部备份目录并记录 SHA-256），确认留存可用回退镜像。
+   - 先烧写 QSPI 应用分区并完成独立回读：
+     ```powershell
+     python firmware/stm32/Boot/swd_qspi.py write --backup build/qspi-main-validation/qspi-before-update.bin
+     ```
+   - 确认 QSPI 镜像独立回读一致后，再将 `build/stm32-boot/qspi_boot.bin` 烧录至 `0x08000000` 并做整片 128 KiB 回读校验（引导字节一致且剩余擦除区全为 `0xFF`），最后复位验证 `VTOR=0x24000000` 及串口 `ping/status`。
+2. **日常更新应用**：重编 `stm32-ram`，执行上述 `swd_qspi.py write --backup <新路径>`（每次使用新备份文件名），复位核心板即可生效。
+3. **单槽写入中断定向恢复**：QSPI 分区当前为单槽，若写入中途断电或 SWD 断开，分区可能残留无有效 `GCQ1` 头的半写入数据，默认 `write` 会先完整备份并拒绝覆盖。核对备份确认是上次中断残留后，加 `--force-slot` 执行定向恢复（仍会先备份、校验新镜像头与 CRC、逐页校验并做整包独立回读）：
+   ```powershell
+   python firmware/stm32/Boot/swd_qspi.py write --backup build/qspi-main-validation/qspi-corrupt-backup.bin --force-slot
+   ```
+4. **回退片内直接启动**：将 `build/` 之外保存的原片内 128 KiB 备份（或新编的 `build/stm32-release/rescue.bin` / `build/stm32-debug/rescue.bin`）经 OpenOCD 写回 `0x08000000` 并 `verify_image`，复位即可恢复片内 Flash 启动：
+   ```powershell
+   openocd -f firmware/stm32/stm32h750vbt6.cfg -c "init; reset halt; flash write_image erase <备份或rescue.bin> 0x08000000 bin; verify_image <备份或rescue.bin> 0x08000000 bin; reset run; shutdown"
+   ```
+
+工具链路径从 PATH 发现。详细实板验证记录见[QSPI 启动与引导验收记录](../../docs/validation/2026-12-06-qspi-boot-acceptance.md)，接口与协作规范见[基础电机与编码器接口](../../docs/基础电机与编码器接口.md)及[工程规范](../../docs/工程规范.md)。
 
 ## 历史记录边界
 
