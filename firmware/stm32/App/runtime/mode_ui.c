@@ -589,8 +589,8 @@ void mode_ui_init(uint32_t now_ms, bool pc1_pressed)
     init_display_and_draw(now_ms);
 }
 
-mode_ui_event_t mode_ui_poll_keys(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
-                                  bool self_check_ok)
+mode_ui_event_t mode_ui_poll_keys_ex(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
+                                     bool self_check_ok, bool motion_active)
 {
     mode_ui_event_t evt = MODE_UI_EVT_NONE;
     bool p1_dn = false, p1_short = false, p1_long = false;
@@ -600,9 +600,9 @@ mode_ui_event_t mode_ui_poll_keys(uint32_t now_ms, bool pc1_pressed, bool pc2_pr
     key_update(&key_pc1, now_ms, pc1_pressed, &p1_dn, &p1_short, &p1_long);
     key_update(&key_pc2, now_ms, pc2_pressed, &p2_dn, &p2_short, &p2_long);
 
-    if (status.ui_state == ROBOT_UI_RUNNING)
+    if (status.ui_state == ROBOT_UI_RUNNING || motion_active)
     {
-        /* 运行态任一键按下沿立即急停，零松手延时。 */
+        /* 运行态或存在任意活动任务/底盘运动（含 CLI 启动）时，任一键按下沿无条件立即急停。 */
         if (p1_dn || p2_dn)
         {
             status.ui_state = ROBOT_UI_CONFIG;
@@ -665,6 +665,12 @@ mode_ui_event_t mode_ui_poll_keys(uint32_t now_ms, bool pc1_pressed, bool pc2_pr
     }
     taskEXIT_CRITICAL();
     return evt;
+}
+
+mode_ui_event_t mode_ui_poll_keys(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
+                                  bool self_check_ok)
+{
+    return mode_ui_poll_keys_ex(now_ms, pc1_pressed, pc2_pressed, self_check_ok, false);
 }
 
 void mode_ui_render_step(uint32_t now_ms)

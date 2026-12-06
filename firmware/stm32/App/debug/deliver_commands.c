@@ -25,6 +25,7 @@
 typedef enum
 {
     DELIVER_AUTO_IDLE = 0U,
+    DELIVER_AUTO_STARTING,
     DELIVER_AUTO_APPROACHING,
     DELIVER_AUTO_CAPTURING,
     DELIVER_AUTO_DELIVERING
@@ -141,6 +142,7 @@ static const char *auto_state_name(deliver_auto_state_t st)
 {
     switch (st)
     {
+    case DELIVER_AUTO_STARTING:
     case DELIVER_AUTO_APPROACHING:
         return "APPROACH";
     case DELIVER_AUTO_CAPTURING:
@@ -215,6 +217,13 @@ void deliver_commands_init(void)
     taskEXIT_CRITICAL();
 }
 
+void deliver_commands_abort(void)
+{
+    taskENTER_CRITICAL();
+    auto_state = DELIVER_AUTO_IDLE;
+    taskEXIT_CRITICAL();
+}
+
 bool deliver_commands_auto_active(void)
 {
     taskENTER_CRITICAL();
@@ -233,7 +242,7 @@ void deliver_commands_step(uint32_t now_ms)
     const bool turn_away = auto_turn_away;
     taskEXIT_CRITICAL();
 
-    if (st == DELIVER_AUTO_IDLE)
+    if (st == DELIVER_AUTO_IDLE || st == DELIVER_AUTO_STARTING)
     {
         return;
     }
@@ -483,9 +492,7 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
 
     if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
     {
-        taskENTER_CRITICAL();
-        auto_state = DELIVER_AUTO_IDLE;
-        taskEXIT_CRITICAL();
+        deliver_commands_abort();
         approach_p0_abort();
         capture_p1_abort();
         mission_deliver_abort();
@@ -549,27 +556,52 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
             snprintf(response, capacity, "ERR deliver auto first trip requires green mask\r\n");
             return true;
         }
-        if (deliver_commands_auto_active() || capture_commands_auto_active() ||
-            capture_p1_is_active() || mission_deliver_is_active())
+        if (capture_commands_auto_active() || capture_p1_is_active() || mission_deliver_is_active())
         {
             snprintf(response, capacity, "ERR deliver auto rejected (busy)\r\n");
             return true;
         }
 
         const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
-        if (!approach_p0_start(mask, v_mm_s, team_is_red, now_ms))
+        /* 先以 STARTING 占位再启动 approach_p0，避免跨任务抢占期间读到旧结果或漏急停。 */
+        taskENTER_CRITICAL();
+        if (auto_state != DELIVER_AUTO_IDLE)
         {
-            snprintf(response, capacity, "ERR deliver auto rejected (busy/imu/range)\r\n");
+            taskEXIT_CRITICAL();
+            snprintf(response, capacity, "ERR deliver auto rejected (busy)\r\n");
             return true;
         }
-
-        taskENTER_CRITICAL();
         auto_mask = mask;
         auto_first_trip = first_trip;
         auto_team_is_red = team_is_red;
         auto_turn_away = turn_away;
-        auto_state = DELIVER_AUTO_APPROACHING;
+        auto_state = DELIVER_AUTO_STARTING;
         taskEXIT_CRITICAL();
+
+        if (!approach_p0_start(mask, v_mm_s, team_is_red, now_ms))
+        {
+            deliver_commands_abort();
+            snprintf(response, capacity, "ERR deliver auto rejected (busy/imu/range)\r\n");
+            return true;
+        }
+
+        bool aborted = false;
+        taskENTER_CRITICAL();
+        if (auto_state == DELIVER_AUTO_STARTING)
+        {
+            auto_state = DELIVER_AUTO_APPROACHING;
+        }
+        else
+        {
+            aborted = true;
+        }
+        taskEXIT_CRITICAL();
+        if (aborted)
+        {
+            approach_p0_abort();
+            snprintf(response, capacity, "ERR deliver auto aborted\r\n");
+            return true;
+        }
 
         snprintf(response, capacity,
                  "OK deliver auto mask=0x%02X v=%ld first=%u turn=%u team=%s\r\n",

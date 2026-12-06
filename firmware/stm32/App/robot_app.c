@@ -27,6 +27,9 @@
 #include "task.h"
 
 #define ROBOT_APP_RAD_TO_DEG 57.2957795f
+#define ROBOT_IWDG_PRESCALER_DIV32 3U
+#define ROBOT_IWDG_RELOAD_500MS 500U
+#define ROBOT_IWDG_SYNC_TIMEOUT_MS 50U
 
 /* 仅由 robot_task 单线程读写，静态复用以避免常驻任务栈帧。 */
 static wheel_io_status_t wheel_snap;
@@ -34,6 +37,47 @@ static heading_status_t heading_snap;
 static chassis_status_t chassis_snap;
 static vision_snapshot_t vision_snap;
 static mode_ui_run_info_t ui_run_info;
+static uint32_t pc2_gimbal_switches;
+
+static void iwdg_start_500ms(void)
+{
+    /* 调试器暂停核心时冻结 IWDG1，避免断点单步调试误触发硬件复位。 */
+    DBGMCU->APB4FZ1 |= DBGMCU_APB4FZ1_DBG_IWDG1;
+    /* RM0433 44.3.2：先写 0xCCCC 自动启振 LSI 并启动看门狗，再解锁写分频/重载并等待同步。 */
+    IWDG1->KR = 0x0000CCCCU;
+    IWDG1->KR = 0x00005555U;
+    IWDG1->PR = ROBOT_IWDG_PRESCALER_DIV32;
+    IWDG1->RLR = ROBOT_IWDG_RELOAD_500MS;
+    const uint32_t t0 = HAL_GetTick();
+    while ((IWDG1->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U)
+    {
+        if ((uint32_t)(HAL_GetTick() - t0) >= ROBOT_IWDG_SYNC_TIMEOUT_MS)
+        {
+            break;
+        }
+    }
+    IWDG1->KR = 0x0000AAAAU;
+}
+
+static void iwdg_feed(void)
+{
+    IWDG1->KR = 0x0000AAAAU;
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+    (void)xTask;
+    (void)pcTaskName;
+    Error_Handler();
+}
+
+uint32_t robot_app_pc2_gimbal_switches(void)
+{
+    taskENTER_CRITICAL();
+    const uint32_t count = pc2_gimbal_switches;
+    taskEXIT_CRITICAL();
+    return count;
+}
 
 static void toggle_debug_gimbal(void)
 {
@@ -41,7 +85,12 @@ static void toggle_debug_gimbal(void)
     servo_get_status(&servo);
     const servo_gimbal_pose_t next =
         (servo.gimbal_pose == SERVO_GIMBAL_OVERLOOK) ? SERVO_GIMBAL_SEARCH : SERVO_GIMBAL_OVERLOOK;
-    (void)servo_set_gimbal(next);
+    if (servo_set_gimbal(next))
+    {
+        taskENTER_CRITICAL();
+        pc2_gimbal_switches++;
+        taskEXIT_CRITICAL();
+    }
 }
 
 static bool any_mission_active(void)
@@ -106,6 +155,8 @@ void robot_app_run(void)
         next_tick = osKernelGetTickCount();
     }
     mode_ui_keys_init(HAL_GetTick(), mode_key_pressed(), gimbal_key_pressed());
+    /* 进入 100 Hz 控制主循环前启用 ~500 ms 硬件独立看门狗，任务卡死或锁死时强制复位拉低驱动。 */
+    iwdg_start_500ms();
 
     for (;;)
     {
@@ -128,13 +179,20 @@ void robot_app_run(void)
         chassis_get_status(&chassis_snap);
         motion_history_step(hal_ms, &wheel_snap, &heading_snap, &chassis_snap);
 
-        /* 100 Hz 统一采样 PC1/PC2 双键：CONFIG 选队色/出发角/长按武装，ARMED PC2 一键发车，RUNNING 任一键急停。 */
+        /* 100 Hz 统一采样 PC1/PC2 双键：只要存在任意任务或电机/底盘活动，任一键按下沿无条件急停。 */
         vision_obs_get_snapshot(hal_ms, &vision_snap);
         const bool vis_ok = (vision_snap.link_state == VISION_LINK_OK_TARGETS ||
                              vision_snap.link_state == VISION_LINK_OK_EMPTY);
         const bool self_check_ok = heading_snap.valid && vis_ok;
+        const bool wheel_active =
+            wheel_snap.session || wheel_snap.session_claimed || wheel_snap.remaining_ms > 0U ||
+            wheel_snap.speed_running || wheel_snap.motor.phase_left != MOTOR_OFF ||
+            wheel_snap.motor.phase_right != MOTOR_OFF;
+        const bool motion_active =
+            any_mission_active() || chassis_snap.mode != CHASSIS_IDLE || wheel_active;
         const mode_ui_event_t ui_evt =
-            mode_ui_poll_keys(hal_ms, mode_key_pressed(), gimbal_key_pressed(), self_check_ok);
+            mode_ui_poll_keys_ex(hal_ms, mode_key_pressed(), gimbal_key_pressed(),
+                                 self_check_ok, motion_active);
 
         if (ui_evt == MODE_UI_EVT_LAUNCH)
         {
@@ -147,13 +205,15 @@ void robot_app_run(void)
         }
         else if (ui_evt == MODE_UI_EVT_ESTOP)
         {
+            capture_commands_abort();
+            deliver_commands_abort();
             mission_opening_abort();
             approach_p0_abort();
             capture_p1_abort();
             mission_deliver_abort();
             chassis_brake_stop();
         }
-        else if (ui_evt == MODE_UI_EVT_GIMBAL_TOGGLE && !any_mission_active())
+        else if (ui_evt == MODE_UI_EVT_GIMBAL_TOGGLE && !motion_active)
         {
             toggle_debug_gimbal();
         }
@@ -167,7 +227,12 @@ void robot_app_run(void)
         chassis_step(tick);
 
         const bool busy = any_mission_active();
-        if (!busy && mode_ui_get_ui_state() == ROBOT_UI_RUNNING)
+        const robot_ui_state_t ui_state = mode_ui_get_ui_state();
+        if (busy && ui_state != ROBOT_UI_RUNNING)
+        {
+            mode_ui_set_running(true);
+        }
+        else if (!busy && ui_state == ROBOT_UI_RUNNING)
         {
             mode_ui_set_running(false);
         }
@@ -192,5 +257,6 @@ void robot_app_run(void)
         taskENTER_CRITICAL();
         motor_guard_complete(HAL_GetTick());
         taskEXIT_CRITICAL();
+        iwdg_feed();
     }
 }

@@ -74,7 +74,9 @@ bool imu_start(void)
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     gpio.Alternate = GPIO_AF7_USART3;
+    taskENTER_CRITICAL();
     HAL_GPIO_Init(GPIOD, &gpio);
+    taskEXIT_CRITICAL();
 
     imu_uart.Instance = USART3;
     imu_uart.Init.BaudRate = IMU_BAUD_RATE;
@@ -90,16 +92,14 @@ bool imu_start(void)
     if (HAL_UART_Init(&imu_uart) != HAL_OK ||
         HAL_UARTEx_DisableFifoMode(&imu_uart) != HAL_OK) { return false; }
     HAL_NVIC_SetPriority(USART3_IRQn, 7U, 0U);
-    HAL_NVIC_EnableIRQ(USART3_IRQn);
+    taskENTER_CRITICAL();
     imu_hw_initialized = true;
     frame_size = 0U;
-    if (HAL_UART_Receive_IT(&imu_uart, &rx_byte, 1U) != HAL_OK)
-    {
-        latest.receiving = false;
-        return false;
-    }
-    latest.receiving = true;
-    return true;
+    const bool rx_ok = HAL_UART_Receive_IT(&imu_uart, &rx_byte, 1U) == HAL_OK;
+    latest.receiving = rx_ok;
+    taskEXIT_CRITICAL();
+    HAL_NVIC_EnableIRQ(USART3_IRQn);
+    return rx_ok;
 }
 
 void imu_poll_recover(uint32_t now_ms)
@@ -135,6 +135,10 @@ static bool send_frame(uint8_t frame[5])
 
 bool imu_set_output_rate(uint16_t hz)
 {
+    if (!imu_hw_initialized)
+    {
+        return false;
+    }
     /* JY61P RRATE：1=0.2、2=0.5、3=1、4=2、5=5、6=10、7=20、8=50、9=100 Hz。
      * 2026-11-16 实测确认 0x08=50 Hz、0x09=100 Hz。 */
     uint8_t rate;

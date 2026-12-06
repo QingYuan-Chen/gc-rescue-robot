@@ -26,6 +26,7 @@ static uint8_t rx_ring[VISION_UART_RX_RING_SIZE];
 static uint32_t ring_head;
 static uint32_t ring_tail;
 static uint16_t tx_seq;
+static volatile bool hw_ready;
 static vision_uart_status_t uart_status;
 static vision_parser_t parser;
 static vision_frame_t parsed_frame;
@@ -36,7 +37,8 @@ static bool vision_uart_hw_start(void)
     __HAL_RCC_UART5_CLK_ENABLE();
 
     GPIO_InitTypeDef gpio = {0};
-    /* PB13 = UART5_TX（CN4.2），推挽复用输出。 */
+    /* PB13 = UART5_TX（CN4.2），PB12 = UART5_RX（CN4.3）；临界区保护 GPIOB->MODER 防与 M2_IN2(PB3) 竞争。 */
+    taskENTER_CRITICAL();
     gpio.Pin = GPIO_PIN_13;
     gpio.Mode = GPIO_MODE_AF_PP;
     gpio.Pull = GPIO_NOPULL;
@@ -44,10 +46,10 @@ static bool vision_uart_hw_start(void)
     gpio.Alternate = GPIO_AF14_UART5;
     HAL_GPIO_Init(GPIOB, &gpio);
 
-    /* PB12 = UART5_RX（CN4.3），内部上拉避免拔线浮空杂波且绝不下拉对端启动脚。 */
     gpio.Pin = GPIO_PIN_12;
     gpio.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(GPIOB, &gpio);
+    taskEXIT_CRITICAL();
 
     vision_uart.Instance = UART5;
     vision_uart.Init.BaudRate = VISION_UART_BAUDRATE;
@@ -70,14 +72,15 @@ static bool vision_uart_hw_start(void)
     }
 
     HAL_NVIC_SetPriority(UART5_IRQn, VISION_UART_IRQ_PRIORITY, 0U);
-    if (HAL_UART_Receive_IT(&vision_uart, &rx_byte, 1U) != HAL_OK)
+    taskENTER_CRITICAL();
+    const bool rx_ok = HAL_UART_Receive_IT(&vision_uart, &rx_byte, 1U) == HAL_OK;
+    uart_status.receiving = rx_ok;
+    hw_ready = rx_ok;
+    taskEXIT_CRITICAL();
+    if (!rx_ok)
     {
         return false;
     }
-
-    taskENTER_CRITICAL();
-    uart_status.receiving = true;
-    taskEXIT_CRITICAL();
     HAL_NVIC_EnableIRQ(UART5_IRQn);
     return true;
 }
@@ -165,7 +168,7 @@ void vision_uart_task_run(void)
 
 bool vision_uart_send_config(const vision_set_config_t *cfg, bool need_ack)
 {
-    if (cfg == NULL || tx_mutex == NULL)
+    if (cfg == NULL || tx_mutex == NULL || !hw_ready)
     {
         return false;
     }

@@ -44,9 +44,12 @@ bool debug_uart_start(void)
     {
         return false;
     }
+    taskENTER_CRITICAL();
     HAL_UART_AbortReceive(&DEBUG_UART_HANDLE);
     rx_active = HAL_UART_Receive_IT(&DEBUG_UART_HANDLE, &rx_byte, 1U) == HAL_OK;
-    return rx_active;
+    const bool ok = rx_active;
+    taskEXIT_CRITICAL();
+    return ok;
 }
 
 void debug_uart_poll_recover(uint32_t now_ms)
@@ -93,12 +96,13 @@ bool debug_uart_write(const char *data, uint16_t length)
         uart_status.sample_cancelled_count++;
     }
     taskEXIT_CRITICAL();
-    /* 唯一调试任务串行发送；先清掉旧完成通知，避免误判本次传输已结束。 */
+    /* 唯一调试任务串行发送；先清掉旧完成通知，并按字节数动态放宽超时（115200 约 11.5 B/ms）。 */
+    const uint32_t tx_timeout_ms = DEBUG_UART_TX_TIMEOUT_MS + ((uint32_t)length / 8U);
     osThreadFlagsClear(DEBUG_UART_TX_DONE);
     if (HAL_UART_Transmit_IT(&DEBUG_UART_HANDLE, (const uint8_t *)data, length) == HAL_OK)
     {
         const uint32_t flags =
-            osThreadFlagsWait(DEBUG_UART_TX_DONE, osFlagsWaitAny, DEBUG_UART_TX_TIMEOUT_MS);
+            osThreadFlagsWait(DEBUG_UART_TX_DONE, osFlagsWaitAny, tx_timeout_ms);
         if ((flags & osFlagsError) == 0U)
         {
             taskENTER_CRITICAL();
@@ -119,26 +123,31 @@ bool debug_uart_write(const char *data, uint16_t length)
 bool debug_uart_try_sample(const char *data, uint16_t length)
 {
     if (length == 0U || length > sizeof(sample_buffer)) { return false; }
+    const uint32_t now_tick = osKernelGetTickCount();
+    taskENTER_CRITICAL();
     if (sample_active)
     {
-        if (osKernelGetTickCount() - sample_started_ms <= DEBUG_UART_TX_TIMEOUT_MS) { return false; }
+        if (now_tick - sample_started_ms <= DEBUG_UART_TX_TIMEOUT_MS)
+        {
+            taskEXIT_CRITICAL();
+            return false;
+        }
         HAL_UART_AbortTransmit(&DEBUG_UART_HANDLE);
         sample_active = false;
-        taskENTER_CRITICAL();
         uart_status.tx_error_count++;
         uart_status.sample_cancelled_count++;
-        taskEXIT_CRITICAL();
     }
     memcpy(sample_buffer, data, length);
     sample_length = length;
     sample_active = true;
-    sample_started_ms = osKernelGetTickCount();
-    if (HAL_UART_Transmit_IT(&DEBUG_UART_HANDLE, sample_buffer, length) != HAL_OK)
+    sample_started_ms = now_tick;
+    const bool ok = HAL_UART_Transmit_IT(&DEBUG_UART_HANDLE, sample_buffer, length) == HAL_OK;
+    if (!ok)
     {
         sample_active = false;
-        return false;
     }
-    return true;
+    taskEXIT_CRITICAL();
+    return ok;
 }
 
 void debug_uart_get_status(debug_uart_status_t *status)

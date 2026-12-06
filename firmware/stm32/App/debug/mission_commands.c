@@ -7,6 +7,7 @@
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
 #include "mission/mission_opening.h"
+#include "runtime/chassis.h"
 #include "runtime/mode_ui.h"
 #include "runtime/motion_history.h"
 
@@ -163,10 +164,13 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
 
     if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
     {
+        capture_commands_abort();
+        deliver_commands_abort();
         mission_opening_abort();
         approach_p0_abort();
         capture_p1_abort();
         mission_deliver_abort();
+        chassis_brake_stop();
         mode_ui_set_running(false);
         snprintf(response, capacity, "OK mission stop\r\n");
         return true;

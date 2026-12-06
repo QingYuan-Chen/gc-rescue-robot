@@ -42,7 +42,7 @@ static void start_timer_if_needed(void)
     running = true;
     phase = 0U;
     TIM7->CNT = 0U;
-    TIM7->ARR = 1U;
+    TIM7->ARR = 50U;
     TIM7->EGR = TIM_EGR_UG;
     TIM7->SR = 0U;
     TIM7->DIER = TIM_DIER_UIE;
@@ -197,15 +197,19 @@ void TIM7_IRQHandler(void)
         frame_gripper_us = gripper_pulse_us;
         if (frame_gimbal_us != 0U)
         {
-            GPIOE->BSRR = Servo1_Pin;
             TIM7->ARR = frame_gimbal_us - 1U;
+            TIM7->CNT = 0U;
+            TIM7->SR = 0U;
+            GPIOE->BSRR = Servo1_Pin;
             phase = 1U;
             return;
         }
         if (frame_gripper_us != 0U)
         {
-            GPIOE->BSRR = Servo2_Pin;
             TIM7->ARR = frame_gripper_us - 1U;
+            TIM7->CNT = 0U;
+            TIM7->SR = 0U;
+            GPIOE->BSRR = Servo2_Pin;
             phase = 2U;
             return;
         }
@@ -218,8 +222,10 @@ void TIM7_IRQHandler(void)
         GPIOE->BSRR = (uint32_t)Servo1_Pin << 16U;
         if (frame_gripper_us != 0U)
         {
-            GPIOE->BSRR = Servo2_Pin;
             TIM7->ARR = frame_gripper_us - 1U;
+            TIM7->CNT = 0U;
+            TIM7->SR = 0U;
+            GPIOE->BSRR = Servo2_Pin;
             phase = 2U;
             return;
         }

@@ -77,8 +77,14 @@ static void pin_config(GPIO_TypeDef *port, uint16_t pins, uint32_t mode, GPIO_Pi
     gpio.Pull = GPIO_PULLDOWN;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     gpio.Alternate = GPIO_AF1_TIM1;
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     HAL_GPIO_WritePin(port, pins, level);
     HAL_GPIO_Init(port, &gpio);
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
 }
 
 static void configure_pins(unsigned side, uint32_t mode, GPIO_PinState level)

@@ -106,9 +106,15 @@ void soft_i2c_init(void)
         .Pull = GPIO_NOPULL,
         .Speed = GPIO_SPEED_FREQ_LOW,
     };
-    /* 先置高释放开漏线，避免初始化瞬间产生毛刺；总线依赖模块或外接电阻上拉到 3.3 V。 */
+    /* 先置高释放开漏线，避免初始化瞬间产生毛刺；关中断保护 GPIOE->MODER 防与舵机引脚竞争。 */
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     HAL_GPIO_WritePin(OLED_I2C_PORT, (uint16_t)gpio.Pin, GPIO_PIN_SET);
     HAL_GPIO_Init(OLED_I2C_PORT, &gpio);
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
 }
 
 bool soft_i2c_write(uint8_t address_7bit, uint8_t control, const uint8_t *data, size_t size)

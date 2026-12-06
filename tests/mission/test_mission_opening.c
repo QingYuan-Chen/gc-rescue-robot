@@ -736,6 +736,27 @@ static void test_off_axis_scan_cli_and_estop(void)
     mission_opening_get_status(&st);
     assert(st.state == OPENING_IDLE && st.result == OPENING_RES_ABORTED);
     assert(!stub_running);
+
+    /* 3d. mission stop 同步中止 deliver auto 自动链并主动电制动手动底盘运动。 */
+    reset_sim(0.0, 0.0, 0.0, ROBOT_MODE_RED);
+    char cmd_auto[] = "deliver auto green";
+    assert(deliver_commands_execute(cmd_auto, sim_ms, resp, sizeof(resp)));
+    assert(deliver_commands_auto_active() && approach_p0_is_active());
+    char cmd_stop2[] = "mission stop";
+    assert(mission_commands_execute(cmd_stop2, sim_ms, resp, sizeof(resp)));
+    assert(!deliver_commands_auto_active());
+    for (unsigned step = 0U; step < 50U && approach_p0_is_active(); step++) { step_10ms(); }
+    assert(!approach_p0_is_active());
+
+    assert(chassis_start_straight(300.0f, 2000U, 500.0f));
+    for (unsigned step = 0U; step < 10U; step++) { step_10ms(); }
+    assert(sim_chassis_claimed);
+    char cmd_stop3[] = "mission stop";
+    assert(mission_commands_execute(cmd_stop3, sim_ms, resp, sizeof(resp)));
+    for (unsigned step = 0U; step < 20U; step++) { step_10ms(); }
+    chassis_status_t cst;
+    chassis_get_status(&cst);
+    assert(cst.mode == CHASSIS_IDLE && !sim_chassis_claimed && sim_wheel.stopped);
 }
 
 int main(void)

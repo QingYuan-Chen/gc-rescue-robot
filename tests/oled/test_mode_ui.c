@@ -369,6 +369,45 @@ int main(void)
     tick_ms += 30U;
     step_keys_and_render(false, false, true, &evt);
 
+    /* 5b. CONFIG 态若存在 CLI 运动（motion_active=true），按 PC2 按下沿无条件触发 E-STOP 且不改出发角。 */
+    const robot_start_corner_t corner_before = mode_ui_get_corner();
+    tick_ms += 20U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, true, true, true);
+    assert(evt == MODE_UI_EVT_NONE);
+    tick_ms += 25U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, true, true, true);
+    assert(evt == MODE_UI_EVT_ESTOP && mode_ui_get_ui_state() == ROBOT_UI_CONFIG);
+    tick_ms += 20U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, false, true, false);
+    tick_ms += 30U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, false, true, false);
+    assert(evt == MODE_UI_EVT_NONE && mode_ui_get_corner() == corner_before);
+
+    /* 5c. ARMED 态若存在运动（motion_active=true），按 PC2 触发 E-STOP 回 CONFIG 而非发车。 */
+    tick_ms += 20U;
+    step_keys_and_render(true, false, true, &evt);
+    tick_ms += 30U;
+    step_keys_and_render(true, false, true, &evt);
+    tick_ms += MODE_UI_LONG_PRESS_MS + 10U;
+    step_keys_and_render(true, false, true, &evt);
+    assert(mode_ui_get_ui_state() == ROBOT_UI_ARMED);
+    tick_ms += 20U;
+    step_keys_and_render(false, false, true, &evt);
+    tick_ms += 30U;
+    step_keys_and_render(false, false, true, &evt);
+
+    tick_ms += 20U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, true, true, true);
+    tick_ms += 25U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, true, true, true);
+    assert(evt == MODE_UI_EVT_ESTOP && mode_ui_get_ui_state() == ROBOT_UI_CONFIG);
+    tick_ms += 20U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, false, true, false);
+    tick_ms += 30U;
+    evt = mode_ui_poll_keys_ex(tick_ms, false, false, true, false);
+    mode_ui_render_step(tick_ms);
+    assert(mode_ui_get_corner() == corner_before);
+
     /* 6. I2C 写失败后 250 ms 自动重连恢复到 0x3C。 */
     fail_next_data = true;
     tick_ms += 20U;

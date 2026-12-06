@@ -17,7 +17,7 @@
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
 #include "mission/mission_opening.h"
-#include "runtime/gimbal_switch.h"
+#include "robot_app.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
 #include "runtime/runtime_monitor.h"
@@ -44,6 +44,116 @@ static char response[1024];
 static void write_text(const char *text)
 {
     debug_uart_write(text, (uint16_t)strlen(text));
+}
+
+static uint32_t clamp_age_ms(uint32_t now_ms, uint32_t ts_ms)
+{
+    const int32_t dt = (int32_t)(now_ms - ts_ms);
+    return (dt < 0) ? 0U : (uint32_t)dt;
+}
+
+static bool any_mission_active(void)
+{
+    return mission_opening_is_active() || approach_p0_is_active() || capture_p1_is_active() ||
+           mission_deliver_is_active() || capture_commands_auto_active() ||
+           deliver_commands_auto_active();
+}
+
+static size_t extract_cli_tokens(const char *line, char toks[3][16])
+{
+    size_t n = 0U;
+    const char *p = line;
+    while (n < 3U)
+    {
+        while (*p == ' ' || *p == '\t' || *p == ':')
+        {
+            p++;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        size_t len = 0U;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != ':')
+        {
+            if (len + 1U < 16U)
+            {
+                toks[n][len++] = *p;
+            }
+            p++;
+        }
+        toks[n][len] = '\0';
+        n++;
+    }
+    return n;
+}
+
+static bool is_motion_or_mission_start_cmd(const char *line)
+{
+    char toks[3][16] = {{0}, {0}, {0}};
+    const size_t n = extract_cli_tokens(line, toks);
+    if (n == 0U)
+    {
+        return false;
+    }
+    const char *t0 = toks[0];
+    const char *t1 = (n >= 2U) ? toks[1] : "";
+    const char *t2 = (n >= 3U) ? toks[2] : "";
+
+    if (strcmp(t0, "motor") == 0)
+    {
+        return n >= 2U && strcmp(t1, "status") != 0 && strcmp(t1, "stop") != 0;
+    }
+    if (strcmp(t0, "speed") == 0)
+    {
+        return n >= 2U && strcmp(t1, "get") != 0 && strcmp(t1, "stop") != 0;
+    }
+    if (strcmp(t0, "chassis") == 0)
+    {
+        if (strcmp(t1, "vw") == 0 || strcmp(t1, "straight") == 0)
+        {
+            return true;
+        }
+        if (strcmp(t1, "push") == 0)
+        {
+            return strcmp(t2, "get") != 0;
+        }
+        if (strcmp(t1, "turn") == 0)
+        {
+            return strcmp(t2, "get") != 0 && strcmp(t2, "set") != 0;
+        }
+        return false;
+    }
+    if (strcmp(t0, "straight") == 0)
+    {
+        return true;
+    }
+    if (strcmp(t0, "turn") == 0)
+    {
+        return n >= 2U && strcmp(t1, "get") != 0 && strcmp(t1, "set") != 0;
+    }
+    if (strcmp(t0, "approach") == 0)
+    {
+        return strcmp(t1, "start") == 0;
+    }
+    if (strcmp(t0, "capture") == 0)
+    {
+        return strcmp(t1, "start") == 0 || strcmp(t1, "auto") == 0;
+    }
+    if (strcmp(t0, "deliver") == 0)
+    {
+        return strcmp(t1, "start") == 0 || strcmp(t1, "push") == 0 ||
+               strcmp(t1, "auto") == 0 || strcmp(t1, "anchor") == 0;
+    }
+    if (strcmp(t0, "mission") == 0)
+    {
+        return strcmp(t1, "first") == 0;
+    }
+    if (strcmp(t0, "servo") == 0)
+    {
+        return n >= 2U && strcmp(t1, "get") != 0;
+    }
+    return false;
 }
 
 static void report_status(void)
@@ -108,7 +218,7 @@ static void report_imu(void)
                  (long)((int32_t)imu.accel[0] * 16000 / 32768),
                  (long)((int32_t)imu.accel[1] * 16000 / 32768),
                  (long)((int32_t)imu.accel[2] * 16000 / 32768),
-                 (unsigned long)(now - imu.accel_ms));
+                 (unsigned long)clamp_age_ms(now, imu.accel_ms));
         write_text(response);
     }
     if (imu.gyro_frames != 0U)
@@ -117,7 +227,7 @@ static void report_imu(void)
                  (long)((int64_t)imu.gyro[0] * 2000000 / 32768),
                  (long)((int64_t)imu.gyro[1] * 2000000 / 32768),
                  (long)((int64_t)imu.gyro[2] * 2000000 / 32768),
-                 (unsigned long)(now - imu.gyro_ms));
+                 (unsigned long)clamp_age_ms(now, imu.gyro_ms));
         write_text(response);
     }
     if (imu.angle_frames != 0U)
@@ -126,7 +236,7 @@ static void report_imu(void)
                  (long)((int64_t)imu.angle[0] * 180000 / 32768),
                  (long)((int64_t)imu.angle[1] * 180000 / 32768),
                  (long)((int64_t)imu.angle[2] * 180000 / 32768),
-                 (unsigned long)(now - imu.angle_ms));
+                 (unsigned long)clamp_age_ms(now, imu.angle_ms));
         write_text(response);
     }
     heading_status_t heading;
@@ -192,20 +302,18 @@ static void report_servo(void)
              "gripper=%s gripper_us=%u gripper_age_ms=%lu "
              "running=%u pc2_switches=%lu\r\n",
              gimbal_pose_text(servo.gimbal_pose), (unsigned)servo.gimbal_pulse_us,
-             (unsigned long)(now - servo.gimbal_changed_ms),
+             (unsigned long)clamp_age_ms(now, servo.gimbal_changed_ms),
              gripper_state_text(servo.gripper_state), (unsigned)servo.gripper_pulse_us,
-             (unsigned long)(now - servo.gripper_changed_ms),
-             servo.running ? 1U : 0U, (unsigned long)gimbal_switch_count());
+             (unsigned long)clamp_age_ms(now, servo.gripper_changed_ms),
+             servo.running ? 1U : 0U, (unsigned long)robot_app_pc2_gimbal_switches());
     write_text(response);
 }
 
 static void execute_servo_command(const char *args)
 {
-    if (mission_opening_is_active() || approach_p0_is_active() || capture_p1_is_active() ||
-        mission_deliver_is_active() || capture_commands_auto_active() ||
-        deliver_commands_auto_active())
+    if (any_mission_active() || mode_ui_get_ui_state() == ROBOT_UI_ARMED)
     {
-        write_text("ERR servo busy (mission active)\r\n");
+        write_text("ERR servo busy (mission/armed)\r\n");
         return;
     }
     if (strncmp(args, "gimbal ", 7U) == 0)
@@ -316,6 +424,13 @@ static void execute_line(char *line)
     {
         return;
     }
+    /* 任务运行中或待发武装态下统一拒绝一切运动/舵机/子任务启动命令（放行 stop/get/status 等查询与急停）。 */
+    if ((any_mission_active() || mode_ui_get_ui_state() == ROBOT_UI_ARMED) &&
+        is_motion_or_mission_start_cmd(line))
+    {
+        write_text("ERR rejected (mission active or armed)\r\n");
+        return;
+    }
     if (speed_commands_execute(line, response, sizeof(response)))
     {
         if (response[0] != '\0') { write_text(response); }
@@ -335,16 +450,6 @@ static void execute_line(char *line)
     {
         write_text(response);
     }
-    else if (mission_opening_is_active() &&
-             (strncmp(line, "approach start", 14U) == 0 ||
-              strncmp(line, "capture start", 13U) == 0 ||
-              strncmp(line, "capture auto", 12U) == 0 ||
-              strncmp(line, "deliver start", 13U) == 0 ||
-              strncmp(line, "deliver push", 12U) == 0 ||
-              strncmp(line, "deliver auto", 12U) == 0))
-    {
-        write_text("ERR rejected (mission active)\r\n");
-    }
     else if (approach_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
     {
         write_text(response);
@@ -359,30 +464,18 @@ static void execute_line(char *line)
     }
     else if (strcmp(line, "help") == 0)
     {
-        write_text("OK help: ping | status | get report_ms | "
-                   "set report_ms <0|100..60000> | encoder | motor status | motor stop | "
-                   "motor left/right <duty> <ms> | motor both <left> <right> <ms> | "
-                   "speed target/stop/get | "
-                   "chassis vw <v_mm_s> <w_deg_s> <ms> | chassis turn <deg> | "
-                   "chassis straight <v_mm_s> <ms> [mm] | chassis push <v> <ms> <trig_mm> | "
-                   "chassis push get | chassis stop/get | "
-                   "turn set/hold set <param> <value> | turn get | hold get | "
-                   "vofa on left/right/both/chassis/turn | vofa off | "
-                   "vofa period 20/50/100 | imu get | imu rate <0,1,2,5,10,20,50,100,200> | "
-                   "mode get | servo get | servo gimbal <p0|p1|off> | servo gripper <open|closed|off> | "
-                   "qspi get | vision get | vision base [red|blue] | "
-                   "vision stream on [ms]|off | vision stat | "
-                   "vision cfg <pose> <mask_hex> <conf> [hud] | "
-                   "approach start [safe|green|orange|black] [v_mm_s] | "
-                   "approach stop | approach get | motion get | "
-                   "capture start [safe|green|orange|black] [first|unlock] | "
-                   "capture auto [safe|green|orange|black] [v] [first|unlock] | "
-                   "capture stop | capture get | "
-                   "deliver start/push [supply|pyramid|casualty] [first|unlock] [turn|noturn] | "
-                   "deliver auto [safe|green|orange|black] [v] [first|unlock] [turn|noturn] | "
-                   "deliver stop/get/cfg | deliver set <param> <val> | deliver anchor [clear] | "
-                   "mission first [auto|s1|s2|s3|s4] [nobump] | mission corner <auto|s1..s4> | "
-                   "mission stop/get/cfg | mission set <param> <val>\r\n");
+        write_text("OK help[1/4]: ping | status | get report_ms | set report_ms <0|100..60000> | "
+                   "encoder | motor status/stop | motor left/right <duty> <ms> | "
+                   "motor both <l> <r> <ms> | speed target/stop/get\r\n");
+        write_text("OK help[2/4]: chassis vw <v> <w> <ms> | chassis turn <deg> | "
+                   "chassis straight <v> <ms> [mm] | chassis push <v> <ms> <trig> | "
+                   "chassis push get | chassis stop/get | turn/hold set/get | vofa on/off/period\r\n");
+        write_text("OK help[3/4]: imu get | imu rate <0..200> | mode get | qspi get | "
+                   "servo get | servo gimbal <p0|p1|off> | servo gripper <open|closed|off> | "
+                   "vision get/base/stream/stat/cfg | motion get\r\n");
+        write_text("OK help[4/4]: approach start/stop/get | capture start/auto/stop/get | "
+                   "deliver start/push/auto/stop/get/cfg/set/anchor | "
+                   "mission first [auto|s1..s4] [nobump] | mission corner/stop/get/cfg/set\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {

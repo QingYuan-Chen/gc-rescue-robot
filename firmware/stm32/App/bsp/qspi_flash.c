@@ -58,10 +58,18 @@ static bool wait_flag(uint32_t mask, bool want_set, uint32_t timeout_ms)
     return true;
 }
 
+static void abort_qspi(void)
+{
+    QUADSPI->CR |= QUADSPI_CR_ABORT;
+    (void)wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS);
+    QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF | QUADSPI_FCR_CSMF | QUADSPI_FCR_CTOF;
+}
+
 static bool send_cmd_only(uint8_t cmd, uint32_t imode)
 {
     if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF | QUADSPI_FCR_CSMF | QUADSPI_FCR_CTOF;
@@ -70,16 +78,26 @@ static bool send_cmd_only(uint8_t cmd, uint32_t imode)
                    (uint32_t)cmd;
     if (!wait_flag(QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF;
-    return wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS);
+    if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
+    {
+        abort_qspi();
+        return false;
+    }
+    return true;
 }
 
 static bool read_reg(uint8_t cmd, uint8_t *buf, uint32_t len)
 {
     if (len == 0U || !wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
     {
+        if (len != 0U)
+        {
+            abort_qspi();
+        }
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF;
@@ -94,22 +112,33 @@ static bool read_reg(uint8_t cmd, uint8_t *buf, uint32_t len)
     {
         if (!wait_flag(QUADSPI_SR_FTF | QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
         {
+            abort_qspi();
             return false;
         }
         buf[i] = *dr_byte;
     }
     if (!wait_flag(QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF;
-    return wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS);
+    if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
+    {
+        abort_qspi();
+        return false;
+    }
+    return true;
 }
 
 static bool write_reg(uint8_t cmd, const uint8_t *buf, uint32_t len)
 {
     if (len == 0U || !wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
     {
+        if (len != 0U)
+        {
+            abort_qspi();
+        }
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF;
@@ -124,16 +153,23 @@ static bool write_reg(uint8_t cmd, const uint8_t *buf, uint32_t len)
     {
         if (!wait_flag(QUADSPI_SR_FTF, true, QSPI_CMD_TIMEOUT_MS))
         {
+            abort_qspi();
             return false;
         }
         *dr_byte = buf[i];
     }
     if (!wait_flag(QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF;
-    return wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS);
+    if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
+    {
+        abort_qspi();
+        return false;
+    }
+    return true;
 }
 
 static bool wait_write_complete(uint32_t timeout_ms)
@@ -166,6 +202,8 @@ static void init_gpio(void)
     __HAL_RCC_GPIOD_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
 
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     /* PB2: QUADSPI_CLK (AF9) */
     gpio.Pin = QSPI_CLK_Pin;
     gpio.Mode = GPIO_MODE_AF_PP;
@@ -191,6 +229,10 @@ static void init_gpio(void)
     gpio.Pull = GPIO_NOPULL;
     gpio.Alternate = GPIO_AF9_QUADSPI;
     HAL_GPIO_Init(QSPI_BK1_IO2_GPIO_Port, &gpio);
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
 }
 
 static bool ensure_quad_enable(void)
@@ -326,6 +368,7 @@ bool qspi_flash_read(uint32_t address, uint8_t *buffer, size_t length)
     }
     if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
 
@@ -349,16 +392,23 @@ bool qspi_flash_read(uint32_t address, uint8_t *buffer, size_t length)
     {
         if (!wait_flag(QUADSPI_SR_FTF | QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
         {
+            abort_qspi();
             return false;
         }
         buffer[i] = *dr_byte;
     }
     if (!wait_flag(QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF;
-    return wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS);
+    if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
+    {
+        abort_qspi();
+        return false;
+    }
+    return true;
 }
 
 bool qspi_flash_erase_sector(uint32_t address)
@@ -373,6 +423,7 @@ bool qspi_flash_erase_sector(uint32_t address)
     if (!send_cmd_only(W25Q_CMD_WRITE_ENABLE, 1U) ||
         !wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
 
@@ -386,11 +437,16 @@ bool qspi_flash_erase_sector(uint32_t address)
 
     if (!wait_flag(QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF;
-    return wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS) &&
-           wait_write_complete(QSPI_SECTOR_ERASE_TIMEOUT_MS);
+    if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
+    {
+        abort_qspi();
+        return false;
+    }
+    return wait_write_complete(QSPI_SECTOR_ERASE_TIMEOUT_MS);
 }
 
 bool qspi_flash_write_page(uint32_t address, const uint8_t *data, size_t length)
@@ -406,6 +462,7 @@ bool qspi_flash_write_page(uint32_t address, const uint8_t *data, size_t length)
     if (!send_cmd_only(W25Q_CMD_WRITE_ENABLE, 1U) ||
         !wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
 
@@ -424,15 +481,21 @@ bool qspi_flash_write_page(uint32_t address, const uint8_t *data, size_t length)
     {
         if (!wait_flag(QUADSPI_SR_FTF, true, QSPI_CMD_TIMEOUT_MS))
         {
+            abort_qspi();
             return false;
         }
         *dr_byte = data[i];
     }
     if (!wait_flag(QUADSPI_SR_TCF, true, QSPI_CMD_TIMEOUT_MS))
     {
+        abort_qspi();
         return false;
     }
     QUADSPI->FCR = QUADSPI_FCR_CTCF;
-    return wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS) &&
-           wait_write_complete(QSPI_PAGE_PROG_TIMEOUT_MS);
+    if (!wait_flag(QUADSPI_SR_BUSY, false, QSPI_CMD_TIMEOUT_MS))
+    {
+        abort_qspi();
+        return false;
+    }
+    return wait_write_complete(QSPI_PAGE_PROG_TIMEOUT_MS);
 }

@@ -21,6 +21,7 @@
 typedef enum
 {
     CAPTURE_AUTO_IDLE = 0U,
+    CAPTURE_AUTO_STARTING,
     CAPTURE_AUTO_APPROACHING,
     CAPTURE_AUTO_CAPTURING
 } capture_auto_state_t;
@@ -91,6 +92,7 @@ static const char *auto_state_name(capture_auto_state_t st)
 {
     switch (st)
     {
+    case CAPTURE_AUTO_STARTING:
     case CAPTURE_AUTO_APPROACHING:
         return "APPROACH";
     case CAPTURE_AUTO_CAPTURING:
@@ -139,6 +141,13 @@ void capture_commands_init(void)
     taskEXIT_CRITICAL();
 }
 
+void capture_commands_abort(void)
+{
+    taskENTER_CRITICAL();
+    auto_state = CAPTURE_AUTO_IDLE;
+    taskEXIT_CRITICAL();
+}
+
 bool capture_commands_auto_active(void)
 {
     taskENTER_CRITICAL();
@@ -155,7 +164,7 @@ void capture_commands_step(uint32_t now_ms)
     const bool first_trip = auto_first_trip;
     taskEXIT_CRITICAL();
 
-    if (st == CAPTURE_AUTO_IDLE)
+    if (st == CAPTURE_AUTO_IDLE || st == CAPTURE_AUTO_STARTING)
     {
         return;
     }
@@ -222,9 +231,7 @@ bool capture_commands_execute(char *line, uint32_t now_ms, char *response, size_
 
     if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
     {
-        taskENTER_CRITICAL();
-        auto_state = CAPTURE_AUTO_IDLE;
-        taskEXIT_CRITICAL();
+        capture_commands_abort();
         approach_p0_abort();
         capture_p1_abort();
         snprintf(response, capacity, "OK capture stop\r\n");
@@ -321,25 +328,50 @@ bool capture_commands_execute(char *line, uint32_t now_ms, char *response, size_
             snprintf(response, capacity, "ERR capture auto first trip requires green mask\r\n");
             return true;
         }
-        if (capture_commands_auto_active() || deliver_commands_auto_active() ||
-            capture_p1_is_active() || mission_deliver_is_active())
+        if (deliver_commands_auto_active() || capture_p1_is_active() || mission_deliver_is_active())
         {
             snprintf(response, capacity, "ERR capture auto rejected (busy)\r\n");
             return true;
         }
 
+        /* 先以 STARTING 占位再启动子状态机，防止 debug_task 被 robot_task 抢占产生竞态或漏急停。 */
+        taskENTER_CRITICAL();
+        if (auto_state != CAPTURE_AUTO_IDLE)
+        {
+            taskEXIT_CRITICAL();
+            snprintf(response, capacity, "ERR capture auto rejected (busy)\r\n");
+            return true;
+        }
+        auto_mask = mask;
+        auto_first_trip = first_trip;
+        auto_state = CAPTURE_AUTO_STARTING;
+        taskEXIT_CRITICAL();
+
         const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
         if (!approach_p0_start(mask, v_mm_s, team_is_red, now_ms))
         {
+            capture_commands_abort();
             snprintf(response, capacity, "ERR capture auto rejected (busy/imu/range)\r\n");
             return true;
         }
 
+        bool aborted = false;
         taskENTER_CRITICAL();
-        auto_mask = mask;
-        auto_first_trip = first_trip;
-        auto_state = CAPTURE_AUTO_APPROACHING;
+        if (auto_state == CAPTURE_AUTO_STARTING)
+        {
+            auto_state = CAPTURE_AUTO_APPROACHING;
+        }
+        else
+        {
+            aborted = true;
+        }
         taskEXIT_CRITICAL();
+        if (aborted)
+        {
+            approach_p0_abort();
+            snprintf(response, capacity, "ERR capture auto aborted\r\n");
+            return true;
+        }
 
         snprintf(response, capacity,
                  "OK capture auto mask=0x%02X v=%ld first=%u team=%s\r\n",

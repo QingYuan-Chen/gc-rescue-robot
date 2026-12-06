@@ -46,6 +46,7 @@ typedef struct
     bool waiting_stop;
     uint32_t stop_wait_ms;
     uint32_t last_vw_ms;
+    bool starting;
     bool abort_requested;
 
     uint8_t confirm_hits;
@@ -947,6 +948,7 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
     run_cfg = ctx.cfg;
     memset(&ctx, 0, sizeof(ctx));
     ctx.cfg = run_cfg;
+    ctx.starting = true;
     ctx.status.state = skip_bumps ? OPENING_WAIT_OBS_STOP : OPENING_DEPART_BUMPS;
     ctx.status.team_is_red = team_is_red;
     ctx.status.corner = corner;
@@ -961,6 +963,9 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
             calc_opening_drive_timeout_ms(run_cfg.v_bump_mm_s, run_cfg.obs_dist_mm);
         if (!chassis_start_straight(run_cfg.v_bump_mm_s, drive_timeout_ms, run_cfg.obs_dist_mm))
         {
+            taskENTER_CRITICAL();
+            ctx.starting = false;
+            taskEXIT_CRITICAL();
             publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
             return false;
         }
@@ -986,6 +991,15 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
     /* 并行切 P0 搜寻位并全程保持闭爪（仅在 M3 P1 抓取和 M4 基地释放时张爪）。 */
     (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
     (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
+
+    taskENTER_CRITICAL();
+    ctx.starting = false;
+    const bool aborted_during_start = ctx.abort_requested;
+    taskEXIT_CRITICAL();
+    if (aborted_during_start)
+    {
+        chassis_brake_stop();
+    }
     return true;
 }
 
@@ -1018,6 +1032,7 @@ void mission_opening_step(uint32_t now_ms)
 {
     taskENTER_CRITICAL();
     const mission_opening_state_t st = ctx.status.state;
+    const bool starting = ctx.starting;
     const bool abort_req = ctx.abort_requested;
     if (st != OPENING_IDLE)
     {
@@ -1025,7 +1040,7 @@ void mission_opening_step(uint32_t now_ms)
     }
     taskEXIT_CRITICAL();
 
-    if (st == OPENING_IDLE)
+    if (st == OPENING_IDLE || starting)
     {
         return;
     }

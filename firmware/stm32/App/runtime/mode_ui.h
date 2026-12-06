@@ -68,9 +68,11 @@ void mode_ui_init(uint32_t now_ms, bool pc1_pressed);
 void mode_ui_keys_init(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed);
 
 /* 在 100 Hz 控制循环中轮询 PC1/PC2 双键消抖、长短按及待发/发车/急停状态转移：
- * - CONFIG：PC1 短按切队色、长按 800 ms 自检通过入 ARMED；PC2 短按切出发角、长按 800 ms 切云台；
- * - ARMED：PC1 按下撤防回 CONFIG；PC2 按下沿 25 ms 消抖即触发 MODE_UI_EVT_LAUNCH；
- * - RUNNING：PC1/PC2 任一键按下沿即触发 MODE_UI_EVT_ESTOP。 */
+ * - RUNNING 或 motion_active 为真（含 CLI 启动底盘/任务）：PC1/PC2 任一键按下沿立即触发 MODE_UI_EVT_ESTOP；
+ * - CONFIG（静止）：PC1 短按切队色、长按 800 ms 自检通过入 ARMED；PC2 短按切出发角、长按 800 ms 切云台；
+ * - ARMED（静止）：PC1 按下撤防回 CONFIG；PC2 按下沿 25 ms 消抖即触发 MODE_UI_EVT_LAUNCH。 */
+mode_ui_event_t mode_ui_poll_keys_ex(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
+                                     bool self_check_ok, bool motion_active);
 mode_ui_event_t mode_ui_poll_keys(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
                                   bool self_check_ok);
 
