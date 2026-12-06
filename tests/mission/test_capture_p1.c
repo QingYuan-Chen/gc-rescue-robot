@@ -578,7 +578,7 @@ static void test_merged_double_green_post_verify(void)
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_FIRST_TRIP_INVALID);
     assert(st.load.type == CAPTURE_LOAD_NONE && st.load.green_count == 2U &&
            st.load.blue_count == 0U);
-    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
     assert((x_before_reject - sim_x_mm) > 160.0);
 }
 
@@ -665,7 +665,7 @@ static void test_blue_triple_safety_gates(void)
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_REJECTED);
     assert(st.load.type == CAPTURE_LOAD_NONE && st.load.green_count == 1U &&
            st.load.blue_count == 1U);
-    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
     assert((x_at_close - sim_x_mm) > 160.0);
 
     char resp[256];
@@ -673,6 +673,27 @@ static void test_blue_triple_safety_gates(void)
     assert(capture_commands_execute(cmd_get, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "res=BLUE_REJECTED") != NULL);
     assert(strstr(resp, "load=NONE g=1 k=0 o=0 b=1") != NULL);
+
+    /* 5d. P1-6 回归：绿块在 180 mm，蓝块在绿块后方 55 mm（235 mm，位于进爪后闭环前沿 s_plan+185=265 mm 内），
+     *     PRE_SCAN 必须立即拦停而不是放行去撞蓝块。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 60U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                 180.0f, 0.0f, 40.0f, &tgts[0]));
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                 235.0f, 0.0f, 40.0f, &tgts[1]));
+            inject_frame(tgts, 2U);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_HAZARD);
+    assert(sim_chassis_set_count == 0U);
 }
 
 /* ======================== 6. 橙块混装退回、空抓松爪与外部急停 ======================== */
@@ -704,7 +725,7 @@ static void test_mixed_empty_and_external_stop(void)
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
     assert(st.load.type == CAPTURE_LOAD_NONE && st.load.orange_count == 1U &&
            st.load.green_count == 1U);
-    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
 
     /* 6b. 闭爪后环空 → 自动松爪报 EMPTY。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
@@ -731,7 +752,7 @@ static void test_mixed_empty_and_external_stop(void)
     }
     capture_p1_get_status(&st);
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_EMPTY);
-    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
 
     /* 6c. 进爪途中外部 chassis_stop() → 干净中止且绝不重发命令。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
@@ -950,7 +971,7 @@ static void test_post_verify_delay_filter_debounce_and_diag(void)
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_REJECTED);
     assert(st.load.type == CAPTURE_LOAD_NONE && st.load.green_count == 1U &&
            st.load.blue_count == 1U);
-    assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
 }
 
 int main(void)

@@ -6,6 +6,7 @@
 #include "config/vision_calib_config.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
+#include "mission/mission_select.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
@@ -31,6 +32,7 @@ typedef struct
     approach_p0_status_t status;
     approach_p0_result_t pending_result;
     bool abort_requested;
+    bool first_trip;
     bool turn_waiting_release;
     bool saw_moving_before_lock;
     uint32_t turn_release_ms;
@@ -49,6 +51,7 @@ static approach_p0_ctx_t ctx;
  * 跨任务入口 approach_p0_start() / abort() 禁止访问这些缓存。 */
 static vision_snapshot_t work_snap;
 static vision_geo_primary_t work_primary;
+static mission_select_result_t work_first_sel;
 static vision_base_nav_t work_base_nav;
 static wheel_io_status_t work_wheel;
 static chassis_status_t work_chassis;
@@ -277,20 +280,42 @@ static void step_locking(uint32_t now_ms)
     ctx.last_session_id = work_snap.session_id;
     ctx.last_seq = work_snap.seq;
 
-    vision_geo_select_primary(&work_snap, &servo, now_ms, ctx.status.class_mask,
-                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_primary);
-    if (!work_primary.has_target)
+    uint8_t cand_class_id = 0U;
+    float cand_x_mm = 0.0f;
+    float cand_y_mm = 0.0f;
+    if (ctx.first_trip)
     {
-        return;
+        /* 首趟模式锁点强制复用首趟孤立单绿块过滤，防止视野内更近的非孤立/禁区绿块夺权。 */
+        if (!mission_select_first_trip_green(&work_snap, &servo, now_ms, ctx.status.team_is_red,
+                                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                             &work_first_sel))
+        {
+            return;
+        }
+        cand_class_id = work_first_sel.target.class_id;
+        cand_x_mm = work_first_sel.geo.x_mm;
+        cand_y_mm = work_first_sel.geo.y_mm;
+    }
+    else
+    {
+        vision_geo_select_primary(&work_snap, &servo, now_ms, ctx.status.class_mask,
+                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_primary);
+        if (!work_primary.has_target)
+        {
+            return;
+        }
+        cand_class_id = work_primary.target.class_id;
+        cand_x_mm = work_primary.geo.x_mm;
+        cand_y_mm = work_primary.geo.y_mm;
     }
 
     /* 若连采期间目标类别或空间位置剧烈跳变，清空前序样本重新连采，避免不同物块混求中值。 */
     if (ctx.status.lock_samples > 0U)
     {
         const uint8_t prev = (uint8_t)(ctx.status.lock_samples - 1U);
-        const float jump = hypotf(work_primary.geo.x_mm - ctx.lock_x[prev],
-                                  work_primary.geo.y_mm - ctx.lock_y[prev]);
-        if (work_primary.target.class_id != ctx.status.locked_class_id ||
+        const float jump = hypotf(cand_x_mm - ctx.lock_x[prev],
+                                  cand_y_mm - ctx.lock_y[prev]);
+        if (cand_class_id != ctx.status.locked_class_id ||
             jump > MISSION_APPROACH_JUMP_MAX_MM)
         {
             ctx.status.lock_samples = 0U;
@@ -298,9 +323,9 @@ static void step_locking(uint32_t now_ms)
     }
 
     const uint8_t idx = ctx.status.lock_samples;
-    ctx.lock_x[idx] = work_primary.geo.x_mm;
-    ctx.lock_y[idx] = work_primary.geo.y_mm;
-    ctx.status.locked_class_id = work_primary.target.class_id;
+    ctx.lock_x[idx] = cand_x_mm;
+    ctx.lock_y[idx] = cand_y_mm;
+    ctx.status.locked_class_id = cand_class_id;
     ctx.status.lock_samples = (uint8_t)(idx + 1U);
 
     if (ctx.status.lock_samples < MISSION_APPROACH_LOCK_FRAMES)
@@ -586,7 +611,8 @@ void approach_p0_init(void)
     taskEXIT_CRITICAL();
 }
 
-bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms)
+static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, bool first_trip,
+                           uint32_t now_ms)
 {
     /* 安全硬约束：强制屏蔽蓝块，并拒绝非法掩码或超限速度。 */
     if ((class_mask & VISION_MASK_BLUE_ONLY) != 0U ||
@@ -619,6 +645,7 @@ bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint3
         return false;
     }
     memset(&ctx, 0, sizeof(ctx));
+    ctx.first_trip = first_trip;
     ctx.status.state = APPROACH_P0_LOCKING;
     ctx.status.result = APPROACH_P0_RES_NONE;
     ctx.status.class_mask = class_mask;
@@ -636,6 +663,16 @@ bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint3
         servo_set_gimbal(SERVO_GIMBAL_SEARCH);
     }
     return true;
+}
+
+bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms)
+{
+    return start_internal(class_mask, v_mm_s, team_is_red, false, now_ms);
+}
+
+bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms)
+{
+    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, now_ms);
 }
 
 void approach_p0_abort(void)
@@ -681,6 +718,7 @@ void approach_p0_step(uint32_t now_ms)
         }
         else if (state != APPROACH_P0_WAIT_STOP)
         {
+            chassis_brake_stop();
             enter_wait_stop(APPROACH_P0_RES_ABORTED, now_ms);
         }
         else

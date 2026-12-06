@@ -11,13 +11,14 @@ typedef enum
     OPENING_IDLE = 0U,
     OPENING_DEPART_BUMPS,  /* 45° 600 mm/s 过减速带（0~500 mm 屏蔽颠簸视觉） */
     OPENING_TO_CENTER,     /* 不停车无缝 600 mm/s 续冲中心观察点 + 早停哨兵 */
-    OPENING_WAIT_OBS_STOP, /* 等停稳张爪，预留 M7 侧向破簇插槽 */
-    OPENING_OBS_CONFIRM,   /* 中心观察点静止连读 2 帧首趟孤立单绿块 */
-    OPENING_OBS_SCAN,      /* 正前方无孤立绿块时 35°/s 扫描早停 */
+    OPENING_WAIT_OBS_STOP, /* 等停稳保持闭爪，预留 M7 侧向破簇插槽 */
+    OPENING_OBS_CONFIRM,   /* 中心观察点闭爪静止连读 2 帧首趟孤立单绿块 */
+    OPENING_OBS_SCAN,      /* 正前方无孤立绿块时闭爪稳态 35°/s 扫描早停 */
     OPENING_SCAN_ALIGN,    /* 转向对准选中的孤立单绿块 */
-    OPENING_APPROACH,      /* 串联 M2 approach_p0（仅绿 0x01） */
+    OPENING_APPROACH,      /* 串联 M2 approach_p0（首趟严格隔离单绿） */
     OPENING_CAPTURE,       /* 串联 M3 capture_p1（first_trip=true 严格单绿） */
-    OPENING_DELIVER        /* 串联 M4 mission_deliver（first_trip=true 锚点快转对正解锁） */
+    OPENING_DELIVER,       /* 串联 M4 mission_deliver（first_trip=true 锚点快转对正解锁） */
+    OPENING_RETRY_BACK     /* 重试前先倒车脱离并闭爪稳态，绝不张爪原地扫飞物块 */
 } mission_opening_state_t;
 
 typedef enum

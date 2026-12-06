@@ -29,13 +29,17 @@
 #define OPENING_VW_REFRESH_MS 100U
 #define OPENING_CONFIRM_TIMEOUT_MS 1200U
 #define OPENING_CONFIRM_MAX_MISSES 4U
-#define OPENING_OPEN_TIMEOUT_MS 1000U
+#define OPENING_CLOSE_TIMEOUT_MS 1000U
+#define OPENING_RETRY_BACK_MM 180.0f
+#define OPENING_RETRY_DRIVE_TIMEOUT_MS 2500U
+#define OPENING_MAX_SCAN_CYCLES 4U
 
 typedef struct
 {
     mission_opening_config_t cfg;
     mission_opening_status_t status;
     uint32_t start_ms;
+    uint32_t bump_clear_ms;
     uint16_t last_session_id;
     uint16_t last_seq;
     bool has_last_frame;
@@ -47,9 +51,18 @@ typedef struct
     uint8_t confirm_hits;
     uint8_t confirm_misses;
     bool confirm_after_align;
+    bool scan_spinning;
+    uint32_t scan_spin_start_ms;
+    uint8_t scan_align_cycles;
     uint8_t scan_hits;
     float align_bearing_deg;
+    bool align_has_abs_yaw;
+    float align_target_yaw_rad;
     bool align_turn_started;
+
+    bool retry_back_started;
+    bool retry_back_to_deliver;
+    bool retry_need_close_after_back;
 } mission_opening_ctx_t;
 
 static mission_opening_ctx_t ctx;
@@ -85,10 +98,34 @@ static bool config_valid(const mission_opening_config_t *c)
            c->bump_clear_mm <= 1200.0f &&
            isfinite(c->obs_dist_mm) && c->obs_dist_mm >= 300.0f &&
            c->obs_dist_mm <= 1800.0f &&
+           (c->bump_clear_mm + 50.0f) <= c->obs_dist_mm &&
            isfinite(c->obs_stop_x_mm) && c->obs_stop_x_mm >= 260.0f &&
            c->obs_stop_x_mm <= 900.0f &&
            isfinite(c->obs_corridor_y_mm) && c->obs_corridor_y_mm >= 80.0f &&
            c->obs_corridor_y_mm <= 400.0f;
+}
+
+static uint32_t calc_opening_drive_timeout_ms(float v_mm_s, float dist_mm)
+{
+    const float cruise_ms = (dist_mm * 1000.0f) / v_mm_s;
+    const float decel_ms = (v_mm_s * 1000.0f) / CHASSIS_STRAIGHT_DECEL_MM_S2;
+    uint32_t timeout_ms = (uint32_t)(cruise_ms + decel_ms) + 1500U;
+    if (timeout_ms < MISSION_OPENING_DRIVE_TIMEOUT_MS)
+    {
+        timeout_ms = MISSION_OPENING_DRIVE_TIMEOUT_MS;
+    }
+    if (timeout_ms > CHASSIS_COMMAND_MAX_MS)
+    {
+        timeout_ms = CHASSIS_COMMAND_MAX_MS;
+    }
+    return timeout_ms;
+}
+
+static float wrap_deg_180(float deg)
+{
+    while (deg > 180.0f) { deg -= 360.0f; }
+    while (deg < -180.0f) { deg += 360.0f; }
+    return deg;
 }
 
 static float wrap_pi(float rad)
@@ -216,15 +253,16 @@ static void publish_finish(mission_opening_result_t res, uint32_t now_ms)
 
 static void enter_obs_confirm(bool after_align, uint32_t now_ms)
 {
+    /* 全程保持闭爪搜寻与对准（仅在 M3 P1 抓块和 M4 基地释放时张爪），防物块卡入爪臂近车身间隙。 */
     servo_status_t servo;
     servo_get_status(&servo);
     if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
     {
         (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
     }
-    if (servo.gripper_state != SERVO_GRIPPER_OPEN)
+    if (servo.gripper_state != SERVO_GRIPPER_CLOSED)
     {
-        (void)servo_set_gripper(SERVO_GRIPPER_OPEN);
+        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
     }
     sync_last_frame(now_ms);
     ctx.confirm_hits = 0U;
@@ -245,30 +283,31 @@ static void enter_obs_scan(uint32_t now_ms)
     {
         (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
     }
-    if (servo.gripper_state != SERVO_GRIPPER_OPEN)
+    if (servo.gripper_state != SERVO_GRIPPER_CLOSED)
     {
-        (void)servo_set_gripper(SERVO_GRIPPER_OPEN);
+        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
     }
     sync_last_frame(now_ms);
     ctx.scan_hits = 0U;
+    ctx.scan_spinning = false;
+    ctx.scan_spin_start_ms = now_ms;
+    ctx.waiting_stop = false;
 
-    if (!chassis_start_vw(0.0f, MISSION_FIRST_SCAN_OMEGA_DPS, OPENING_VW_CMD_MS))
-    {
-        publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-        return;
-    }
-    ctx.last_vw_ms = now_ms;
-
+    /* 先在 step_obs_scan 中等底盘彻底释放且 P0 + 闭爪稳态后再启动 35°/s 扫描，消除切档盲区与 CHASSIS_ERR。 */
     taskENTER_CRITICAL();
     ctx.status.state = OPENING_OBS_SCAN;
     ctx.status.state_enter_ms = now_ms;
     taskEXIT_CRITICAL();
 }
 
-static void enter_scan_align(float bearing_deg, uint32_t now_ms)
+static void enter_scan_align(float bearing_deg, bool has_abs_yaw, float target_yaw_rad,
+                             uint32_t now_ms)
 {
     ctx.align_bearing_deg = bearing_deg;
+    ctx.align_has_abs_yaw = has_abs_yaw;
+    ctx.align_target_yaw_rad = target_yaw_rad;
     ctx.align_turn_started = false;
+    ctx.waiting_stop = false;
     taskENTER_CRITICAL();
     ctx.status.state = OPENING_SCAN_ALIGN;
     ctx.status.state_enter_ms = now_ms;
@@ -277,8 +316,8 @@ static void enter_scan_align(float bearing_deg, uint32_t now_ms)
 
 static void start_approach_first(uint32_t now_ms)
 {
-    if (!approach_p0_start(VISION_MASK_GREEN_ONLY, MISSION_V_APPROACH_MM_S,
-                           ctx.status.team_is_red, now_ms))
+    /* 首趟严格模式：交接给 approach_p0 后锁点期仍复用 mission_select_first_trip_green() 过滤。 */
+    if (!approach_p0_start_first_trip(MISSION_V_APPROACH_MM_S, ctx.status.team_is_red, now_ms))
     {
         publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
         return;
@@ -289,16 +328,39 @@ static void start_approach_first(uint32_t now_ms)
     taskEXIT_CRITICAL();
 }
 
-static void retry_or_fail_first_trip(uint32_t now_ms)
+static void enter_retry_back(bool to_deliver, bool close_after_back, uint32_t now_ms)
+{
+    ctx.retry_back_started = false;
+    ctx.retry_back_to_deliver = to_deliver;
+    ctx.retry_need_close_after_back = close_after_back;
+    ctx.waiting_stop = false;
+    ctx.scan_align_cycles = 0U;
+    taskENTER_CRITICAL();
+    ctx.status.state = OPENING_RETRY_BACK;
+    ctx.status.state_enter_ms = now_ms;
+    taskEXIT_CRITICAL();
+}
+
+static void retry_or_fail_first_trip(bool need_backup, bool to_deliver, bool close_after_back,
+                                     uint32_t now_ms)
 {
     if (ctx.status.retries < MISSION_FIRST_MAX_RETRIES)
     {
         taskENTER_CRITICAL();
         ctx.status.retries++;
         taskEXIT_CRITICAL();
-        enter_obs_scan(now_ms);
+        ctx.scan_align_cycles = 0U;
+        if (need_backup)
+        {
+            enter_retry_back(to_deliver, close_after_back, now_ms);
+        }
+        else
+        {
+            enter_obs_scan(now_ms);
+        }
         return;
     }
+    (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
     publish_finish(OPENING_RES_FAILED, now_ms);
 }
 
@@ -327,9 +389,10 @@ static void step_depart_bumps(uint32_t now_ms)
         return;
     }
 
-    /* 越过减速带距离门槛后，不停车无缝切入 TO_CENTER 启用前向早停哨兵。 */
+    /* 越过减速带距离门槛后，锁存 bump_clear_ms 并无缝切入 TO_CENTER 启用前向早停哨兵。 */
     if (moved >= ctx.cfg.bump_clear_mm)
     {
+        ctx.bump_clear_ms = now_ms;
         sync_last_frame(now_ms);
         taskENTER_CRITICAL();
         ctx.status.state = OPENING_TO_CENTER;
@@ -362,42 +425,81 @@ static void step_to_center(uint32_t now_ms)
         return;
     }
 
-    servo_status_t servo;
-    servo_get_status(&servo);
-    if (!poll_settled_p0_frame(now_ms, &servo, 0U, true, NULL))
-    {
-        return;
-    }
-
-    /* 哨兵 1：防误冲进对方安全区禁区。 */
-    vision_geo_eval_base_nav(&work_snap, &servo, now_ms, ctx.status.team_is_red,
-                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_nav);
-    if (has_opp_base_hazard(&work_nav))
+    /* 视觉断流/设备故障时绝不以 600 mm/s 盲冲中心，立即主动电制动停车。 */
+    vision_obs_get_snapshot(now_ms, &work_snap);
+    if (work_snap.link_state == VISION_LINK_TIMEOUT ||
+        work_snap.link_state == VISION_LINK_DEVICE_FAULT)
     {
         chassis_brake_stop();
         taskENTER_CRITICAL();
         ctx.status.obs_early_stopped = true;
-        ctx.status.obs_trigger_x_mm = work_nav.opp_base_bottom_x_mm;
         ctx.status.state = OPENING_WAIT_OBS_STOP;
         ctx.status.state_enter_ms = now_ms;
         taskEXIT_CRITICAL();
         return;
     }
 
-    /* 哨兵 2：前方走廊发现中心方阵或散落物块进入早停距，立刻电制动停稳转入观察点。 */
+    servo_status_t servo;
+    servo_get_status(&servo);
+    uint32_t capture_ms = 0U;
+    if (!poll_settled_p0_frame(now_ms, &servo, 0U, true, &capture_ms))
+    {
+        return;
+    }
+    /* 剔除曝光时刻仍在减速带上的旧帧，避免过带俯仰瞬态引起误早停。 */
+    if ((int32_t)(capture_ms - ctx.bump_clear_ms) < 0)
+    {
+        return;
+    }
+
+    /* 哨兵 1：防误冲进对方安全区禁区（叠加 600 mm/s 运动延迟补偿）。 */
+    vision_geo_eval_base_nav(&work_snap, &servo, now_ms, ctx.status.team_is_red,
+                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_nav);
+    bool opp_hazard = has_opp_base_hazard(&work_nav);
+    float opp_x_now = work_nav.opp_base_bottom_x_mm;
+    if (!opp_hazard && work_nav.opp_base_seen && work_nav.opp_base_dist_valid)
+    {
+        float opp_y_now = 0.0f;
+        (void)motion_history_compensate_point(capture_ms, now_ms, work_nav.opp_base_bottom_x_mm,
+                                              0.0f, &opp_x_now, &opp_y_now);
+        if (opp_x_now < MISSION_APPROACH_OPP_BASE_MIN_X_MM)
+        {
+            opp_hazard = true;
+        }
+    }
+    if (opp_hazard)
+    {
+        chassis_brake_stop();
+        taskENTER_CRITICAL();
+        ctx.status.obs_early_stopped = true;
+        ctx.status.obs_trigger_x_mm = opp_x_now;
+        ctx.status.state = OPENING_WAIT_OBS_STOP;
+        ctx.status.state_enter_ms = now_ms;
+        taskEXIT_CRITICAL();
+        return;
+    }
+
+    /* 哨兵 2：前方走廊发现中心方阵或散落物块进入早停距（含运动延迟补偿），立刻电制动停稳转入观察点。 */
     float nearest_x = 0.0f;
     if (mission_select_has_forward_cluster(&work_snap, &servo, now_ms,
                                            VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                           ctx.cfg.obs_stop_x_mm, ctx.cfg.obs_corridor_y_mm,
-                                           &nearest_x))
+                                           ctx.cfg.obs_stop_x_mm + 120.0f,
+                                           ctx.cfg.obs_corridor_y_mm, &nearest_x))
     {
-        chassis_brake_stop();
-        taskENTER_CRITICAL();
-        ctx.status.obs_early_stopped = true;
-        ctx.status.obs_trigger_x_mm = nearest_x;
-        ctx.status.state = OPENING_WAIT_OBS_STOP;
-        ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        float near_x_now = nearest_x;
+        float near_y_now = 0.0f;
+        (void)motion_history_compensate_point(capture_ms, now_ms, nearest_x, 0.0f,
+                                              &near_x_now, &near_y_now);
+        if (near_x_now <= ctx.cfg.obs_stop_x_mm)
+        {
+            chassis_brake_stop();
+            taskENTER_CRITICAL();
+            ctx.status.obs_early_stopped = true;
+            ctx.status.obs_trigger_x_mm = near_x_now;
+            ctx.status.state = OPENING_WAIT_OBS_STOP;
+            ctx.status.state_enter_ms = now_ms;
+            taskEXIT_CRITICAL();
+        }
     }
 }
 
@@ -407,7 +509,7 @@ static void step_wait_obs_stop(uint32_t now_ms)
     {
         return;
     }
-    /* M7 侧向破簇插槽预留在此处：M5/M6 默认直接进入中心观察点严格首趟选块。 */
+    /* M7 侧向破簇插槽预留在此处：M5/M6 默认保持闭爪直接进入中心观察点严格首趟选块。 */
     enter_obs_confirm(false, now_ms);
 }
 
@@ -416,13 +518,18 @@ static void step_obs_confirm(uint32_t now_ms)
     servo_status_t servo;
     servo_get_status(&servo);
     if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >=
-        (OPENING_CONFIRM_TIMEOUT_MS + OPENING_OPEN_TIMEOUT_MS))
+        (OPENING_CONFIRM_TIMEOUT_MS + OPENING_CLOSE_TIMEOUT_MS))
     {
+        if (ctx.confirm_after_align && ctx.scan_align_cycles >= OPENING_MAX_SCAN_CYCLES)
+        {
+            publish_finish(OPENING_RES_NO_GREEN, now_ms);
+            return;
+        }
         enter_obs_scan(now_ms);
         return;
     }
 
-    if (!poll_settled_p0_frame(now_ms, &servo, MISSION_GRIPPER_OPEN_MS, true, NULL))
+    if (!poll_settled_p0_frame(now_ms, &servo, MISSION_GRIPPER_CLOSE_MS, true, NULL))
     {
         return;
     }
@@ -434,11 +541,16 @@ static void step_obs_confirm(uint32_t now_ms)
         ctx.confirm_misses = 0U;
         if (ctx.confirm_hits >= MISSION_FIRST_CONFIRM_FRAMES)
         {
-            /* 若选中的孤立绿块明显偏离中轴，先原地转正再交给 approach_p0，避免抓错更近的非孤立绿块。 */
+            /* 若选中的孤立绿块明显偏离中轴，先原地转正再交给首趟严格版 approach_p0。 */
             if (!ctx.confirm_after_align &&
                 fabsf(work_sel.geo.bearing_deg) > MISSION_FIRST_ALIGN_DEADBAND_DEG)
             {
-                enter_scan_align(work_sel.geo.bearing_deg, now_ms);
+                heading_get_status(&work_heading);
+                const bool has_abs = work_heading.valid;
+                const float abs_yaw =
+                    has_abs ? (work_heading.yaw_rad + work_sel.geo.bearing_deg * OPENING_DEG_TO_RAD)
+                            : 0.0f;
+                enter_scan_align(work_sel.geo.bearing_deg, has_abs, abs_yaw, now_ms);
             }
             else
             {
@@ -452,13 +564,51 @@ static void step_obs_confirm(uint32_t now_ms)
     ctx.confirm_misses++;
     if (ctx.confirm_misses >= OPENING_CONFIRM_MAX_MISSES)
     {
+        if (ctx.confirm_after_align && ctx.scan_align_cycles >= OPENING_MAX_SCAN_CYCLES)
+        {
+            publish_finish(OPENING_RES_NO_GREEN, now_ms);
+            return;
+        }
         enter_obs_scan(now_ms);
     }
 }
 
 static void step_obs_scan(uint32_t now_ms)
 {
-    if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= MISSION_FIRST_SCAN_TIMEOUT_MS)
+    servo_status_t servo;
+    servo_get_status(&servo);
+
+    if (!ctx.scan_spinning)
+    {
+        if ((uint32_t)(now_ms - ctx.status.state_enter_ms) >= OPENING_CLOSE_TIMEOUT_MS + 1000U)
+        {
+            publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        if (!wheels_fully_released(now_ms))
+        {
+            return;
+        }
+        if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH ||
+            !is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, now_ms, now_ms) ||
+            servo.gripper_state != SERVO_GRIPPER_CLOSED ||
+            !is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS, now_ms, now_ms))
+        {
+            return;
+        }
+        if (!chassis_start_vw(0.0f, MISSION_FIRST_SCAN_OMEGA_DPS, OPENING_VW_CMD_MS))
+        {
+            publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        ctx.scan_spinning = true;
+        ctx.scan_spin_start_ms = now_ms;
+        ctx.last_vw_ms = now_ms;
+        sync_last_frame(now_ms);
+        return;
+    }
+
+    if ((uint32_t)(now_ms - ctx.scan_spin_start_ms) >= MISSION_FIRST_SCAN_TIMEOUT_MS)
     {
         chassis_brake_stop();
         publish_finish(OPENING_RES_NO_GREEN, now_ms);
@@ -468,7 +618,7 @@ static void step_obs_scan(uint32_t now_ms)
     chassis_get_status(&work_chassis);
     if (work_chassis.mode == CHASSIS_IDLE &&
         (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U) &&
-        (uint32_t)(now_ms - ctx.status.state_enter_ms) > 50U)
+        (uint32_t)(now_ms - ctx.scan_spin_start_ms) > 50U)
     {
         publish_finish(OPENING_RES_ABORTED, now_ms);
         return;
@@ -485,10 +635,8 @@ static void step_obs_scan(uint32_t now_ms)
         ctx.last_vw_ms = now_ms;
     }
 
-    servo_status_t servo;
-    servo_get_status(&servo);
     uint32_t capture_ms = 0U;
-    if (!poll_settled_p0_frame(now_ms, &servo, MISSION_GRIPPER_OPEN_MS, true, &capture_ms))
+    if (!poll_settled_p0_frame(now_ms, &servo, MISSION_GRIPPER_CLOSE_MS, true, &capture_ms))
     {
         return;
     }
@@ -502,8 +650,13 @@ static void step_obs_scan(uint32_t now_ms)
             float bearing_now = work_sel.geo.bearing_deg;
             (void)motion_history_compensate_bearing(capture_ms, now_ms, work_sel.geo.bearing_deg,
                                                     &bearing_now);
+            heading_get_status(&work_heading);
+            const bool has_abs = work_heading.valid;
+            const float abs_yaw =
+                has_abs ? (work_heading.yaw_rad + bearing_now * OPENING_DEG_TO_RAD) : 0.0f;
+            ctx.scan_align_cycles++;
             chassis_brake_stop();
-            enter_scan_align(bearing_now, now_ms);
+            enter_scan_align(bearing_now, has_abs, abs_yaw, now_ms);
         }
     }
     else
@@ -520,12 +673,22 @@ static void step_scan_align(uint32_t now_ms)
         {
             return;
         }
-        if (fabsf(ctx.align_bearing_deg) <= MISSION_FIRST_ALIGN_DEADBAND_DEG)
+        float turn_deg = ctx.align_bearing_deg;
+        if (ctx.align_has_abs_yaw)
+        {
+            heading_get_status(&work_heading);
+            if (work_heading.valid)
+            {
+                turn_deg = wrap_deg_180(
+                    (ctx.align_target_yaw_rad - work_heading.yaw_rad) * OPENING_RAD_TO_DEG);
+            }
+        }
+        if (fabsf(turn_deg) <= MISSION_FIRST_ALIGN_DEADBAND_DEG)
         {
             enter_obs_confirm(true, now_ms);
             return;
         }
-        if (!chassis_start_turn(ctx.align_bearing_deg))
+        if (!chassis_start_turn(turn_deg))
         {
             publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
             return;
@@ -582,7 +745,7 @@ static void step_approach(uint32_t now_ms)
         taskEXIT_CRITICAL();
         return;
     }
-    retry_or_fail_first_trip(now_ms);
+    retry_or_fail_first_trip(false, false, false, now_ms);
 }
 
 static void step_capture(uint32_t now_ms)
@@ -619,7 +782,12 @@ static void step_capture(uint32_t now_ms)
         taskEXIT_CRITICAL();
         return;
     }
-    retry_or_fail_first_trip(now_ms);
+    /* 若 capture_p1 未走完倒车拒收（如 PRE_SCAN/FINAL_DRIVE 遇蓝块时夹爪仍张开），先保持开爪倒车脱离，
+     * 停稳后再闭爪进入扫描，严禁就地闭爪夹到蓝块或张爪原地旋转扫飞物块。 */
+    servo_status_t servo;
+    servo_get_status(&servo);
+    const bool still_open = (servo.gripper_state == SERVO_GRIPPER_OPEN);
+    retry_or_fail_first_trip(still_open, false, still_open, now_ms);
 }
 
 static void step_deliver(uint32_t now_ms)
@@ -643,7 +811,74 @@ static void step_deliver(uint32_t now_ms)
         publish_finish(OPENING_RES_UNLOCKED, now_ms);
         return;
     }
-    retry_or_fail_first_trip(now_ms);
+    /* 若投递失败在开爪释放之前（仍闭爪持有合法单绿块），保持闭爪先倒车脱离再重进投递，绝不原地丢块。 */
+    servo_status_t servo;
+    servo_get_status(&servo);
+    const bool still_holding =
+        (servo.gripper_state == SERVO_GRIPPER_CLOSED) &&
+        (dl.result == DELIVER_RES_BASE_TIMEOUT || dl.result == DELIVER_RES_DIVIDER_LOST ||
+         dl.result == DELIVER_RES_BLUE_HAZARD || dl.result == DELIVER_RES_OPP_BASE);
+    if (still_holding)
+    {
+        retry_or_fail_first_trip(true, true, false, now_ms);
+        return;
+    }
+    retry_or_fail_first_trip(false, false, true, now_ms);
+}
+
+static void step_retry_back(uint32_t now_ms)
+{
+    if (!ctx.retry_back_started)
+    {
+        if (!wheels_fully_released(now_ms))
+        {
+            return;
+        }
+        if (!chassis_start_straight(-MISSION_V_REVERSE_MM_S, OPENING_RETRY_DRIVE_TIMEOUT_MS,
+                                    OPENING_RETRY_BACK_MM))
+        {
+            publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        ctx.retry_back_started = true;
+        ctx.waiting_stop = false;
+        return;
+    }
+
+    chassis_get_status(&work_chassis);
+    if (work_chassis.mode != CHASSIS_IDLE)
+    {
+        return;
+    }
+    if (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U)
+    {
+        publish_finish(OPENING_RES_ABORTED, now_ms);
+        return;
+    }
+    if (!wheels_fully_released(now_ms))
+    {
+        return;
+    }
+    if (ctx.retry_need_close_after_back)
+    {
+        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
+        ctx.retry_need_close_after_back = false;
+    }
+    if (ctx.retry_back_to_deliver)
+    {
+        if (!mission_deliver_start(DELIVER_PROFILE_SUPPLY, ctx.status.team_is_red, true, false,
+                                   true, now_ms))
+        {
+            publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        taskENTER_CRITICAL();
+        ctx.status.state = OPENING_DELIVER;
+        ctx.status.state_enter_ms = now_ms;
+        taskEXIT_CRITICAL();
+        return;
+    }
+    enter_obs_scan(now_ms);
 }
 
 void mission_opening_init(void)
@@ -688,21 +923,31 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
     {
         return false;
     }
-    heading_get_status(&work_heading);
-    if (!work_heading.valid)
+    /* 使用局部快照避免跨任务踩踏 robot_task 专用静态缓存，并校验底盘空闲防劫持手动运动。 */
+    heading_status_t heading;
+    heading_get_status(&heading);
+    if (!heading.valid)
+    {
+        return false;
+    }
+    chassis_status_t ch;
+    chassis_get_status(&ch);
+    if (ch.mode != CHASSIS_IDLE)
     {
         return false;
     }
 
+    mission_opening_config_t run_cfg;
     taskENTER_CRITICAL();
     if (ctx.status.state != OPENING_IDLE)
     {
         taskEXIT_CRITICAL();
         return false;
     }
-    const mission_opening_config_t saved_cfg = ctx.cfg;
+    run_cfg = ctx.cfg;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.cfg = saved_cfg;
+    ctx.cfg = run_cfg;
+    ctx.status.state = skip_bumps ? OPENING_WAIT_OBS_STOP : OPENING_DEPART_BUMPS;
     ctx.status.team_is_red = team_is_red;
     ctx.status.corner = corner;
     ctx.status.skip_bumps = skip_bumps;
@@ -710,12 +955,23 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
     ctx.start_ms = now_ms;
     taskEXIT_CRITICAL();
 
-    /* 发车生效瞬间锁存标准地图 S1~S4 先验锚点（严禁上电锁存）；AUTO 模式清旧锚走冷启动视觉建锚。 */
+    if (!skip_bumps)
+    {
+        const uint32_t drive_timeout_ms =
+            calc_opening_drive_timeout_ms(run_cfg.v_bump_mm_s, run_cfg.obs_dist_mm);
+        if (!chassis_start_straight(run_cfg.v_bump_mm_s, drive_timeout_ms, run_cfg.obs_dist_mm))
+        {
+            publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+            return false;
+        }
+    }
+
+    /* 发车确认生效瞬间锁存标准地图 S1~S4 先验锚点（严禁上电锁存）；AUTO 模式清旧锚走冷启动视觉建锚。 */
     float offset_deg = 0.0f;
     const robot_mode_t mode = team_is_red ? ROBOT_MODE_RED : ROBOT_MODE_BLUE;
     if (mode_ui_corner_anchor_offset_deg(mode, corner, &offset_deg))
     {
-        const float anchor_rad = wrap_pi(work_heading.yaw_rad + offset_deg * OPENING_DEG_TO_RAD);
+        const float anchor_rad = wrap_pi(heading.yaw_rad + offset_deg * OPENING_DEG_TO_RAD);
         motion_history_set_base_yaw_anchor(anchor_rad, now_ms);
         taskENTER_CRITICAL();
         ctx.status.anchor_locked_at_launch = true;
@@ -727,29 +983,9 @@ bool mission_opening_start(bool team_is_red, robot_start_corner_t corner, bool s
         motion_history_clear_base_yaw_anchor();
     }
 
-    /* 并行切 P0 搜寻位：正常开局保持闭爪零延时全速 600 mm/s 过带直冲；nobump 模式张爪原地进入观察点。 */
+    /* 并行切 P0 搜寻位并全程保持闭爪（仅在 M3 P1 抓取和 M4 基地释放时张爪）。 */
     (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
-    if (skip_bumps)
-    {
-        (void)servo_set_gripper(SERVO_GRIPPER_OPEN);
-        taskENTER_CRITICAL();
-        ctx.status.state = OPENING_WAIT_OBS_STOP;
-        ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
-        return true;
-    }
-
     (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
-    if (!chassis_start_straight(ctx.cfg.v_bump_mm_s, MISSION_OPENING_DRIVE_TIMEOUT_MS,
-                                ctx.cfg.obs_dist_mm))
-    {
-        publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-        return false;
-    }
-    taskENTER_CRITICAL();
-    ctx.status.state = OPENING_DEPART_BUMPS;
-    ctx.status.state_enter_ms = now_ms;
-    taskEXIT_CRITICAL();
     return true;
 }
 
@@ -762,8 +998,10 @@ void mission_opening_abort(void)
         ctx.abort_requested = true;
         need_brake = (ctx.status.state == OPENING_DEPART_BUMPS ||
                       ctx.status.state == OPENING_TO_CENTER ||
+                      ctx.status.state == OPENING_WAIT_OBS_STOP ||
                       ctx.status.state == OPENING_OBS_SCAN ||
-                      ctx.status.state == OPENING_SCAN_ALIGN);
+                      ctx.status.state == OPENING_SCAN_ALIGN ||
+                      ctx.status.state == OPENING_RETRY_BACK);
     }
     taskEXIT_CRITICAL();
 
@@ -794,6 +1032,11 @@ void mission_opening_step(uint32_t now_ms)
 
     if (abort_req)
     {
+        chassis_get_status(&work_chassis);
+        if (work_chassis.mode != CHASSIS_IDLE)
+        {
+            chassis_brake_stop();
+        }
         if (approach_p0_is_active() || capture_p1_is_active() || mission_deliver_is_active())
         {
             return;
@@ -833,6 +1076,9 @@ void mission_opening_step(uint32_t now_ms)
         break;
     case OPENING_DELIVER:
         step_deliver(now_ms);
+        break;
+    case OPENING_RETRY_BACK:
+        step_retry_back(now_ms);
         break;
     case OPENING_IDLE:
     default:
@@ -881,6 +1127,8 @@ const char *mission_opening_state_name(mission_opening_state_t state)
         return "CAPTURE";
     case OPENING_DELIVER:
         return "DELIVER";
+    case OPENING_RETRY_BACK:
+        return "RETRY_BACK";
     case OPENING_IDLE:
     default:
         return "IDLE";

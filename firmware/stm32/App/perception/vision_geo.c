@@ -273,10 +273,12 @@ vision_geo_status_t vision_geo_project_target(servo_gimbal_pose_t gimbal_pose, u
         const float dy = pt_right.y_mm - pt_left.y_mm;
         const float gw_mm = sqrtf(dx * dx + dy * dy);
         const float ar = (float)target->w / (float)target->h;
+        const bool top_clipped = (top <= 4);
         const vision_box_limits_t *lim = &object_box_limits[target->class_id];
         out->ground_width_mm = gw_mm;
+        /* P1 远端 250 mm 交接带单块顶部可能触及画面上沿导致 h 被截短、w/h 虚高；此时仍严格卡物理接地宽 gw_mm。 */
         if (!isfinite(gw_mm) || gw_mm < lim->min_w_mm || gw_mm > lim->max_w_mm ||
-            ar < lim->min_ar || ar > lim->max_ar)
+            ar < lim->min_ar || (!top_clipped && ar > lim->max_ar))
         {
             out->status = VISION_GEO_ERR_MERGED_BOX;
             return out->status;

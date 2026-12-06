@@ -107,6 +107,28 @@ static bool point_in_approach_corridor(float tx, float ty, float bx, float by, f
     return perp <= half_w_mm;
 }
 
+/* 计算点 (px, py) 到线段 (ax, ay)-(bx, by) 的最短距离平方，避免宽合并簇仅测中心漏检边缘紧贴块。 */
+static float point_to_segment_dist_sq(float px, float py, float ax, float ay, float bx, float by)
+{
+    const float abx = bx - ax;
+    const float aby = by - ay;
+    const float ab_len_sq = abx * abx + aby * aby;
+    if (ab_len_sq < 1.0e-3f)
+    {
+        const float dx = px - ax;
+        const float dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    float t = ((px - ax) * abx + (py - ay) * aby) / ab_len_sq;
+    if (t < 0.0f) { t = 0.0f; }
+    else if (t > 1.0f) { t = 1.0f; }
+    const float qx = ax + t * abx;
+    const float qy = ay + t * aby;
+    const float dx = px - qx;
+    const float dy = py - qy;
+    return dx * dx + dy * dy;
+}
+
 static bool project_bottom_raw(const vision_snapshot_t *snap, const servo_status_t *servo,
                                const vision_target_t *t, vision_geo_point_t *out)
 {
@@ -119,6 +141,45 @@ static bool project_bottom_raw(const vision_snapshot_t *snap, const servo_status
     return vision_geo_is_valid(vision_geo_project_pixel(
         servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h,
         (float)t->cx, v_bot, out));
+}
+
+static void project_bottom_span(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                const vision_target_t *t, const vision_geo_point_t *center_pt,
+                                float *lx, float *ly, float *rx, float *ry)
+{
+    *lx = center_pt->x_mm;
+    *ly = center_pt->y_mm;
+    *rx = center_pt->x_mm;
+    *ry = center_pt->y_mm;
+    if (snap->detection.img_w == 0U || snap->detection.img_h == 0U)
+    {
+        return;
+    }
+    const float max_u = (float)(snap->detection.img_w - 1U);
+    const float max_v = (float)(snap->detection.img_h - 1U);
+    float v_bot = (float)t->cy + 0.5f * (float)t->h;
+    if (v_bot > max_v) { v_bot = max_v; }
+    float u_l = (float)t->cx - 0.5f * (float)t->w;
+    float u_r = (float)t->cx + 0.5f * (float)t->w;
+    if (u_l < 0.0f) { u_l = 0.0f; }
+    if (u_l > max_u) { u_l = max_u; }
+    if (u_r < 0.0f) { u_r = 0.0f; }
+    if (u_r > max_u) { u_r = max_u; }
+
+    vision_geo_point_t pt_l;
+    vision_geo_point_t pt_r;
+    if (vision_geo_is_valid(vision_geo_project_pixel(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, u_l, v_bot, &pt_l)))
+    {
+        *lx = pt_l.x_mm;
+        *ly = pt_l.y_mm;
+    }
+    if (vision_geo_is_valid(vision_geo_project_pixel(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, u_r, v_bot, &pt_r)))
+    {
+        *rx = pt_r.x_mm;
+        *ry = pt_r.y_mm;
+    }
 }
 
 bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_status_t *servo,
@@ -157,15 +218,18 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
     base_box_rect_t opp_rect;
     find_base_rects(snap, count, team_is_red, min_score_permille, &own_rect, &opp_rect);
 
-    /* 预投影本帧全部有效物块（跳过合并框剔除，确保合并簇与任意蓝块均参与隔离和走廊拦截）。 */
+    /* 预投影本帧全部有效物块及其底边左右角（跳过合并框剔除，确保合并簇边缘与任意蓝块均参与隔离和走廊拦截）。 */
     bool obj_ok[VISION_MAX_TARGETS];
     float obj_x[VISION_MAX_TARGETS];
     float obj_y[VISION_MAX_TARGETS];
+    float obj_lx[VISION_MAX_TARGETS];
+    float obj_ly[VISION_MAX_TARGETS];
+    float obj_rx[VISION_MAX_TARGETS];
+    float obj_ry[VISION_MAX_TARGETS];
     for (uint8_t i = 0U; i < count; i++)
     {
         obj_ok[i] = false;
-        obj_x[i] = 0.0f;
-        obj_y[i] = 0.0f;
+        obj_x[i] = obj_y[i] = obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
         const vision_target_t *t = &snap->detection.targets[i];
         if (!is_object_class(t->class_id) || t->score_permille < min_score_permille ||
             t->w == 0U || t->h == 0U)
@@ -178,6 +242,8 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
             obj_ok[i] = true;
             obj_x[i] = pt.x_mm;
             obj_y[i] = pt.y_mm;
+            project_bottom_span(snap, servo, t, &pt, &obj_lx[i], &obj_ly[i], &obj_rx[i],
+                                &obj_ry[i]);
         }
     }
 
@@ -225,14 +291,17 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
                 continue;
             }
             const vision_target_t *other = &snap->detection.targets[j];
-            const float dx = obj_x[j] - cand_pt.x_mm;
-            const float dy = obj_y[j] - cand_pt.y_mm;
-            const float d2 = dx * dx + dy * dy;
+            const float d2 = point_to_segment_dist_sq(cand_pt.x_mm, cand_pt.y_mm, obj_lx[j],
+                                                      obj_ly[j], obj_rx[j], obj_ry[j]);
 
             if (other->class_id == VISION_CLASS_BLUE_CUBE)
             {
                 if (d2 < blue_r2 ||
                     point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_x[j], obj_y[j],
+                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM) ||
+                    point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_lx[j], obj_ly[j],
+                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM) ||
+                    point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_rx[j], obj_ry[j],
                                                MISSION_FIRST_BLUE_CORRIDOR_Y_MM))
                 {
                     blue_blocked = true;
@@ -320,13 +389,23 @@ bool mission_select_has_forward_cluster(const vision_snapshot_t *snap, const ser
             continue;
         }
         vision_geo_point_t pt;
-        if (project_bottom_raw(snap, servo, t, &pt) &&
-            pt.x_mm > 0.0f && pt.x_mm <= max_x_mm && fabsf(pt.y_mm) <= half_y_mm)
+        if (project_bottom_raw(snap, servo, t, &pt) && pt.x_mm > 0.0f && pt.x_mm <= max_x_mm)
         {
-            if (!found || pt.x_mm < min_x)
+            float lx = pt.x_mm, ly = pt.y_mm, rx = pt.x_mm, ry = pt.y_mm;
+            project_bottom_span(snap, servo, t, &pt, &lx, &ly, &rx, &ry);
+            float y_min = pt.y_mm;
+            float y_max = pt.y_mm;
+            if (ly < y_min) { y_min = ly; }
+            if (ly > y_max) { y_max = ly; }
+            if (ry < y_min) { y_min = ry; }
+            if (ry > y_max) { y_max = ry; }
+            if (y_min <= half_y_mm && y_max >= -half_y_mm)
             {
-                found = true;
-                min_x = pt.x_mm;
+                if (!found || pt.x_mm < min_x)
+                {
+                    found = true;
+                    min_x = pt.x_mm;
+                }
             }
         }
     }

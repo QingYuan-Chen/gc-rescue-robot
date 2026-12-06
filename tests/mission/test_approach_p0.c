@@ -761,6 +761,27 @@ static void test_overlap_blue_and_vision_timeout_brakes(void)
     assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_TARGET_LOST);
     assert(sim_brake_stop_count >= 1U);
     assert(sim_x_mm < 700.0);
+
+    /* 10c. P1-1 回归：首趟严格模式 approach_p0_start_first_trip() 面对视野内更近的伴蓝绿块 (650, +190)+(650, +250)
+     *      与远处孤立绿块 (820, 0)，锁点期必须跳过近处伴蓝绿块并锁定远处孤立绿块。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_first_trip(500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[3];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 650.0, 190.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 650.0, 250.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 820.0, 0.0, &tgts[n])) { n++; }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(fabsf(st.locked_x_mm - 820.0f) < 15.0f && fabsf(st.locked_y_mm) < 15.0f);
 }
 
 int main(void)

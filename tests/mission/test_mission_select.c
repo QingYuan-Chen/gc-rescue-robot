@@ -204,6 +204,19 @@ int main(void)
                                                    540.0f, 220.0f, &min_x));
     }
 
+    /* 8. P2-5 回归：宽合并簇（宽 180 mm，中心距候选绿块 150 mm > 100 mm，但边缘距绿块仅 60 mm < 100 mm）
+     *    必须通过线段边缘测距拦下该贴簇绿块。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 150.0f, 180.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_ISOLATION);
+    }
+
     assert(critical == 0U);
     puts("PASS: mission_select (first-trip isolated green, merged/iso/blue/corridor/base guards, cluster sentinel)");
     return 0;

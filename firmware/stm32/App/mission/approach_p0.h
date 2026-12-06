@@ -50,6 +50,9 @@ void approach_p0_init(void);
 /* 启动 P0 锁点高速直冲：强制屏蔽蓝块掩码，若云台不在 P0 则自动切换并等待稳定。 */
 bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms);
 
+/* 启动首趟严格模式 P0 直冲：锁点期强制复用 mission_select_first_trip_green() 隔离/禁区/蓝块过滤。 */
+bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms);
+
 /* 立即中止当前逼近任务，运动中触发双高主动电制动急停。 */
 void approach_p0_abort(void);
 

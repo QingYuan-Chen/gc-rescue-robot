@@ -525,6 +525,13 @@ static void test_standard_map_s1_red_full_opening_unlock(void)
         mission_deliver_status_t dst;
         mission_deliver_get_status(&dst);
         if (ost.state == OPENING_TO_CENTER) { saw_to_center = true; }
+        /* 全程闭爪校验：除 M3 抓取和 M4 基地释放外，开局搜索/观察/逼近阶段绝不张爪。 */
+        if (ost.state == OPENING_DEPART_BUMPS || ost.state == OPENING_TO_CENTER ||
+            ost.state == OPENING_OBS_CONFIRM || ost.state == OPENING_OBS_SCAN ||
+            ost.state == OPENING_SCAN_ALIGN || ost.state == OPENING_APPROACH)
+        {
+            assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
+        }
         if (dst.state == DELIVER_SEARCH_ANCHOR_TURN) { saw_anchor_turn = true; }
         if (dst.state == DELIVER_SQUARE_TURN) { saw_square = true; }
 
@@ -709,7 +716,13 @@ static void test_off_axis_scan_cli_and_estop(void)
     assert(saw_scan);
     assert(st.state == OPENING_IDLE && st.result == OPENING_RES_UNLOCKED && st.unlocked);
 
-    /* 3b. 运行中发 mission stop 立即急停中止。 */
+    /* 3b. 配置门限校验：bump_clear >= obs_dist - 50 必须被拒收，防跳过 TO_CENTER 哨兵。 */
+    mission_opening_config_t bad_cfg;
+    mission_opening_get_config(&bad_cfg);
+    bad_cfg.bump_clear_mm = bad_cfg.obs_dist_mm;
+    assert(!mission_opening_set_config(&bad_cfg));
+
+    /* 3c. 运行中发 mission stop 立即急停中止。 */
     reset_sim(-1350.0, 1350.0, -45.0 * SIM_DEG_TO_RAD, ROBOT_MODE_RED);
     char cmd_s1[] = "mission first s1";
     assert(mission_commands_execute(cmd_s1, sim_ms, resp, sizeof(resp)));

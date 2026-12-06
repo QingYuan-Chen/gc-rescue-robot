@@ -17,6 +17,7 @@ add_test(NAME motion_history_check COMMAND motion_history_check)
 add_executable(approach_p0_check
     test_approach_p0.c
     ${app_dir}/mission/approach_p0.c
+    ${app_dir}/mission/mission_select.c
     ${app_dir}/debug/approach_commands.c
     ${app_dir}/runtime/motion_history.c
     ${app_dir}/runtime/chassis.c
@@ -36,6 +37,7 @@ add_executable(capture_p1_check
     test_capture_p1.c
     ${app_dir}/mission/capture_p1.c
     ${app_dir}/mission/approach_p0.c
+    ${app_dir}/mission/mission_select.c
     ${app_dir}/mission/mission_deliver.c
     ${app_dir}/debug/capture_commands.c
     ${app_dir}/debug/deliver_commands.c
@@ -58,6 +60,7 @@ add_executable(mission_deliver_check
     ${app_dir}/mission/mission_deliver.c
     ${app_dir}/mission/capture_p1.c
     ${app_dir}/mission/approach_p0.c
+    ${app_dir}/mission/mission_select.c
     ${app_dir}/debug/deliver_commands.c
     ${app_dir}/debug/capture_commands.c
     ${app_dir}/runtime/motion_history.c

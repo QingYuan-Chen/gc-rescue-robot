@@ -251,9 +251,9 @@ static bool project_p1_raw_contact(const vision_target_t *tgt, uint16_t img_w, u
     return true;
 }
 
-/* 检查 P1 捕获扫掠区及外扩 35 mm 内是否存在任何蓝块（跳过合并框剔除防漏报）。 */
+/* 检查 P1 捕获扫掠区及外扩 35 mm 内是否存在任何蓝块（跳过合并框剔除防漏报；可选同步检查偏移目标 ref_y_mm 旁）。 */
 static bool has_p1_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
-                               float max_x_mm)
+                               float max_x_mm, float ref_y_mm)
 {
     if (snap == NULL || servo == NULL || !snap->fresh ||
         snap->link_state != VISION_LINK_OK_TARGETS)
@@ -292,7 +292,7 @@ static bool has_p1_blue_hazard(const vision_snapshot_t *snap, const servo_status
         }
         if (pt.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM &&
             pt.x_mm <= max_x_mm + MISSION_CAPTURE_BLUE_MARGIN_MM &&
-            fabsf(pt.y_mm) <= max_abs_y)
+            (fabsf(pt.y_mm) <= max_abs_y || fabsf(pt.y_mm - ref_y_mm) <= max_abs_y))
         {
             return true;
         }
@@ -344,8 +344,12 @@ static bool has_pre_scan_companion_hazard(const vision_snapshot_t *snap,
         {
             /* 若另一个橙块紧挨着主橙块会一起被扫入环内，也应拦掉防一次收两橙。 */
         }
+        float s_plan = target_x_mm - MISSION_CAPTURE_X_TARGET_MM;
+        if (s_plan < 0.0f) { s_plan = 0.0f; }
+        if (s_plan > MISSION_CAPTURE_DRIVE_MAX_MM) { s_plan = MISSION_CAPTURE_DRIVE_MAX_MM; }
+        const float sweep_max_x = s_plan + MISSION_CAPTURE_RING_X_MAX_MM + MISSION_CAPTURE_BLUE_MARGIN_MM;
         if (pt.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM &&
-            pt.x_mm <= target_x_mm + MISSION_CAPTURE_BLUE_MARGIN_MM &&
+            pt.x_mm <= sweep_max_x &&
             fabsf(pt.y_mm - target_y_mm) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM)
         {
             return true;
@@ -435,8 +439,8 @@ static void step_pre_scan(uint32_t now_ms)
     ctx.last_session_id = work_snap.session_id;
     ctx.last_seq = work_snap.seq;
 
-    /* P1 近距环前蓝块优先拦截：发现蓝块落入即刻停手。 */
-    if (has_p1_blue_hazard(&work_snap, &servo, MISSION_CAPTURE_X_TARGET_MM + 40.0f))
+    /* P1 近距环前蓝块优先拦截：覆盖完整闭环前沿（RING_X_MAX=185 + 35 mm），发现蓝块落入即刻停手。 */
+    if (has_p1_blue_hazard(&work_snap, &servo, MISSION_CAPTURE_RING_X_MAX_MM, 0.0f))
     {
         publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         return;
@@ -477,8 +481,11 @@ static void step_pre_scan(uint32_t now_ms)
     const float x_p1 = median3f(ctx.scan_x[0], ctx.scan_x[1], ctx.scan_x[2]);
     const float y_p1 = median3f(ctx.scan_y[0], ctx.scan_y[1], ctx.scan_y[2]);
 
-    /* 完整进爪通道蓝块与伴生安全检查。 */
-    if (has_p1_blue_hazard(&work_snap, &servo, x_p1))
+    /* 完整进爪通道（覆盖闭环前缘 s_plan + 185 + 35 mm 及偏心转向扫掠侧）蓝块与伴生安全检查。 */
+    float s_plan_check = x_p1 - MISSION_CAPTURE_X_TARGET_MM;
+    if (s_plan_check < 0.0f) { s_plan_check = 0.0f; }
+    if (s_plan_check > MISSION_CAPTURE_DRIVE_MAX_MM) { s_plan_check = MISSION_CAPTURE_DRIVE_MAX_MM; }
+    if (has_p1_blue_hazard(&work_snap, &servo, s_plan_check + MISSION_CAPTURE_RING_X_MAX_MM, y_p1))
     {
         publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         return;
@@ -640,7 +647,8 @@ static void step_final_drive(uint32_t now_ms)
     ctx.last_session_id = work_snap.session_id;
     ctx.last_seq = work_snap.seq;
 
-    if (has_p1_blue_hazard(&work_snap, &servo, rem + MISSION_CAPTURE_X_TARGET_MM))
+    /* 短距进爪途中覆盖完整闭环前缘 + 20 mm 管道延迟裕量的蓝块急停哨兵。 */
+    if (has_p1_blue_hazard(&work_snap, &servo, rem + MISSION_CAPTURE_RING_X_MAX_MM + 20.0f, 0.0f))
     {
         chassis_brake_stop();
         taskENTER_CRITICAL();
@@ -705,7 +713,8 @@ static void step_post_verify(uint32_t now_ms)
             .blue_count = ctx.vote_blue
         };
         taskEXIT_CRITICAL();
-        start_reject_sequence(CAPTURE_P1_RES_SCAN_TIMEOUT, false, now_ms);
+        /* 闭爪复检超时但夹爪刚刚闭合，无法排除已扫入未确认物块，必须松爪并倒车 180 mm 脱离。 */
+        start_reject_sequence(CAPTURE_P1_RES_SCAN_TIMEOUT, true, now_ms);
         return;
     }
 
@@ -929,6 +938,8 @@ static void step_reject_open(uint32_t now_ms)
 
     if (!ctx.reject_need_back)
     {
+        /* 确认空爪无需倒车：结束前及时闭爪，避免后续移动/转向时张爪夹卡散落物块。 */
+        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
         publish_finish(ctx.pending_result, now_ms);
         return;
     }
@@ -985,6 +996,8 @@ static void step_wait_reject_stop(uint32_t now_ms)
     {
         return;
     }
+    /* 已倒车 180 mm 脱离拒收物块并停稳：及时闭合夹爪，保持行进/扫描期全程闭爪。 */
+    (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
     publish_finish(ctx.pending_result, now_ms);
 }
 
@@ -1092,6 +1105,7 @@ void capture_p1_step(uint32_t now_ms)
                              state == CAPTURE_P1_REJECT_BACK);
         if (moving)
         {
+            chassis_brake_stop();
             taskENTER_CRITICAL();
             ctx.status.state = CAPTURE_P1_WAIT_STOP;
             ctx.status.state_enter_ms = now_ms;
