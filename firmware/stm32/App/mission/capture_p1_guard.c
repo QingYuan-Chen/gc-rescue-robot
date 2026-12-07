@@ -208,7 +208,9 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
     float s_plan = s_plan_mm;
     if (s_plan < 0.0f) { s_plan = 0.0f; }
     if (s_plan > MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f) { s_plan = MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f; }
-    const float sweep_max_x = s_plan + MISSION_CAPTURE_RING_X_MAX_MM + MISSION_CAPTURE_BLUE_MARGIN_MM;
+    const float sweep_max_x =
+        s_plan + MISSION_CAPTURE_RING_X_MAX_MM +
+        (first_trip ? MISSION_CAPTURE_BLUE_MARGIN_MM : 0.0f);
 
     /* 最多排除 1 个符合单块宽度且最接近主目标预期位置的同类框作为主目标自身。 */
     int16_t self_idx = -1;
@@ -335,8 +337,11 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
         {
             continue;
         }
+        const float ring_x_max = (tgt->class_id == VISION_CLASS_BLUE_CUBE)
+                                     ? MISSION_CAPTURE_BLUE_RING_X_MAX_MM
+                                     : MISSION_CAPTURE_RING_X_MAX_MM;
         if (pt.x_mm < MISSION_CAPTURE_RING_X_MIN_MM ||
-            pt.x_mm > MISSION_CAPTURE_RING_X_MAX_MM ||
+            pt.x_mm > ring_x_max ||
             fabsf(pt.y_mm) > MISSION_CAPTURE_RING_Y_MAX_MM)
         {
             continue;

@@ -646,8 +646,8 @@ static void test_reposition_on_empty_scan(void)
 {
     reset_sim(0.0, -900.0, -0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
     motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
-    /* 仅放远方绿块（初始背对，换位向中心推进 450 mm 后进入视野）。 */
-    add_world_obj(VISION_CLASS_GREEN_CUBE, 0.0, 260.0, 40.0f);
+    /* 仅放远方绿块（初始距 1450 mm > 1300 mm 上限，换位向中心推进 450 mm 后距 1000 mm 进入视野）。 */
+    add_world_obj(VISION_CLASS_GREEN_CUBE, 0.0, 550.0, 40.0f);
 
     assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
     bool saw_repos = false;
@@ -772,6 +772,45 @@ static void test_cli_and_guard(void)
     assert(!mission_match_is_active() && st.result == MATCH_RES_ABORTED);
 }
 
+/* 场景 6：解锁后投递复核失败（VERIFY_FAILED）立即安全换位背离基地并驶入场内，杜绝门口原地回扫。 */
+static void test_verify_failed_triggers_reposition(void)
+{
+    reset_sim(0.0, -550.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+
+    /* 在正前方放置 1 块橙块供正常抓起，同时在红方基地门口右半区紫坡前放 1 块固定“假残留”橙块
+     * （不随抓取移动，使投递+补推后仍持续命中 resid -> VERIFY_FAILED）。 */
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 120.0, 40.0f);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, -155.0, -1430.0, 40.0f);
+
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+
+    bool entered_deliver = false;
+    bool saw_repos_after_deliver = false;
+    mission_match_status_t st;
+    for (unsigned step = 0U; step < 5000U && mission_match_is_active(); step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_DELIVER)
+        {
+            entered_deliver = true;
+        }
+        if (entered_deliver && st.state == MATCH_REPOSITION)
+        {
+            saw_repos_after_deliver = true;
+        }
+        if (saw_repos_after_deliver && st.state != MATCH_REPOSITION)
+        {
+            break;
+        }
+    }
+    mission_match_get_status(&st);
+    assert(entered_deliver);
+    assert(saw_repos_after_deliver && st.reposition_count >= 1U);
+    assert(sim_y_mm > -850.0);
+}
+
 int main(void)
 {
     test_full_multi_trip_match();
@@ -779,7 +818,8 @@ int main(void)
     test_stall_unstick_recovery();
     test_endgame_time_up_finish();
     test_cli_and_guard();
+    test_verify_failed_triggers_reposition();
     assert(critical == 0U);
-    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI)");
+    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos)");
     return 0;
 }

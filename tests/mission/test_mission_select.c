@@ -290,7 +290,26 @@ int main(void)
         assert(ures.kind == MISSION_PICK_GREEN_SINGLE && ures.rejected_time == 1U);
     }
 
+    /* 12. 解锁态本方基地框外扩（底边向下 +12%）：门口紫坡前沿残留橙块应被剔除，避免回扫死循环。 */
+    {
+        vision_target_t tgts[2];
+        /* 基地框底边在 v=200（h=100 -> 底边外扩 +12 px 到 212），门口残留橙块底边在 v=206 应判入基地禁区。 */
+        tgts[0] = (vision_target_t){
+            .class_id = VISION_CLASS_RED_BASE, .score_permille = 920U,
+            .cx = 320U, .cy = 150U, .w = 320U, .h = 100U};
+        tgts[1] = (vision_target_t){
+            .class_id = VISION_CLASS_ORANGE_CUBE, .score_permille = 900U,
+            .cx = 360U, .cy = 191U, .w = 36U, .h = 30U}; /* bot = 206 ∈ [100, 212] */
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        mission_select_unlocked_opts_t uopts = {.class_mask = VISION_MASK_SAFE_OBJECTS};
+        mission_select_unlocked_result_t ures;
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                               &uopts, &ures));
+        assert(ures.rejected_base_zone == 1U);
+    }
+
     assert(critical == 0U);
-    puts("PASS: mission_select (first-trip + M6 unlocked utility/pair/retry-weight/endgame)");
+    puts("PASS: mission_select (first-trip + M6 unlocked utility/pair/retry-weight/endgame/own-base-pad)");
     return 0;
 }

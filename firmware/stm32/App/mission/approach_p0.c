@@ -321,13 +321,19 @@ static void step_locking(uint32_t now_ms)
     ctx.status.locked_class_id = cand_class_id;
     ctx.status.lock_samples = (uint8_t)(idx + 1U);
 
-    if (ctx.status.lock_samples < MISSION_APPROACH_LOCK_FRAMES)
+    const uint8_t req_frames = ctx.unlocked_mode ? MISSION_APPROACH_LOCK_FRAMES_UNLOCKED
+                                                 : MISSION_APPROACH_LOCK_FRAMES;
+    if (ctx.status.lock_samples < req_frames)
     {
         return;
     }
 
-    const float x0 = mission_median3f(ctx.lock_x[0], ctx.lock_x[1], ctx.lock_x[2]);
-    const float y0 = mission_median3f(ctx.lock_y[0], ctx.lock_y[1], ctx.lock_y[2]);
+    const float x0 = (req_frames == 2U)
+                         ? (0.5f * (ctx.lock_x[0] + ctx.lock_x[1]))
+                         : mission_median3f(ctx.lock_x[0], ctx.lock_x[1], ctx.lock_x[2]);
+    const float y0 = (req_frames == 2U)
+                         ? (0.5f * (ctx.lock_y[0] + ctx.lock_y[1]))
+                         : mission_median3f(ctx.lock_y[0], ctx.lock_y[1], ctx.lock_y[2]);
     const float r0 = hypotf(x0, y0);
     const float turn_rad = atan2f(y0, x0);
     const float turn_deg = turn_rad * MISSION_RAD_TO_DEG;

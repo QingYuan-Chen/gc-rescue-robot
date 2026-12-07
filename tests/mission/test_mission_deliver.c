@@ -721,7 +721,7 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(st.repush_count == 1U && release_count == 2U);
     assert(st.first_trip_unlocked);
-    assert(x_repush_release < x_first_release - 30.0);
+    assert(x_repush_release < x_first_release - (double)(MISSION_DELIVER_REPUSH_EXTRA_OFFSET_MM - 5.0f));
     assert(st.push_metrics.cmd_v_mm_s <= MISSION_DELIVER_REPUSH_MAX_V_MM_S + 0.5f);
 
     /* 3b. 首趟倒车复核门口无残留但物资区未见绿块 -> 报 VERIFY_FAILED 且绝不解锁。 */

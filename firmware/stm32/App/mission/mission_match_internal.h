@@ -59,6 +59,7 @@ typedef struct
     bool align_has_abs_yaw;
     float align_target_yaw_rad;
     bool align_turn_started;
+    bool align_then_scan;
 
     /* 当前趟选块与载荷状态 */
     uint8_t target_class_id;
@@ -82,6 +83,7 @@ typedef struct
     match_sub_phase_t unstick_phase;
     bool unstick_holding_load;
     uint8_t consec_unsticks;
+    uint8_t consec_mixed_rejects;
     int8_t unstick_turn_sign;
 } mission_match_ctx_t;
 
@@ -111,6 +113,7 @@ void match_start_deliver_pending(uint32_t now_ms);
 /* 扫描、换位与堵转脱困（定义于 mission_match_scan.c） */
 void match_enter_obs_confirm(bool after_align, uint32_t now_ms);
 void match_enter_scan_field(uint32_t now_ms);
+void match_enter_avoid_turn(float turn_deg, uint32_t now_ms);
 void match_enter_reposition(uint32_t now_ms);
 void match_enter_unstick(bool holding_load, uint32_t now_ms);
 void match_step_obs_confirm(uint32_t now_ms);

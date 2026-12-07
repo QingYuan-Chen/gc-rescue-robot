@@ -9,22 +9,38 @@
 #define MATCH_VW_CMD_MS 500U
 #define MATCH_VW_REFRESH_MS 100U
 #define MATCH_CLOSE_TIMEOUT_MS 1000U
-#define MATCH_MAX_SCAN_CYCLES 4U
+#define MATCH_MAX_SCAN_CYCLES 2U
 #define MATCH_REPOS_DRIVE_TIMEOUT_MS 3500U
 #define MATCH_UNSTICK_DRIVE_TIMEOUT_MS 2000U
 
 static void enter_scan_align(float bearing_deg, bool has_abs_yaw, float target_yaw_rad,
-                             uint32_t now_ms)
+                             bool then_scan, uint32_t now_ms)
 {
     match_ctx.align_bearing_deg = bearing_deg;
     match_ctx.align_has_abs_yaw = has_abs_yaw;
     match_ctx.align_target_yaw_rad = target_yaw_rad;
     match_ctx.align_turn_started = false;
+    match_ctx.align_then_scan = then_scan;
     match_ctx.wheel_wait.waiting = false;
     taskENTER_CRITICAL();
     match_ctx.status.state = MATCH_SCAN_ALIGN;
     match_ctx.status.state_enter_ms = now_ms;
     taskEXIT_CRITICAL();
+}
+
+void match_enter_avoid_turn(float turn_deg, uint32_t now_ms)
+{
+    servo_status_t servo;
+    servo_get_status(&servo);
+    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
+    {
+        (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
+    }
+    if (servo.gripper_state != SERVO_GRIPPER_CLOSED)
+    {
+        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
+    }
+    enter_scan_align(turn_deg, false, 0.0f, true, now_ms);
 }
 
 void match_enter_obs_confirm(bool after_align, uint32_t now_ms)
@@ -98,6 +114,7 @@ void match_enter_reposition(uint32_t now_ms)
     match_ctx.repos_rel_turn_deg = 75.0f;
     match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_TURN;
     match_ctx.scan_align_cycles = 0U;
+    match_ctx.consec_mixed_rejects = 0U;
     match_ctx.wheel_wait.waiting = false;
 
     taskENTER_CRITICAL();
@@ -168,7 +185,7 @@ void match_step_obs_confirm(uint32_t now_ms)
                     has_abs ? (match_work.heading.yaw_rad +
                                match_work.sel.geo.bearing_deg * MISSION_DEG_TO_RAD)
                             : 0.0f;
-                enter_scan_align(match_work.sel.geo.bearing_deg, has_abs, abs_yaw, now_ms);
+                enter_scan_align(match_work.sel.geo.bearing_deg, has_abs, abs_yaw, false, now_ms);
             }
             else
             {
@@ -288,7 +305,7 @@ void match_step_scan_field(uint32_t now_ms)
                 has_abs ? (match_work.heading.yaw_rad + bearing_now * MISSION_DEG_TO_RAD) : 0.0f;
             match_ctx.scan_align_cycles++;
             chassis_brake_stop();
-            enter_scan_align(bearing_now, has_abs, abs_yaw, now_ms);
+            enter_scan_align(bearing_now, has_abs, abs_yaw, false, now_ms);
         }
     }
     else
@@ -318,7 +335,14 @@ void match_step_scan_align(uint32_t now_ms)
         }
         if (fabsf(turn_deg) <= MISSION_MATCH_ALIGN_DEADBAND_DEG)
         {
-            match_enter_obs_confirm(true, now_ms);
+            if (match_ctx.align_then_scan)
+            {
+                match_enter_scan_field(now_ms);
+            }
+            else
+            {
+                match_enter_obs_confirm(true, now_ms);
+            }
             return;
         }
         if (!chassis_start_turn(turn_deg))
@@ -349,7 +373,14 @@ void match_step_scan_align(uint32_t now_ms)
     {
         return;
     }
-    match_enter_obs_confirm(true, now_ms);
+    if (match_ctx.align_then_scan)
+    {
+        match_enter_scan_field(now_ms);
+    }
+    else
+    {
+        match_enter_obs_confirm(true, now_ms);
+    }
 }
 
 void match_step_reposition(uint32_t now_ms)

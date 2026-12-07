@@ -44,8 +44,67 @@ typedef struct
     uint8_t vote_black;
     uint8_t vote_orange;
     uint8_t vote_blue;
+    uint8_t verify_green[MISSION_CAPTURE_VERIFY_FRAMES];
+    uint8_t verify_black[MISSION_CAPTURE_VERIFY_FRAMES];
+    uint8_t verify_orange[MISSION_CAPTURE_VERIFY_FRAMES];
     uint8_t blue_hit_frames;
 } capture_p1_ctx_t;
+
+static uint8_t median3_u8(uint8_t a, uint8_t b, uint8_t c)
+{
+    if (a > b) { const uint8_t t = a; a = b; b = t; }
+    if (b > c) { const uint8_t t = b; b = c; c = t; }
+    if (a > b) { const uint8_t t = a; a = b; b = t; }
+    return b;
+}
+
+/* 解锁态 P1 预检：优先锚定距离参考点 (ref_x, ref_y) 最近的合法目标，避免视野边缘他块抢占清零样本。 */
+static bool select_unlocked_pre_target(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                       uint8_t class_mask, float ref_x_mm, float ref_y_mm,
+                                       uint8_t *cls_out, float *x_out, float *y_out)
+{
+    const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
+                              ? snap->detection.target_count
+                              : VISION_MAX_TARGETS;
+    bool found = false;
+    float best_d2 = 1.0e9f;
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (t->class_id > VISION_CLASS_BLACK_PYRAMID ||
+            t->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE ||
+            t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        const uint8_t bit = (uint8_t)(1U << t->class_id);
+        if ((class_mask & bit) == 0U)
+        {
+            continue;
+        }
+        vision_geo_point_t pt;
+        const vision_geo_status_t st = vision_geo_project_target(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &pt);
+        if (!vision_geo_is_valid(st) || pt.x_mm < MISSION_CAPTURE_X_MIN_MM ||
+            pt.x_mm > MISSION_CAPTURE_X_MAX_MM)
+        {
+            continue;
+        }
+        const float dx = pt.x_mm - ref_x_mm;
+        const float dy = pt.y_mm - ref_y_mm;
+        const float d2 = dx * dx + dy * dy;
+        if (!found || d2 < best_d2)
+        {
+            found = true;
+            best_d2 = d2;
+            *cls_out = t->class_id;
+            *x_out = pt.x_mm;
+            *y_out = pt.y_mm;
+        }
+    }
+    return found;
+}
 
 static capture_p1_ctx_t ctx;
 
@@ -167,53 +226,81 @@ static void step_pre_scan(uint32_t now_ms)
         return;
     }
 
-    /* P1 近距环前蓝块优先拦截：覆盖完整闭环前沿（RING_X_MAX=185 + 35 mm），发现蓝块落入即刻停手。 */
-    if (capture_p1_has_blue_hazard(&work_snap, &servo, MISSION_CAPTURE_RING_X_MAX_MM, 0.0f))
+    /* P1 近距环前蓝块优先拦截：覆盖蓝块闭环前沿（BLUE_RING_X_MAX=170 + 20 mm），发现蓝块落入即刻停手。 */
+    if (capture_p1_has_blue_hazard(&work_snap, &servo, MISSION_CAPTURE_BLUE_RING_X_MAX_MM, 0.0f))
     {
         publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         return;
     }
 
-    vision_geo_select_primary(&work_snap, &servo, now_ms, ctx.status.class_mask,
-                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_primary);
-    if (!work_primary.has_target ||
-        work_primary.geo.x_mm < MISSION_CAPTURE_X_MIN_MM ||
-        work_primary.geo.x_mm > MISSION_CAPTURE_X_MAX_MM)
+    uint8_t cand_cls = 0U;
+    float cand_x = 0.0f;
+    float cand_y = 0.0f;
+    if (ctx.status.first_trip)
     {
-        return;
+        vision_geo_select_primary(&work_snap, &servo, now_ms, ctx.status.class_mask,
+                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &work_primary);
+        if (!work_primary.has_target ||
+            work_primary.geo.x_mm < MISSION_CAPTURE_X_MIN_MM ||
+            work_primary.geo.x_mm > MISSION_CAPTURE_X_MAX_MM)
+        {
+            return;
+        }
+        cand_cls = work_primary.target.class_id;
+        cand_x = work_primary.geo.x_mm;
+        cand_y = work_primary.geo.y_mm;
+    }
+    else
+    {
+        const float ref_x = (ctx.status.scan_samples > 0U)
+                                ? ctx.scan_x[ctx.status.scan_samples - 1U]
+                                : MISSION_CAPTURE_X_TARGET_MM;
+        const float ref_y = (ctx.status.scan_samples > 0U)
+                                ? ctx.scan_y[ctx.status.scan_samples - 1U]
+                                : 0.0f;
+        if (!select_unlocked_pre_target(&work_snap, &servo, ctx.status.class_mask,
+                                        ref_x, ref_y, &cand_cls, &cand_x, &cand_y))
+        {
+            return;
+        }
     }
 
     if (ctx.status.scan_samples > 0U)
     {
         const uint8_t prev = (uint8_t)(ctx.status.scan_samples - 1U);
-        const float jump = hypotf(work_primary.geo.x_mm - ctx.scan_x[prev],
-                                  work_primary.geo.y_mm - ctx.scan_y[prev]);
-        if (work_primary.target.class_id != ctx.status.locked_class_id ||
-            jump > CAPTURE_PRE_JUMP_MAX_MM)
+        const float jump = hypotf(cand_x - ctx.scan_x[prev], cand_y - ctx.scan_y[prev]);
+        if (cand_cls != ctx.status.locked_class_id || jump > CAPTURE_PRE_JUMP_MAX_MM)
         {
             ctx.status.scan_samples = 0U;
         }
     }
 
     const uint8_t idx = ctx.status.scan_samples;
-    ctx.scan_x[idx] = work_primary.geo.x_mm;
-    ctx.scan_y[idx] = work_primary.geo.y_mm;
-    ctx.status.locked_class_id = work_primary.target.class_id;
+    ctx.scan_x[idx] = cand_x;
+    ctx.scan_y[idx] = cand_y;
+    ctx.status.locked_class_id = cand_cls;
     ctx.status.scan_samples = (uint8_t)(idx + 1U);
 
-    if (ctx.status.scan_samples < MISSION_CAPTURE_PRE_FRAMES)
+    const uint8_t req_pre_frames = ctx.status.first_trip ? MISSION_CAPTURE_PRE_FRAMES
+                                                         : MISSION_CAPTURE_PRE_FRAMES_UNLOCKED;
+    if (ctx.status.scan_samples < req_pre_frames)
     {
         return;
     }
 
-    const float x_p1 = mission_median3f(ctx.scan_x[0], ctx.scan_x[1], ctx.scan_x[2]);
-    const float y_p1 = mission_median3f(ctx.scan_y[0], ctx.scan_y[1], ctx.scan_y[2]);
+    const float x_p1 = (req_pre_frames == 2U)
+                           ? (0.5f * (ctx.scan_x[0] + ctx.scan_x[1]))
+                           : mission_median3f(ctx.scan_x[0], ctx.scan_x[1], ctx.scan_x[2]);
+    const float y_p1 = (req_pre_frames == 2U)
+                           ? (0.5f * (ctx.scan_y[0] + ctx.scan_y[1]))
+                           : mission_median3f(ctx.scan_y[0], ctx.scan_y[1], ctx.scan_y[2]);
 
-    /* 完整进爪通道（覆盖闭环前缘 s_plan + 185 + 35 mm 及偏心转向扫掠侧）蓝块与伴生安全检查。 */
+    /* 完整进爪通道（覆盖蓝块闭环前缘 s_plan + 170 + 20 mm 及伴生扫掠区）安全检查。 */
     float s_plan_check = x_p1 - MISSION_CAPTURE_X_TARGET_MM;
     if (s_plan_check < 0.0f) { s_plan_check = 0.0f; }
     if (s_plan_check > MISSION_CAPTURE_DRIVE_MAX_MM) { s_plan_check = MISSION_CAPTURE_DRIVE_MAX_MM; }
-    if (capture_p1_has_blue_hazard(&work_snap, &servo, s_plan_check + MISSION_CAPTURE_RING_X_MAX_MM, y_p1))
+    if (capture_p1_has_blue_hazard(&work_snap, &servo,
+                                   s_plan_check + MISSION_CAPTURE_BLUE_RING_X_MAX_MM, y_p1))
     {
         publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         return;
@@ -397,8 +484,9 @@ static void step_final_drive(uint32_t now_ms)
         return;
     }
 
-    /* 短距进爪途中覆盖完整闭环前缘 + 20 mm 管道延迟裕量的蓝块急停哨兵。 */
-    if (capture_p1_has_blue_hazard(&work_snap, &servo, rem + MISSION_CAPTURE_RING_X_MAX_MM + 20.0f, 0.0f))
+    /* 短距进爪途中覆盖蓝块闭环前缘 + 20 mm 管道延迟裕量的蓝块急停哨兵。 */
+    if (capture_p1_has_blue_hazard(&work_snap, &servo,
+                                   rem + MISSION_CAPTURE_BLUE_RING_X_MAX_MM + 20.0f, 0.0f))
     {
         chassis_brake_stop();
         taskENTER_CRITICAL();
@@ -485,6 +573,9 @@ static void step_closing(uint32_t now_ms)
     ctx.vote_black = 0U;
     ctx.vote_orange = 0U;
     ctx.vote_blue = 0U;
+    memset(ctx.verify_green, 0, sizeof(ctx.verify_green));
+    memset(ctx.verify_black, 0, sizeof(ctx.verify_black));
+    memset(ctx.verify_orange, 0, sizeof(ctx.verify_orange));
     ctx.blue_hit_frames = 0U;
     taskEXIT_CRITICAL();
 }
@@ -531,6 +622,10 @@ static void step_post_verify(uint32_t now_ms)
     capture_p1_ring_counts_t frame_counts;
     capture_p1_count_ring_frame(&work_snap, &servo, &frame_counts);
 
+    const uint8_t sidx = ctx.status.verify_samples;
+    ctx.verify_green[sidx] = frame_counts.green;
+    ctx.verify_black[sidx] = frame_counts.black;
+    ctx.verify_orange[sidx] = frame_counts.orange;
     if (frame_counts.green > ctx.vote_green) { ctx.vote_green = frame_counts.green; }
     if (frame_counts.black > ctx.vote_black) { ctx.vote_black = frame_counts.black; }
     if (frame_counts.orange > ctx.vote_orange) { ctx.vote_orange = frame_counts.orange; }
@@ -546,9 +641,16 @@ static void step_post_verify(uint32_t now_ms)
         return;
     }
 
-    const uint8_t g = ctx.vote_green;
-    const uint8_t k = ctx.vote_black;
-    const uint8_t o = ctx.vote_orange;
+    /* 首趟保持 3 帧最大值严控防漏检多块；解锁后绿/黑/橙改用 3 帧中位数消除单帧反光与抖裂误松爪。 */
+    const uint8_t g = ctx.status.first_trip
+                          ? ctx.vote_green
+                          : median3_u8(ctx.verify_green[0], ctx.verify_green[1], ctx.verify_green[2]);
+    const uint8_t k = ctx.status.first_trip
+                          ? ctx.vote_black
+                          : median3_u8(ctx.verify_black[0], ctx.verify_black[1], ctx.verify_black[2]);
+    const uint8_t o = ctx.status.first_trip
+                          ? ctx.vote_orange
+                          : median3_u8(ctx.verify_orange[0], ctx.verify_orange[1], ctx.verify_orange[2]);
     const uint8_t b = ctx.vote_blue;
     const uint8_t total = (uint8_t)(g + k + o);
 

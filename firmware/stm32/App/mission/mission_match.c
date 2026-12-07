@@ -281,6 +281,7 @@ static void step_opening(uint32_t now_ms)
         memset(match_ctx.status.class_fail_count, 0, sizeof(match_ctx.status.class_fail_count));
         taskEXIT_CRITICAL();
         match_ctx.consec_unsticks = 0U;
+        match_ctx.consec_mixed_rejects = 0U;
         match_ctx.deliver_retries = 0U;
         match_ctx.repos_cycle = 0U;
         match_enter_obs_confirm(false, now_ms);
@@ -377,6 +378,21 @@ static void step_capture(uint32_t now_ms)
         /* 预检或进爪途中遇蓝块等未走完拒收倒车时，必须保持开爪倒车脱离后再闭爪进扫描。 */
         enter_retry_back(false, true, now_ms);
     }
+    else if (cp.result == CAPTURE_P1_RES_MIXED_REJECTED)
+    {
+        /* 真混抓松爪倒车脱离后主动偏转 45° 避开正前方同一坨块；连续 2 次混抓拒收则直接换位。 */
+        match_ctx.consec_mixed_rejects++;
+        if (match_ctx.consec_mixed_rejects >= 2U)
+        {
+            match_enter_reposition(now_ms);
+        }
+        else
+        {
+            const float avoid_deg = 45.0f * (float)match_ctx.unstick_turn_sign;
+            match_ctx.unstick_turn_sign = (int8_t)(-match_ctx.unstick_turn_sign);
+            match_enter_avoid_turn(avoid_deg, now_ms);
+        }
+    }
     else
     {
         match_enter_scan_field(now_ms);
@@ -415,6 +431,7 @@ static void step_deliver(uint32_t now_ms)
         taskEXIT_CRITICAL();
 
         match_ctx.consec_unsticks = 0U;
+        match_ctx.consec_mixed_rejects = 0U;
         match_ctx.deliver_retries = 0U;
         match_ctx.repos_cycle = 0U;
         match_enter_obs_confirm(false, now_ms);
@@ -441,6 +458,11 @@ static void step_deliver(uint32_t now_ms)
     if (!match_ctx.status.unlocked)
     {
         match_restart_opening_preserve_anchor(now_ms);
+    }
+    else if (dl.result == DELIVER_RES_VERIFY_FAILED)
+    {
+        /* 解锁后投递复核失败时小车正面向基地，直接安全换位背离基地并驶入场内，杜绝原地回扫门口残留块。 */
+        match_enter_reposition(now_ms);
     }
     else
     {

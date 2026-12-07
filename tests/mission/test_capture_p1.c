@@ -1156,6 +1156,88 @@ static void test_final_drive_fault_stale_companion_and_stop_timeout(void)
     assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
 }
 
+/* ======================== 10. 解锁态：单帧抖裂中位数免误松爪、160/170 环边界与 P1 边角抗干扰 ======================== */
+static void test_unlocked_median_ring_bounds_and_prescan_stability(void)
+{
+    /* 10a. 解锁态橙块闭爪复检：第 1 帧出现反光抖裂 o=2（加一杂绿 g=1），第 2/3 帧正常 o=1，
+     *      中位数应判为单橙 CASUALTY 并放行，绝不误松爪；同时验证爪外 165 mm 处他块不计入 160 mm 环内。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_ORANGE_ONLY, false, sim_ms));
+
+    unsigned post_idx = 0U;
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[3];
+            uint8_t n = 0U;
+            if (cur.state == CAPTURE_P1_POST_VERIFY)
+            {
+                /* 环内目标橙块位于 110 mm，另放一绿块在 165 mm（> 160 mm 普通环上界）应被忽略。 */
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                  110.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                  165.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                if (post_idx == 0U)
+                {
+                    /* 单帧反光抖裂成第二橙块（环内 135 mm），中位数应滤除。 */
+                    if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                      135.0f, 15.0f, 40.0f, &tgts[n])) { n++; }
+                }
+                post_idx++;
+            }
+            else
+            {
+                /* PRE_SCAN 阶段在视野边角放另一橙块，验证最近参考点锚定不跳变且 2 帧即锁。 */
+                if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                   210.0, 5.0, 40.0f, &tgts[n])) { n++; }
+                if ((step % 8U) == 0U &&
+                    make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                   265.0, 95.0, 40.0f, &tgts[n])) { n++; }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_status_t st;
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.type == CAPTURE_LOAD_CASUALTY && st.load.orange_count == 1U);
+    assert(st.load.green_count == 0U);
+
+    /* 10b. 蓝块闭爪复检边界（170 mm）：165 mm 处蓝块落入蓝块环窗口（<= 170 mm），连见 2 帧须拒收。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 600U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (cur.state == CAPTURE_P1_POST_VERIFY)
+            {
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                  110.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                  165.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+            }
+            else
+            {
+                if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                   200.0, 0.0, 40.0f, &tgts[n])) { n++; }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_REJECTED);
+}
+
 int main(void)
 {
     test_first_trip_green_ok();
@@ -1167,7 +1249,8 @@ int main(void)
     test_m2_m3_chained_capture_auto();
     test_post_verify_delay_filter_debounce_and_diag();
     test_final_drive_fault_stale_companion_and_stop_timeout();
+    test_unlocked_median_ring_bounds_and_prescan_stability();
     assert(critical == 0U);
-    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce, fault/stale/companion)");
+    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce, fault/stale/companion, unlocked-median-160/170)");
     return 0;
 }

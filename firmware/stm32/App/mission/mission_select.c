@@ -63,11 +63,18 @@ static void find_base_rects(const vision_snapshot_t *snap, uint8_t count, bool t
 
     if (own_best != NULL)
     {
+        /* 本方安全区左右 +8%、底边向下 +12% 外扩，覆盖基地前缘紫坡带防回扫误抓门口残留块。 */
+        const int32_t pad_w =
+            ((int32_t)own_best->w * (int32_t)MISSION_OPENING_OWN_BASE_EXP_X_PCT + 50) / 100;
+        const int32_t pad_bot =
+            ((int32_t)own_best->h * (int32_t)MISSION_OPENING_OWN_BASE_EXP_BOT_PCT + 50) / 100;
+        const int32_t l = (int32_t)own_best->cx - (int32_t)(own_best->w / 2U);
+        const int32_t t = (int32_t)own_best->cy - (int32_t)(own_best->h / 2U);
         own_rect->valid = true;
-        own_rect->l = (int32_t)own_best->cx - (int32_t)(own_best->w / 2U);
-        own_rect->r = own_rect->l + (int32_t)own_best->w;
-        own_rect->t = (int32_t)own_best->cy - (int32_t)(own_best->h / 2U);
-        own_rect->b = own_rect->t + (int32_t)own_best->h;
+        own_rect->l = l - pad_w;
+        own_rect->r = l + (int32_t)own_best->w + pad_w;
+        own_rect->t = t;
+        own_rect->b = t + (int32_t)own_best->h + pad_bot;
     }
 
     if (opp_best != NULL)
@@ -87,8 +94,9 @@ static void find_base_rects(const vision_snapshot_t *snap, uint8_t count, bool t
     }
 }
 
-/* 判断点 (bx, by) 是否落在原点 (0,0) 至目标 (tx, ty) 的前向接近走廊内（半宽 half_w_mm）。 */
-static bool point_in_approach_corridor(float tx, float ty, float bx, float by, float half_w_mm)
+/* 判断点 (bx, by) 是否落在原点 (0,0) 至目标 (tx, ty) 的前向接近走廊内（半宽 half_w_mm，目标背后延展 extra_behind_mm）。 */
+static bool point_in_approach_corridor(float tx, float ty, float bx, float by, float half_w_mm,
+                                       float extra_behind_mm)
 {
     const float len_sq = tx * tx + ty * ty;
     if (len_sq < 1.0f)
@@ -99,7 +107,7 @@ static bool point_in_approach_corridor(float tx, float ty, float bx, float by, f
     const float ux = tx / len;
     const float uy = ty / len;
     const float along = bx * ux + by * uy;
-    if (along < 0.0f || along > len + 60.0f)
+    if (along < 0.0f || along > len + extra_behind_mm)
     {
         return false;
     }
@@ -298,11 +306,11 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
             {
                 if (d2 < blue_r2 ||
                     point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_x[j], obj_y[j],
-                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM) ||
+                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM, 60.0f) ||
                     point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_lx[j], obj_ly[j],
-                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM) ||
+                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM, 60.0f) ||
                     point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_rx[j], obj_ry[j],
-                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM))
+                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM, 60.0f))
                 {
                     blue_blocked = true;
                     break;
@@ -589,11 +597,14 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
             {
                 if (d2 < blue_r2 ||
                     point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_x[j], obj_y[j],
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
                     point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
                     point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_rx[j], obj_ry[j],
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM))
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
+                                               MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM))
                 {
                     blue_blocked = true;
                     break;
@@ -707,11 +718,14 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
                 }
                 if (cls_k == VISION_CLASS_BLUE_CUBE &&
                     (point_in_approach_corridor(mx, my, obj_x[k], obj_y[k],
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
                      point_in_approach_corridor(mx, my, obj_lx[k], obj_ly[k],
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM) ||
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
                      point_in_approach_corridor(mx, my, obj_rx[k], obj_ry[k],
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM)))
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
+                                                MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM)))
                 {
                     hazard = true;
                     break;
