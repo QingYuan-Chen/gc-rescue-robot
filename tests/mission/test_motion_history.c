@@ -186,6 +186,12 @@ static void test_straight_rotation_compound_and_wrap(void)
     assert(motion_history_compensate_point(5200U, 5300U, x_cap, y_cap, &x_now, &y_now));
     assert(fabsf(x_now - exp_xn) < 0.5f);
     assert(fabsf(y_now - exp_yn) < 0.5f);
+
+    float px = 0.0f, py = 0.0f, pyaw = 0.0f;
+    assert(motion_history_get_local_pose(&px, &py, &pyaw));
+    assert(fabsf(px - (float)true_x) < 1.5f);
+    assert(fabsf(py - (float)true_y) < 1.5f);
+    assert(fabsf(pyaw - (float)true_yaw) < 0.01f);
 }
 
 static void test_cruise_steady_and_base_anchor(void)

@@ -428,6 +428,17 @@ bool motion_history_was_steady_at(uint32_t capture_ms)
     return ok && sample.steady;
 }
 
+bool motion_history_get_local_pose(float *out_x_mm, float *out_y_mm, float *out_yaw_rad)
+{
+    taskENTER_CRITICAL();
+    const bool ok = (sample_count > 0U);
+    if (out_x_mm != NULL) { *out_x_mm = (float)local_x_mm; }
+    if (out_y_mm != NULL) { *out_y_mm = (float)local_y_mm; }
+    if (out_yaw_rad != NULL) { *out_yaw_rad = (float)local_yaw_rad; }
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
 void motion_history_set_base_yaw_anchor(float yaw_rad, uint32_t now_ms)
 {
     if (!isfinite(yaw_rad))

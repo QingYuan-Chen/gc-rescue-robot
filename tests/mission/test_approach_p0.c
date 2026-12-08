@@ -810,6 +810,89 @@ static void test_overlap_blue_and_vision_timeout_brakes(void)
     assert(sim_brake_stop_count >= 1U && sim_x_mm < 700.0);
 }
 
+/* ======================== 11. M6 解锁态 Hint 锚定直达 + 两段式阶梯蓝块走廊 ======================== */
+static void test_unlocked_hint_and_two_stage_corridor(void)
+{
+    /* 11a. 携 Hint 启动：视野内虽有更近橙块，但按 Hint 稳定锚定左侧黑锥不跳变。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    mission_select_unlocked_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+    const float tgt_x = 680.0f;
+    const float tgt_y = 140.0f;
+    const approach_p0_target_hint_t hint = {
+        .valid = true,
+        .class_id = VISION_CLASS_BLACK_PYRAMID,
+        .capture_mask = (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY),
+        .pick_kind = MISSION_PICK_BLACK_SINGLE,
+        .has_abs_yaw = true,
+        .target_yaw_rad = atan2f(tgt_y, tgt_x),
+        .expected_range_mm = hypotf(tgt_x, tgt_y)
+    };
+    assert(approach_p0_start_unlocked_hint(&opts, &hint, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 560.0, -160.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLACK_PYRAMID, tgt_x, tgt_y, &tgts[n])) { n++; }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(st.locked_class_id == VISION_CLASS_BLACK_PYRAMID);
+
+    /* 11b. 两段式走廊放行爪侧 (520, 95) 蓝块（drive≈400 -> 前铲段截止 481, 窄爪段半宽 68 < 95）。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 650.0, 0.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 560.0, 98.0, &tgts[n])) { n++; }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+
+    /* 11c. 蓝块落入前铲宽体段 (260, 95)（<= 481 且 <= 112）须拒绝发车。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    const approach_p0_target_hint_t orange_hint = {
+        .valid = true,
+        .class_id = VISION_CLASS_ORANGE_CUBE,
+        .capture_mask = VISION_MASK_ORANGE_ONLY,
+        .pick_kind = MISSION_PICK_ORANGE_SINGLE,
+        .has_abs_yaw = true,
+        .target_yaw_rad = 0.0f,
+        .expected_range_mm = 650.0f
+    };
+    assert(approach_p0_start_unlocked_hint(&opts, &orange_hint, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 40U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_cube_target_body(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, &tgts[0]));
+            assert(make_cube_target_body(VISION_CLASS_BLUE_CUBE, 260.0f, 95.0f, &tgts[1]));
+            inject_vision_frame(tgts, 2U, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+    assert(sim_chassis_set_count == 0U);
+}
+
 int main(void)
 {
     test_full_closed_loop_and_cli();
@@ -822,7 +905,8 @@ int main(void)
     test_near_zone_disappear_no_false_trigger();
     test_external_stop_clean_abort();
     test_overlap_blue_and_vision_timeout_brakes();
+    test_unlocked_hint_and_two_stage_corridor();
     assert(critical == 0U);
-    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, external stop, CLI)");
+    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, hint, two-stage corridor, CLI)");
     return 0;
 }

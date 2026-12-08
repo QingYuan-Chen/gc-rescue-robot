@@ -27,6 +27,18 @@ typedef enum
     APPROACH_P0_RES_CHASSIS_ERR
 } approach_p0_result_t;
 
+/* 扫描命中后传递给 P0 锁点的目标锚定提示（避免重复选块与目标跳变）。 */
+typedef struct
+{
+    bool valid;
+    uint8_t class_id;
+    uint8_t capture_mask;
+    mission_pick_kind_t pick_kind;
+    bool has_abs_yaw;
+    float target_yaw_rad;
+    float expected_range_mm;
+} approach_p0_target_hint_t;
+
 typedef struct
 {
     approach_p0_state_t state;
@@ -57,9 +69,14 @@ bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint3
 /* 启动首趟严格模式 P0 直冲：锁点期强制复用 mission_select_first_trip_green() 隔离/禁区/蓝块过滤。 */
 bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms);
 
-/* 启动 M6 解锁后效用模式 P0 直冲：锁点期复用 mission_select_unlocked_target() 保持与扫描一致的过滤与优先级。 */
+/* 启动 M6 解锁后效用模式 P0 直冲：锁点期复用 mission_select_unlocked_target()，行进启用两段式阶梯蓝块走廊。 */
 bool approach_p0_start_unlocked(const mission_select_unlocked_opts_t *opts, float v_mm_s,
                                 bool team_is_red, uint32_t now_ms);
+
+/* 携带扫描目标 Hint 启动 M6 解锁态 P0 直冲：优先锚定同一目标不重选跳变，目标消失时自动回退效用选块。 */
+bool approach_p0_start_unlocked_hint(const mission_select_unlocked_opts_t *opts,
+                                     const approach_p0_target_hint_t *hint,
+                                     float v_mm_s, bool team_is_red, uint32_t now_ms);
 
 /* 立即中止当前逼近任务，运动中触发双高主动电制动急停。 */
 void approach_p0_abort(void);

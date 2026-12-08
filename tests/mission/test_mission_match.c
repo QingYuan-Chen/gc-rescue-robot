@@ -811,6 +811,57 @@ static void test_verify_failed_triggers_reposition(void)
     assert(sim_y_mm > -850.0);
 }
 
+/* 场景 7：旋转扫描命中直达 APPROACH（零 SCAN_ALIGN/OBS_CONFIRM 冗余）+ 单点失败不连坐整类。 */
+static void test_scan_direct_to_approach_and_spot_failure_isolation(void)
+{
+    /* 7a. 从面朝 -X (180°) 逆时针旋转扫描，目标位于 +Y（左侧入框），命中后应直接从 SCAN_FIELD 进 APPROACH。 */
+    reset_sim(0.0, -500.0, 0.0, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 120.0, 40.0f);
+
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    bool saw_scan = false;
+    bool direct_scan_to_approach = false;
+    bool saw_align = false;
+    mission_match_state_t prev_state = MATCH_IDLE;
+    mission_match_status_t st;
+    for (unsigned step = 0U; step < 1200U && mission_match_is_active(); step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD) { saw_scan = true; }
+        if (saw_scan && st.state == MATCH_SCAN_ALIGN) { saw_align = true; }
+        if (prev_state == MATCH_SCAN_FIELD && st.state == MATCH_APPROACH)
+        {
+            direct_scan_to_approach = true;
+            break;
+        }
+        prev_state = st.state;
+    }
+    assert(saw_scan && direct_scan_to_approach && !saw_align);
+
+    /* 7b. 正前紧贴橙+绿必混抓拒收后，局部失败点降权不连坐另一侧单橙，应直接改抓另一侧单橙成功投递。 */
+    reset_sim(0.0, -550.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    /* 近处紧贴混抓点：橙在 (0, -50)，蓝块贴在 (0, -20) 触发 P1 蓝块拒抓；另一侧干净橙在 (-240, +50)。 */
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, -50.0, 40.0f);
+    add_world_obj(VISION_CLASS_BLUE_CUBE, 0.0, -20.0, 40.0f);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, -240.0, 50.0, 40.0f);
+
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+    for (unsigned step = 0U; step < 5000U && mission_match_is_active(); step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.orange_delivered >= 1U)
+        {
+            break;
+        }
+    }
+    mission_match_get_status(&st);
+    assert(st.orange_delivered >= 1U && st.est_score >= 15U);
+}
+
 int main(void)
 {
     test_full_multi_trip_match();
@@ -819,7 +870,8 @@ int main(void)
     test_endgame_time_up_finish();
     test_cli_and_guard();
     test_verify_failed_triggers_reposition();
+    test_scan_direct_to_approach_and_spot_failure_isolation();
     assert(critical == 0U);
-    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos)");
+    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos, direct-scan, spot-fail)");
     return 0;
 }

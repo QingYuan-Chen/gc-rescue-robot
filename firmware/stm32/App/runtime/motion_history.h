@@ -49,6 +49,8 @@ bool motion_history_is_cruise_steady(void);
 bool motion_history_is_stalled(void);
 /* 查询 capture_ms 曝光时刻（而非当前时刻）底盘是否处于静止或匀速稳态，供反俯仰门控使用。 */
 bool motion_history_was_steady_at(uint32_t capture_ms);
+/* 读取 100 Hz 积分维护的短时局部里程位姿（仅用于短时失败点坐标换算，不建全局地图）。 */
+bool motion_history_get_local_pose(float *out_x_mm, float *out_y_mm, float *out_yaw_rad);
 void motion_history_set_base_yaw_anchor(float yaw_rad, uint32_t now_ms);
 bool motion_history_get_base_yaw_anchor(float *out_yaw_rad, float *out_last_corr_deg,
                                         uint32_t *out_updated_ms);

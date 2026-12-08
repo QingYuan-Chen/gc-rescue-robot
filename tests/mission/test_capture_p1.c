@@ -4,6 +4,7 @@
 #include "config/vision_calib_config.h"
 #include "config/wheel_config.h"
 #include "debug/capture_commands.h"
+#include "debug/cli_guard.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "perception/vision_geo.h"
@@ -609,7 +610,7 @@ static void test_merged_double_green_post_verify(void)
 /* ======================== 5. 开爪预检/进爪途中/闭爪复检三重蓝块拦截 ======================== */
 static void test_blue_triple_safety_gates(void)
 {
-    /* 5a. 开爪预检走廊内有蓝块：直接拒抓，零移动。 */
+    /* 5a. 开爪预检走廊内有蓝块（50 mm 半宽内连见 2 帧）：直接拒抓，零移动。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
     assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
     for (unsigned step = 0U; step < 60U && capture_p1_is_active(); step++)
@@ -620,7 +621,7 @@ static void test_blue_triple_safety_gates(void)
             assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
                                  210.0f, 0.0f, 40.0f, &tgts[0]));
             assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
-                                 190.0f, 55.0f, 40.0f, &tgts[1]));
+                                 190.0f, 40.0f, 40.0f, &tgts[1]));
             inject_frame(tgts, 2U);
         }
         step_10ms();
@@ -698,8 +699,8 @@ static void test_blue_triple_safety_gates(void)
     assert(strstr(resp, "res=BLUE_REJECTED") != NULL);
     assert(strstr(resp, "load=NONE g=1 k=0 o=0 b=1") != NULL);
 
-    /* 5d. P1-6 回归：绿块在 180 mm，蓝块在绿块后方 55 mm（235 mm，位于进爪后闭环前沿 s_plan+185=265 mm 内），
-     *     PRE_SCAN 必须立即拦停而不是放行去撞蓝块。 */
+    /* 5d. P1-6 回归：绿块在 180 mm，蓝块在绿块后方 45 mm（225 mm，位于进爪后张爪前沿 s_plan+150=230 mm 内），
+     *     PRE_SCAN 连见 2 帧必须拦停而不是放行去撞蓝块。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
     assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
     for (unsigned step = 0U; step < 60U && capture_p1_is_active(); step++)
@@ -710,7 +711,7 @@ static void test_blue_triple_safety_gates(void)
             assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
                                  180.0f, 0.0f, 40.0f, &tgts[0]));
             assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
-                                 235.0f, 0.0f, 40.0f, &tgts[1]));
+                                 225.0f, 0.0f, 40.0f, &tgts[1]));
             inject_frame(tgts, 2U);
         }
         step_10ms();
@@ -737,7 +738,7 @@ static void test_mixed_empty_and_external_stop(void)
             if (sim_servo.gripper_state == SERVO_GRIPPER_CLOSED)
             {
                 assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
-                                     150.0f, -35.0f, 40.0f, &tgts[n]));
+                                     135.0f, -25.0f, 40.0f, &tgts[n]));
                 n++;
             }
             inject_frame(tgts, n);
@@ -1156,46 +1157,49 @@ static void test_final_drive_fault_stale_companion_and_stop_timeout(void)
     assert(sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
 }
 
-/* ======================== 10. 解锁态：单帧抖裂中位数免误松爪、160/170 环边界与 P1 边角抗干扰 ======================== */
+/* ======================== 10. 解锁态：CAD 椭圆环边界、2 帧快通、预检防抖与串口热调 ======================== */
 static void test_unlocked_median_ring_bounds_and_prescan_stability(void)
 {
-    /* 10a. 解锁态橙块闭爪复检：第 1 帧出现反光抖裂 o=2（加一杂绿 g=1），第 2/3 帧正常 o=1，
-     *      中位数应判为单橙 CASUALTY 并放行，绝不误松爪；同时验证爪外 165 mm 处他块不计入 160 mm 环内。 */
+    /* 10a. 解锁态橙块闭爪复检：第 1 帧出现反光抖裂 o=2，第 2/3 帧正常 o=1 -> 自动补采第 3 帧中位数放行；
+     *      同时验证椭圆外前角 (150, 42) 与爪前 (160, 0) 的绿/蓝块均判为环外不误松爪。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
     assert(capture_p1_start(VISION_MASK_ORANGE_ONLY, false, sim_ms));
 
-    unsigned post_idx = 0U;
     for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
     {
         capture_p1_status_t cur;
         capture_p1_get_status(&cur);
         if (step % 4U == 0U)
         {
-            vision_target_t tgts[3];
+            vision_target_t tgts[4];
             uint8_t n = 0U;
             if (cur.state == CAPTURE_P1_POST_VERIFY)
             {
-                /* 环内目标橙块位于 110 mm，另放一绿块在 165 mm（> 160 mm 普通环上界）应被忽略。 */
                 if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
-                                  110.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                                  115.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
                 if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
-                                  165.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
-                if (post_idx == 0U)
+                                  150.0f, 42.0f, 40.0f, &tgts[n])) { n++; }
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                  160.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                if (cur.verify_samples == 0U)
                 {
-                    /* 单帧反光抖裂成第二橙块（环内 135 mm），中位数应滤除。 */
                     if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
-                                      135.0f, 15.0f, 40.0f, &tgts[n])) { n++; }
+                                      130.0f, 15.0f, 40.0f, &tgts[n])) { n++; }
                 }
-                post_idx++;
             }
             else
             {
-                /* PRE_SCAN 阶段在视野边角放另一橙块，验证最近参考点锚定不跳变且 2 帧即锁。 */
+                /* PRE_SCAN 阶段放单帧蓝块闪烁 + 视野边角橙块 + 侧偏 48 mm 绿块（> 1A 40 mm），均不应误退出。 */
                 if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
                                    210.0, 5.0, 40.0f, &tgts[n])) { n++; }
                 if ((step % 8U) == 0U &&
                     make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
                                    265.0, 95.0, 40.0f, &tgts[n])) { n++; }
+                if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                   200.0, 48.0, 40.0f, &tgts[n])) { n++; }
+                if (step == 4U &&
+                    make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                  130.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
             }
             inject_frame(tgts, n);
         }
@@ -1204,10 +1208,11 @@ static void test_unlocked_median_ring_bounds_and_prescan_stability(void)
     capture_p1_status_t st;
     capture_p1_get_status(&st);
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.verify_samples == 3U);
     assert(st.load.type == CAPTURE_LOAD_CASUALTY && st.load.orange_count == 1U);
-    assert(st.load.green_count == 0U);
+    assert(st.load.green_count == 0U && st.load.blue_count == 0U);
 
-    /* 10b. 蓝块闭爪复检边界（170 mm）：165 mm 处蓝块落入蓝块环窗口（<= 170 mm），连见 2 帧须拒收。 */
+    /* 10b. 实拍蓝绿混夹样本回归 (95.5, -32.0) mm：落在蓝块椭圆 (119,0,38,55) 内，前 2 帧连中即快拒 BLUE_REJECTED。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
     assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
     for (unsigned step = 0U; step < 600U && capture_p1_is_active(); step++)
@@ -1221,9 +1226,9 @@ static void test_unlocked_median_ring_bounds_and_prescan_stability(void)
             if (cur.state == CAPTURE_P1_POST_VERIFY)
             {
                 if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
-                                  110.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                                  118.0f, 12.0f, 40.0f, &tgts[n])) { n++; }
                 if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
-                                  165.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                                  95.5f, -32.0f, 40.0f, &tgts[n])) { n++; }
             }
             else
             {
@@ -1236,6 +1241,48 @@ static void test_unlocked_median_ring_bounds_and_prescan_stability(void)
     }
     capture_p1_get_status(&st);
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_REJECTED);
+    assert(st.verify_samples == 2U);
+
+    /* 10c. 闭爪 2 帧一致快通：前 2 帧无蓝且载荷完全一致合法，仅采 2 帧即 OK 返航。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_ORANGE_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            const bool ok = (cur.state == CAPTURE_P1_POST_VERIFY)
+                                ? make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                                119.0f, 0.0f, 40.0f, &t)
+                                : make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                                 200.0, 0.0, 40.0f, &t);
+            if (ok) { inject_frame(&t, 1U); }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.verify_samples == 2U && st.load.type == CAPTURE_LOAD_CASUALTY);
+
+    /* 10d. 串口椭圆热调 capture cfg / capture set 与运行态只读白名单核查。 */
+    char line[64];
+    char resp[256];
+    assert(cli_guard_allows_when_busy("capture cfg"));
+    assert(!cli_guard_allows_when_busy("capture set ring_rx 36"));
+
+    strcpy(line, "capture cfg");
+    assert(capture_commands_execute(line, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ring_cx=119") != NULL && strstr(resp, "blue_rx=38") != NULL);
+
+    strcpy(line, "capture set ring_rx 36");
+    assert(capture_commands_execute(line, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ring_rx=36") != NULL);
+
+    strcpy(line, "capture set blue_rx 200");
+    assert(capture_commands_execute(line, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR") != NULL);
 }
 
 int main(void)
@@ -1251,6 +1298,6 @@ int main(void)
     test_final_drive_fault_stale_companion_and_stop_timeout();
     test_unlocked_median_ring_bounds_and_prescan_stability();
     assert(critical == 0U);
-    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce, fault/stale/companion, unlocked-median-160/170)");
+    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed, empty, M2+M3 auto, delay/filter/debounce, ellipse/fastpass/cli)");
     return 0;
 }

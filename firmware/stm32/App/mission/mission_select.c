@@ -16,6 +16,106 @@ typedef struct
     int32_t b;
 } base_box_rect_t;
 
+bool mission_segment_hits_two_stage_corridor(float ax, float ay, float bx, float by,
+                                             float body_max_x_mm, float body_half_y_mm,
+                                             float claw_max_x_mm, float claw_half_y_mm)
+{
+    if (body_max_x_mm > 0.0f &&
+        vision_geo_segment_hits_corridor(ax, ay, bx, by, body_max_x_mm, body_half_y_mm, NULL, NULL))
+    {
+        return true;
+    }
+    const float claw_start_x = (body_max_x_mm > 0.0f) ? body_max_x_mm : 0.0f;
+    const float claw_len = claw_max_x_mm - claw_start_x;
+    if (claw_len > 0.0f &&
+        vision_geo_segment_hits_corridor(ax - claw_start_x, ay, bx - claw_start_x, by,
+                                         claw_len, claw_half_y_mm, NULL, NULL))
+    {
+        return true;
+    }
+    return false;
+}
+
+/* 将蓝块底边线段旋至车体->目标射线系，按整车两段式阶梯走廊（前铲 112 + 闭合爪 68）判别是否明显挡路。 */
+static bool blue_blocks_two_stage_ray(float tx, float ty, float blx, float bly,
+                                      float brx, float bry, float margin_mm)
+{
+    const float range = hypotf(tx, ty);
+    if (range < 1.0f)
+    {
+        return false;
+    }
+    const float ux = tx / range;
+    const float uy = ty / range;
+    const float ax = blx * ux + bly * uy;
+    const float ay = -blx * uy + bly * ux;
+    const float bx = brx * ux + bry * uy;
+    const float by = -brx * uy + bry * ux;
+
+    float s_drive = range - MISSION_APPROACH_OVERLAP_X_MM;
+    if (s_drive < 0.0f)
+    {
+        s_drive = 0.0f;
+    }
+    const float body_max_x = s_drive + MISSION_VEHICLE_SHOVEL_X_MM + margin_mm;
+    const float claw_max_x = s_drive + MISSION_VEHICLE_CLAW_CLOSED_X_MM + margin_mm;
+    return mission_segment_hits_two_stage_corridor(ax, ay, bx, by, body_max_x,
+                                                   MISSION_VEHICLE_BODY_HALF_Y_MM, claw_max_x,
+                                                   MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM);
+}
+
+/* 按局部失败点表评估目标权值（同类且距失败点 <= 140 mm：1 次乘 0.30 让位，>=2 次跳过）。 */
+static float eval_fail_spot_weight(const mission_select_unlocked_opts_t *opts, uint8_t cls_a,
+                                   uint8_t cls_b, float x_mm, float y_mm, bool *out_skip)
+{
+    if (out_skip != NULL)
+    {
+        *out_skip = false;
+    }
+    if (opts == NULL || opts->fail_spot_count == 0U)
+    {
+        return 1.0f;
+    }
+    const uint8_t n = (opts->fail_spot_count <= MISSION_UNLOCKED_FAIL_SPOT_CAP)
+                          ? opts->fail_spot_count
+                          : MISSION_UNLOCKED_FAIL_SPOT_CAP;
+    const float r2 = MISSION_UNLOCKED_FAIL_SPOT_RADIUS_MM * MISSION_UNLOCKED_FAIL_SPOT_RADIUS_MM;
+    uint8_t max_fails = 0U;
+    for (uint8_t i = 0U; i < n; i++)
+    {
+        const mission_fail_spot_body_t *sp = &opts->fail_spots[i];
+        if (sp->fail_count == 0U)
+        {
+            continue;
+        }
+        const bool cls_match = (sp->class_id == cls_a) ||
+                               (cls_b != 0xFFU && sp->class_id == cls_b);
+        if (!cls_match)
+        {
+            continue;
+        }
+        const float dx = x_mm - sp->x_mm;
+        const float dy = y_mm - sp->y_mm;
+        if (dx * dx + dy * dy <= r2 && sp->fail_count > max_fails)
+        {
+            max_fails = sp->fail_count;
+        }
+    }
+    if (max_fails >= 2U)
+    {
+        if (out_skip != NULL)
+        {
+            *out_skip = true;
+        }
+        return 0.0f;
+    }
+    if (max_fails == 1U)
+    {
+        return MISSION_UNLOCKED_FAIL_ONCE_WEIGHT;
+    }
+    return 1.0f;
+}
+
 static bool is_object_class(uint8_t class_id)
 {
     return class_id == VISION_CLASS_GREEN_CUBE || class_id == VISION_CLASS_BLUE_CUBE ||
@@ -514,8 +614,6 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
     find_base_rects(snap, count, team_is_red, min_score_permille, &own_rect, &opp_rect);
 
     bool obj_ok[VISION_MAX_TARGETS];
-    float obj_x[VISION_MAX_TARGETS];
-    float obj_y[VISION_MAX_TARGETS];
     float obj_lx[VISION_MAX_TARGETS];
     float obj_ly[VISION_MAX_TARGETS];
     float obj_rx[VISION_MAX_TARGETS];
@@ -527,7 +625,7 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
     {
         obj_ok[i] = false;
         cand_ok[i] = false;
-        obj_x[i] = obj_y[i] = obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
+        obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
         const vision_target_t *t = &snap->detection.targets[i];
         if (!is_object_class(t->class_id) || t->score_permille < min_score_permille ||
             t->w == 0U || t->h == 0U)
@@ -538,8 +636,6 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         if (project_bottom_raw(snap, servo, t, &pt))
         {
             obj_ok[i] = true;
-            obj_x[i] = pt.x_mm;
-            obj_y[i] = pt.y_mm;
             project_bottom_span(snap, servo, t, &pt, &obj_lx[i], &obj_ly[i], &obj_rx[i],
                                 &obj_ry[i]);
         }
@@ -568,11 +664,12 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         cand_pt[i] = gpt;
     }
 
-    const float blue_r2 = MISSION_UNLOCKED_BLUE_RADIUS_MM * MISSION_UNLOCKED_BLUE_RADIUS_MM;
-    const float orange_iso_r2 =
-        MISSION_UNLOCKED_ORANGE_ISO_RADIUS_MM * MISSION_UNLOCKED_ORANGE_ISO_RADIUS_MM;
+    const float blue_near_r2 =
+        MISSION_UNLOCKED_BLUE_NEAR_RADIUS_MM * MISSION_UNLOCKED_BLUE_NEAR_RADIUS_MM;
+    const float mix_near_r2 =
+        MISSION_UNLOCKED_MIX_NEAR_RADIUS_MM * MISSION_UNLOCKED_MIX_NEAR_RADIUS_MM;
 
-    /* 1. 评估全部合法单块候选。 */
+    /* 1. 评估全部合法单块候选（邻近蓝块改为软降权 0.90，仅两段式走廊真挡路硬淘汰；按位失败点局部惩罚）。 */
     for (uint8_t i = 0U; i < count; i++)
     {
         if (!cand_ok[i])
@@ -581,8 +678,18 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         }
         const vision_target_t *cand = &snap->detection.targets[i];
         const vision_geo_point_t *pt = &cand_pt[i];
+        bool spot_skip = false;
+        const float spot_w =
+            eval_fail_spot_weight(opts, cand->class_id, 0xFFU, pt->x_mm, pt->y_mm, &spot_skip);
+        if (spot_skip)
+        {
+            out->rejected_fail_spot++;
+            continue;
+        }
+
         bool blue_blocked = false;
-        bool orange_blocked = false;
+        bool near_blue = false;
+        bool near_mix = false;
 
         for (uint8_t j = 0U; j < count; j++)
         {
@@ -595,35 +702,27 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
                                                       obj_rx[j], obj_ry[j]);
             if (other->class_id == VISION_CLASS_BLUE_CUBE)
             {
-                if (d2 < blue_r2 ||
-                    point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_x[j], obj_y[j],
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
-                    point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
-                    point_in_approach_corridor(pt->x_mm, pt->y_mm, obj_rx[j], obj_ry[j],
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
-                                               MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM))
+                if (blue_blocks_two_stage_ray(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
+                                              obj_rx[j], obj_ry[j],
+                                              MISSION_CORRIDOR_STATIC_MARGIN_MM))
                 {
                     blue_blocked = true;
                     break;
                 }
+                if (d2 < blue_near_r2)
+                {
+                    near_blue = true;
+                }
             }
-            else if (cand->class_id == VISION_CLASS_ORANGE_CUBE && d2 < orange_iso_r2)
+            else if (cand->class_id == VISION_CLASS_ORANGE_CUBE && d2 < mix_near_r2)
             {
-                orange_blocked = true;
+                near_mix = true;
             }
         }
 
         if (blue_blocked)
         {
             out->rejected_blue++;
-            continue;
-        }
-        if (orange_blocked)
-        {
-            out->rejected_orange_iso++;
             continue;
         }
 
@@ -650,10 +749,19 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         }
 
         const uint8_t fails = (opts != NULL) ? opts->class_fail_count[cand->class_id] : 0U;
-        const float util = (v_eff / t_est) * retry_weight(fails);
+        float util = (v_eff / t_est) * retry_weight(fails) * spot_w;
+        if (near_blue)
+        {
+            util *= MISSION_UNLOCKED_BLUE_NEAR_WEIGHT;
+        }
+        if (near_mix)
+        {
+            util *= MISSION_UNLOCKED_MIX_NEAR_WEIGHT;
+        }
         if (!out->has_target || util > out->utility)
         {
             out->has_target = true;
+            out->near_blue = near_blue;
             out->kind = kind;
             out->target_index = i;
             out->pair_index = 0xFFU;
@@ -666,10 +774,8 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         }
     }
 
-    /* 2. 枚举天然双物资候选（中心距 <= 65 mm，且周边 120 mm 无蓝/橙块、中点走廊无蓝块）。 */
+    /* 2. 枚举天然双物资候选（中心距 <= 75 mm，横向并排乘 1.05；与单块共享两段式走廊与蓝块/橙块软降权）。 */
     const float pair_max_d2 = MISSION_UNLOCKED_PAIR_MAX_DIST_MM * MISSION_UNLOCKED_PAIR_MAX_DIST_MM;
-    const float pair_haz_r2 =
-        MISSION_UNLOCKED_PAIR_HAZARD_RADIUS_MM * MISSION_UNLOCKED_PAIR_HAZARD_RADIUS_MM;
     const float rad_to_deg = 180.0f / 3.14159265358979323846f;
 
     for (uint8_t i = 0U; i < count; i++)
@@ -693,7 +799,18 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
 
             const float mx = 0.5f * (cand_pt[i].x_mm + cand_pt[j].x_mm);
             const float my = 0.5f * (cand_pt[i].y_mm + cand_pt[j].y_mm);
+            const uint8_t ci = snap->detection.targets[i].class_id;
+            const uint8_t cj = snap->detection.targets[j].class_id;
+            bool spot_skip = false;
+            const float spot_w = eval_fail_spot_weight(opts, ci, cj, mx, my, &spot_skip);
+            if (spot_skip)
+            {
+                continue;
+            }
+
             bool hazard = false;
+            bool near_blue = false;
+            bool near_mix = false;
             for (uint8_t k = 0U; k < count; k++)
             {
                 if (k == i || k == j || !obj_ok[k])
@@ -711,24 +828,22 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
                 const float d2_j = point_to_segment_dist_sq(cand_pt[j].x_mm, cand_pt[j].y_mm,
                                                             obj_lx[k], obj_ly[k], obj_rx[k],
                                                             obj_ry[k]);
-                if (d2_i < pair_haz_r2 || d2_j < pair_haz_r2)
+                if (cls_k == VISION_CLASS_BLUE_CUBE)
                 {
-                    hazard = true;
-                    break;
+                    if (blue_blocks_two_stage_ray(mx, my, obj_lx[k], obj_ly[k], obj_rx[k],
+                                                  obj_ry[k], MISSION_CORRIDOR_STATIC_MARGIN_MM))
+                    {
+                        hazard = true;
+                        break;
+                    }
+                    if (d2_i < blue_near_r2 || d2_j < blue_near_r2)
+                    {
+                        near_blue = true;
+                    }
                 }
-                if (cls_k == VISION_CLASS_BLUE_CUBE &&
-                    (point_in_approach_corridor(mx, my, obj_x[k], obj_y[k],
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
-                     point_in_approach_corridor(mx, my, obj_lx[k], obj_ly[k],
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM) ||
-                     point_in_approach_corridor(mx, my, obj_rx[k], obj_ry[k],
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM,
-                                                MISSION_UNLOCKED_BLUE_CORRIDOR_EXTRA_X_MM)))
+                else if (d2_i < mix_near_r2 || d2_j < mix_near_r2)
                 {
-                    hazard = true;
-                    break;
+                    near_mix = true;
                 }
             }
             if (hazard)
@@ -744,8 +859,6 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
                 continue;
             }
 
-            const uint8_t ci = snap->detection.targets[i].class_id;
-            const uint8_t cj = snap->detection.targets[j].class_id;
             mission_pick_kind_t kind = MISSION_PICK_GREEN_GREEN;
             float v_eff = 10.0f;
             uint8_t lock_cls = VISION_CLASS_GREEN_CUBE;
@@ -768,10 +881,30 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
                 w_retry = (wg < wk) ? wg : wk;
             }
 
-            const float util = (v_eff / t_est) * w_retry;
+            float util = (v_eff / t_est) * w_retry * spot_w;
+            if (range_mm >= 1.0f)
+            {
+                const float ux = mx / range_mm;
+                const float uy = my / range_mm;
+                const float pair_along = fabsf(dx * ux + dy * uy);
+                const float pair_perp = fabsf(-dx * uy + dy * ux);
+                if (pair_perp > pair_along)
+                {
+                    util *= MISSION_UNLOCKED_PAIR_SIDE_BONUS;
+                }
+            }
+            if (near_blue)
+            {
+                util *= MISSION_UNLOCKED_BLUE_NEAR_WEIGHT;
+            }
+            if (near_mix)
+            {
+                util *= MISSION_UNLOCKED_MIX_NEAR_WEIGHT;
+            }
             if (!out->has_target || util > out->utility)
             {
                 out->has_target = true;
+                out->near_blue = near_blue;
                 out->kind = kind;
                 out->target_index = i;
                 out->pair_index = j;
@@ -800,6 +933,10 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
     if (out->rejected_time > 0U)
     {
         out->reason = MISSION_SELECT_ERR_REJECTED_TIME;
+    }
+    else if (out->rejected_fail_spot > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_FAIL_SPOT;
     }
     else if (out->rejected_blue > 0U)
     {

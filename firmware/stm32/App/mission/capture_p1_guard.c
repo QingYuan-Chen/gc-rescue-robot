@@ -140,15 +140,48 @@ bool capture_p1_project_raw_contact(const vision_target_t *tgt, uint16_t img_w, 
     return true;
 }
 
+static capture_p1_ring_config_t resolve_ring_cfg(const capture_p1_ring_config_t *ring_cfg)
+{
+    if (ring_cfg != NULL)
+    {
+        return *ring_cfg;
+    }
+    return (capture_p1_ring_config_t){
+        .ring_cx_mm = MISSION_CAPTURE_RING_CX_MM,
+        .ring_cy_mm = MISSION_CAPTURE_RING_CY_MM,
+        .ring_rx_mm = MISSION_CAPTURE_RING_RX_MM,
+        .ring_ry_mm = MISSION_CAPTURE_RING_RY_MM,
+        .blue_rx_mm = MISSION_CAPTURE_BLUE_RING_RX_MM,
+        .blue_ry_mm = MISSION_CAPTURE_BLUE_RING_RY_MM
+    };
+}
+
+static bool point_in_ellipse(float x_mm, float y_mm, float cx_mm, float cy_mm,
+                             float rx_mm, float ry_mm)
+{
+    if (rx_mm <= 1.0f || ry_mm <= 1.0f)
+    {
+        return false;
+    }
+    const float dx = (x_mm - cx_mm) / rx_mm;
+    const float dy = (y_mm - cy_mm) / ry_mm;
+    return (dx * dx + dy * dy) <= 1.0f;
+}
+
 bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
-                                float max_x_mm, float ref_y_mm)
+                                float max_x_mm, float ref_y_mm,
+                                const capture_p1_ring_config_t *ring_cfg, bool first_trip)
 {
     if (snap == NULL || servo == NULL || !snap->fresh ||
         snap->link_state != VISION_LINK_OK_TARGETS)
     {
         return false;
     }
-    const float max_abs_y = MISSION_CAPTURE_RING_Y_MAX_MM + MISSION_CAPTURE_BLUE_MARGIN_MM;
+    const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
+    const float max_abs_y = first_trip
+                                ? (cfg.blue_ry_mm + MISSION_CAPTURE_BLUE_MARGIN_MM)
+                                : MISSION_CAPTURE_UNLOCKED_BLUE_HALF_Y_MM;
+    const float x_upper = first_trip ? (max_x_mm + MISSION_CAPTURE_BLUE_MARGIN_MM) : max_x_mm;
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
@@ -178,11 +211,17 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
         {
             continue;
         }
-        if (pt.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM &&
-            pt.x_mm <= max_x_mm + MISSION_CAPTURE_BLUE_MARGIN_MM &&
-            (fabsf(pt.y_mm) <= max_abs_y || fabsf(pt.y_mm - ref_y_mm) <= max_abs_y))
+        if (pt.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM && pt.x_mm <= x_upper)
         {
-            return true;
+            const bool y_hit = first_trip
+                                   ? (fabsf(pt.y_mm) <= max_abs_y ||
+                                      fabsf(pt.y_mm - ref_y_mm) <= max_abs_y)
+                                   : (fabsf(pt.y_mm - cfg.ring_cy_mm) <= max_abs_y ||
+                                      fabsf(pt.y_mm - ref_y_mm) <= max_abs_y);
+            if (y_hit)
+            {
+                return true;
+            }
         }
     }
     return false;
@@ -190,7 +229,8 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
 
 bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                      float target_x_mm, float target_y_mm, float s_plan_mm,
-                                     uint8_t target_class_id, bool first_trip,
+                                     uint8_t target_class_id,
+                                     const capture_p1_ring_config_t *ring_cfg, bool first_trip,
                                      float same_obj_tol_mm, bool compensate,
                                      uint32_t capture_ms, uint32_t now_ms)
 {
@@ -202,15 +242,17 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
     {
         return false;
     }
+    const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
     float s_plan = s_plan_mm;
     if (s_plan < 0.0f) { s_plan = 0.0f; }
     if (s_plan > MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f) { s_plan = MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f; }
-    const float sweep_max_x =
-        s_plan + MISSION_CAPTURE_RING_X_MAX_MM +
-        (first_trip ? MISSION_CAPTURE_BLUE_MARGIN_MM : 0.0f);
+    const float sweep_max_x = first_trip
+                                  ? (s_plan + cfg.ring_cx_mm + cfg.ring_rx_mm +
+                                     MISSION_CAPTURE_BLUE_MARGIN_MM)
+                                  : (s_plan + MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM);
 
     /* 最多排除 1 个符合单块宽度且最接近主目标预期位置的同类框作为主目标自身。 */
     int16_t self_idx = -1;
@@ -277,18 +319,32 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         {
             (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm, &px, &py);
         }
-        if (px >= MISSION_CAPTURE_RING_X_MIN_MM &&
-            px <= sweep_max_x &&
-            (fabsf(py - target_y_mm) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM ||
-             fabsf(py) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM))
+        if (px >= MISSION_CAPTURE_RING_X_MIN_MM && px <= sweep_max_x)
         {
-            return true;
+            if (first_trip)
+            {
+                if (fabsf(py - target_y_mm) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM ||
+                    fabsf(py) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                /* 选项 1A：解锁态橙块仅拦截正前必撞核心区（|y|<=40 且 |y-target_y|<=40 mm）。 */
+                if (fabsf(py) <= MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM &&
+                    fabsf(py - target_y_mm) <= MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM)
+                {
+                    return true;
+                }
+            }
         }
     }
     return false;
 }
 
 void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                 const capture_p1_ring_config_t *ring_cfg,
                                  capture_p1_ring_counts_t *out)
 {
     if (out == NULL)
@@ -301,6 +357,7 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
         return;
     }
 
+    const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
@@ -337,12 +394,9 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
         {
             continue;
         }
-        const float ring_x_max = (tgt->class_id == VISION_CLASS_BLUE_CUBE)
-                                     ? MISSION_CAPTURE_BLUE_RING_X_MAX_MM
-                                     : MISSION_CAPTURE_RING_X_MAX_MM;
-        if (pt.x_mm < MISSION_CAPTURE_RING_X_MIN_MM ||
-            pt.x_mm > ring_x_max ||
-            fabsf(pt.y_mm) > MISSION_CAPTURE_RING_Y_MAX_MM)
+        const float rx = (tgt->class_id == VISION_CLASS_BLUE_CUBE) ? cfg.blue_rx_mm : cfg.ring_rx_mm;
+        const float ry = (tgt->class_id == VISION_CLASS_BLUE_CUBE) ? cfg.blue_ry_mm : cfg.ring_ry_mm;
+        if (!point_in_ellipse(pt.x_mm, pt.y_mm, cfg.ring_cx_mm, cfg.ring_cy_mm, rx, ry))
         {
             continue;
         }

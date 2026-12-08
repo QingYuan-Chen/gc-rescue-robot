@@ -12,6 +12,22 @@
 #define MATCH_MAX_SCAN_CYCLES 2U
 #define MATCH_REPOS_DRIVE_TIMEOUT_MS 3500U
 #define MATCH_UNSTICK_DRIVE_TIMEOUT_MS 2000U
+#define MATCH_SAME_TARGET_BEARING_TOL_DEG 20.0f
+#define MATCH_SCAN_DIRECT_MIN_BEARING_DEG (-12.0f)
+
+static void save_pending_hint(const mission_select_unlocked_result_t *sel, bool has_abs_yaw,
+                              float abs_yaw_rad)
+{
+    match_ctx.pending_hint = (approach_p0_target_hint_t){
+        .valid = true,
+        .class_id = sel->locked_class_id,
+        .capture_mask = sel->capture_mask,
+        .pick_kind = sel->kind,
+        .has_abs_yaw = has_abs_yaw,
+        .target_yaw_rad = abs_yaw_rad,
+        .expected_range_mm = sel->geo.range_mm
+    };
+}
 
 static void enter_scan_align(float bearing_deg, bool has_abs_yaw, float target_yaw_rad,
                              bool then_scan, uint32_t now_ms)
@@ -115,6 +131,8 @@ void match_enter_reposition(uint32_t now_ms)
     match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_TURN;
     match_ctx.scan_align_cycles = 0U;
     match_ctx.consec_mixed_rejects = 0U;
+    match_ctx.consec_pick_fails = 0U;
+    match_ctx.pending_hint.valid = false;
     match_ctx.wheel_wait.waiting = false;
 
     taskENTER_CRITICAL();
@@ -160,14 +178,23 @@ void match_step_obs_confirm(uint32_t now_ms)
     }
 
     mission_select_unlocked_opts_t opts;
-    match_build_select_opts(&opts);
+    match_build_select_opts(now_ms, &opts);
     if (mission_select_unlocked_target(&match_work.snap, &servo, now_ms,
                                        match_ctx.status.team_is_red,
                                        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts,
                                        &match_work.sel))
     {
+        if (match_ctx.confirm_hits > 0U &&
+            (match_work.sel.locked_class_id != match_ctx.confirm_last_class_id ||
+             fabsf(match_work.sel.geo.bearing_deg - match_ctx.confirm_last_bearing_deg) >
+                 MATCH_SAME_TARGET_BEARING_TOL_DEG))
+        {
+            match_ctx.confirm_hits = 0U;
+        }
         match_ctx.confirm_hits++;
         match_ctx.confirm_misses = 0U;
+        match_ctx.confirm_last_class_id = match_work.sel.locked_class_id;
+        match_ctx.confirm_last_bearing_deg = match_work.sel.geo.bearing_deg;
         match_ctx.target_class_id = match_work.sel.locked_class_id;
         match_ctx.target_capture_mask = match_work.sel.capture_mask;
         taskENTER_CRITICAL();
@@ -176,21 +203,15 @@ void match_step_obs_confirm(uint32_t now_ms)
 
         if (match_ctx.confirm_hits >= MISSION_MATCH_CONFIRM_FRAMES)
         {
-            if (!match_ctx.confirm_after_align &&
-                fabsf(match_work.sel.geo.bearing_deg) > MISSION_MATCH_ALIGN_DEADBAND_DEG)
-            {
-                heading_get_status(&match_work.heading);
-                const bool has_abs = match_work.heading.valid;
-                const float abs_yaw =
-                    has_abs ? (match_work.heading.yaw_rad +
-                               match_work.sel.geo.bearing_deg * MISSION_DEG_TO_RAD)
-                            : 0.0f;
-                enter_scan_align(match_work.sel.geo.bearing_deg, has_abs, abs_yaw, false, now_ms);
-            }
-            else
-            {
-                match_start_approach_unlocked(now_ms);
-            }
+            /* 静止视野内已连采 2 帧同一目标：保留目标 Hint 直接进 P0，由 P0 唯一一次精转后直冲。 */
+            heading_get_status(&match_work.heading);
+            const bool has_abs = match_work.heading.valid;
+            const float abs_yaw =
+                has_abs ? (match_work.heading.yaw_rad +
+                           match_work.sel.geo.bearing_deg * MISSION_DEG_TO_RAD)
+                        : 0.0f;
+            save_pending_hint(&match_work.sel, has_abs, abs_yaw);
+            match_start_approach_unlocked(now_ms);
         }
         return;
     }
@@ -281,13 +302,25 @@ void match_step_scan_field(uint32_t now_ms)
     }
 
     mission_select_unlocked_opts_t opts;
-    match_build_select_opts(&opts);
+    match_build_select_opts(now_ms, &opts);
     if (mission_select_unlocked_target(&match_work.snap, &servo, now_ms,
                                        match_ctx.status.team_is_red,
                                        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts,
                                        &match_work.sel))
     {
+        float bearing_now = match_work.sel.geo.bearing_deg;
+        (void)motion_history_compensate_bearing(capture_ms, now_ms,
+                                                match_work.sel.geo.bearing_deg, &bearing_now);
+        if (match_ctx.scan_hits > 0U &&
+            (match_work.sel.locked_class_id != match_ctx.scan_last_class_id ||
+             fabsf(bearing_now - match_ctx.scan_last_bearing_deg) >
+                 MATCH_SAME_TARGET_BEARING_TOL_DEG))
+        {
+            match_ctx.scan_hits = 0U;
+        }
         match_ctx.scan_hits++;
+        match_ctx.scan_last_class_id = match_work.sel.locked_class_id;
+        match_ctx.scan_last_bearing_deg = bearing_now;
         match_ctx.target_class_id = match_work.sel.locked_class_id;
         match_ctx.target_capture_mask = match_work.sel.capture_mask;
         taskENTER_CRITICAL();
@@ -296,16 +329,23 @@ void match_step_scan_field(uint32_t now_ms)
 
         if (match_ctx.scan_hits >= MISSION_MATCH_CONFIRM_FRAMES)
         {
-            float bearing_now = match_work.sel.geo.bearing_deg;
-            (void)motion_history_compensate_bearing(capture_ms, now_ms,
-                                                    match_work.sel.geo.bearing_deg, &bearing_now);
             heading_get_status(&match_work.heading);
             const bool has_abs = match_work.heading.valid;
             const float abs_yaw =
                 has_abs ? (match_work.heading.yaw_rad + bearing_now * MISSION_DEG_TO_RAD) : 0.0f;
+            save_pending_hint(&match_work.sel, has_abs, abs_yaw);
             match_ctx.scan_align_cycles++;
             chassis_brake_stop();
-            enter_scan_align(bearing_now, has_abs, abs_yaw, false, now_ms);
+            /* CCW 扫描中目标在 bearing >= -12° 时制动后仍稳留视场内，直接携 Hint 进 P0（省去 SCAN_ALIGN 与 OBS_CONFIRM）；
+             * 仅贴右边缘将滑出视场时走一次 SCAN_ALIGN 回拉后直进 P0。 */
+            if (bearing_now >= MATCH_SCAN_DIRECT_MIN_BEARING_DEG)
+            {
+                match_start_approach_unlocked(now_ms);
+            }
+            else
+            {
+                enter_scan_align(bearing_now, has_abs, abs_yaw, false, now_ms);
+            }
         }
     }
     else
@@ -341,7 +381,7 @@ void match_step_scan_align(uint32_t now_ms)
             }
             else
             {
-                match_enter_obs_confirm(true, now_ms);
+                match_start_approach_unlocked(now_ms);
             }
             return;
         }
@@ -379,7 +419,7 @@ void match_step_scan_align(uint32_t now_ms)
     }
     else
     {
-        match_enter_obs_confirm(true, now_ms);
+        match_start_approach_unlocked(now_ms);
     }
 }
 
@@ -493,7 +533,7 @@ void match_step_reposition(uint32_t now_ms)
         if (rem < 0.0f) { rem = 0.0f; }
         if (vision_geo_has_corridor_hazard(&match_work.snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
                                            VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, rem + 140.0f,
-                                           MISSION_UNLOCKED_BLUE_CORRIDOR_Y_MM, NULL))
+                                           MISSION_VEHICLE_BODY_HALF_Y_MM, NULL))
         {
             chassis_brake_stop();
             match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_END;

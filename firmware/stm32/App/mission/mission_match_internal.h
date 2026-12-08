@@ -36,6 +36,16 @@ typedef enum
 
 typedef struct
 {
+    bool active;
+    uint8_t class_id;
+    uint8_t fail_count;
+    float odom_x_mm;
+    float odom_y_mm;
+    uint32_t expire_ms;
+} match_fail_spot_t;
+
+typedef struct
+{
     mission_match_config_t cfg;
     mission_match_status_t status;
     mission_match_result_t pending_result;
@@ -50,10 +60,14 @@ typedef struct
     /* 观察与扫描对准状态 */
     uint8_t confirm_hits;
     uint8_t confirm_misses;
+    uint8_t confirm_last_class_id;
+    float confirm_last_bearing_deg;
     bool confirm_after_align;
     bool scan_spinning;
     uint32_t scan_spin_start_ms;
     uint8_t scan_hits;
+    uint8_t scan_last_class_id;
+    float scan_last_bearing_deg;
     uint8_t scan_align_cycles;
     float align_bearing_deg;
     bool align_has_abs_yaw;
@@ -64,6 +78,9 @@ typedef struct
     /* 当前趟选块与载荷状态 */
     uint8_t target_class_id;
     uint8_t target_capture_mask;
+    approach_p0_target_hint_t pending_hint;
+    uint8_t consec_pick_fails;
+    match_fail_spot_t fail_spots[MISSION_UNLOCKED_FAIL_SPOT_CAP];
     capture_p1_load_t pending_load;
     mission_deliver_profile_t pending_profile;
     uint8_t deliver_retries;
@@ -104,8 +121,9 @@ extern mission_match_work_t match_work;
 /* 核心编排原语（定义于 mission_match.c） */
 void match_enter_finish(mission_match_result_t res, uint32_t now_ms);
 bool match_require_wheels_released(uint32_t now_ms);
-void match_build_select_opts(mission_select_unlocked_opts_t *out_opts);
+void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *out_opts);
 void match_record_class_failure(uint8_t class_id);
+void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_mm, uint32_t now_ms);
 void match_start_approach_unlocked(uint32_t now_ms);
 void match_restart_opening_preserve_anchor(uint32_t now_ms);
 void match_start_deliver_pending(uint32_t now_ms);

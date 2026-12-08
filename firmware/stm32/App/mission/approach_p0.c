@@ -24,6 +24,8 @@
 #define APPROACH_DRIVE_MIN_TIMEOUT_MS 500U
 #define APPROACH_DRIVE_EXTRA_TIMEOUT_MS 1200U
 #define APPROACH_TURN_RELEASE_TIMEOUT_MS 300U
+#define APPROACH_HINT_MAX_BEARING_ERR_DEG 18.0f
+#define APPROACH_HINT_MAX_RANGE_ERR_MM 220.0f
 
 typedef struct
 {
@@ -33,6 +35,7 @@ typedef struct
     bool first_trip;
     bool unlocked_mode;
     mission_select_unlocked_opts_t unlocked_opts;
+    approach_p0_target_hint_t hint;
     bool turn_waiting_release;
     bool saw_moving_before_lock;
     uint32_t turn_release_ms;
@@ -54,6 +57,7 @@ static mission_select_unlocked_result_t work_unlocked_sel;
 static vision_base_nav_t work_base_nav;
 static wheel_io_status_t work_wheel;
 static chassis_status_t work_chassis;
+static heading_status_t work_heading;
 
 static void publish_finish(approach_p0_result_t result, uint32_t now_ms)
 {
@@ -172,6 +176,245 @@ static bool has_ray_blue_hazard(const vision_snapshot_t *snap, const servo_statu
     return false;
 }
 
+/* 解锁态两段式阶梯蓝块走廊检测（选块/P0预检/P0行进共用整车几何：前铲宽体 112 mm + 闭合爪窄段 68 mm）。 */
+static bool has_two_stage_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                      uint32_t now_ms, float ray_angle_rad,
+                                      float body_max_x_mm, float claw_max_x_mm)
+{
+    if (snap == NULL || servo == NULL || !snap->fresh ||
+        snap->link_state != VISION_LINK_OK_TARGETS ||
+        vision_geo_is_settling(servo, now_ms))
+    {
+        return false;
+    }
+
+    const uint16_t img_w = snap->detection.img_w;
+    const uint16_t img_h = snap->detection.img_h;
+    if (img_w == 0U || img_h == 0U)
+    {
+        return false;
+    }
+
+    const float c = cosf(ray_angle_rad);
+    const float s = sinf(ray_angle_rad);
+    const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
+                              ? snap->detection.target_count
+                              : VISION_MAX_TARGETS;
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *tgt = &snap->detection.targets[i];
+        if (tgt->class_id != VISION_CLASS_BLUE_CUBE ||
+            tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
+        {
+            continue;
+        }
+        const float max_u = (float)(img_w - 1U);
+        float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
+        const bool bottom_clipped = (v_bot >= (float)img_h - 4.0f);
+        if (v_bot > (float)(img_h - 1U))
+        {
+            v_bot = (float)(img_h - 1U);
+        }
+
+        float u_l = (float)tgt->cx - 0.5f * (float)tgt->w;
+        float u_r = (float)tgt->cx + 0.5f * (float)tgt->w;
+        if (u_l < 0.0f) { u_l = 0.0f; }
+        if (u_r > max_u) { u_r = max_u; }
+        const float sample_u[3] = {u_l, (float)tgt->cx, u_r};
+        float rx[3];
+        float ry[3];
+        uint8_t n_pts = 0U;
+        for (uint8_t k = 0U; k < 3U; k++)
+        {
+            vision_geo_point_t pt;
+            const vision_geo_status_t st =
+                vision_geo_project_pixel(servo->gimbal_pose, img_w, img_h, sample_u[k], v_bot, &pt);
+            if (vision_geo_is_valid(st) && pt.x_mm > 0.0f)
+            {
+                rx[n_pts] = pt.x_mm * c + pt.y_mm * s;
+                ry[n_pts] = -pt.x_mm * s + pt.y_mm * c;
+                n_pts++;
+            }
+        }
+        const float eff_body_max =
+            (bottom_clipped && body_max_x_mm < VISION_GEO_MAX_X_MM)
+                ? VISION_GEO_MAX_X_MM
+                : body_max_x_mm;
+        const float eff_claw_max =
+            (bottom_clipped && claw_max_x_mm < VISION_GEO_MAX_X_MM)
+                ? VISION_GEO_MAX_X_MM
+                : claw_max_x_mm;
+        if (n_pts == 1U)
+        {
+            if (mission_segment_hits_two_stage_corridor(rx[0], ry[0], rx[0], ry[0],
+                                                        eff_body_max, MISSION_VEHICLE_BODY_HALF_Y_MM,
+                                                        eff_claw_max,
+                                                        MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM))
+            {
+                return true;
+            }
+        }
+        else
+        {
+            for (uint8_t k = 0U; k + 1U < n_pts; k++)
+            {
+                if (mission_segment_hits_two_stage_corridor(rx[k], ry[k], rx[k + 1U], ry[k + 1U],
+                                                            eff_body_max,
+                                                            MISSION_VEHICLE_BODY_HALF_Y_MM,
+                                                            eff_claw_max,
+                                                            MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool point_in_any_base_box(const vision_snapshot_t *snap, uint8_t count, bool team_is_red,
+                                  int32_t cx, int32_t bot)
+{
+    const uint8_t own_cls = team_is_red ? VISION_CLASS_RED_BASE : VISION_CLASS_BLUE_BASE;
+    const uint8_t opp_cls = team_is_red ? VISION_CLASS_BLUE_BASE : VISION_CLASS_RED_BASE;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if ((t->class_id != own_cls && t->class_id != opp_cls) ||
+            t->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE ||
+            t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        int32_t l = (int32_t)t->cx - (int32_t)(t->w / 2U);
+        int32_t r = l + (int32_t)t->w;
+        int32_t top = (int32_t)t->cy - (int32_t)(t->h / 2U);
+        int32_t b = top + (int32_t)t->h;
+        if (t->class_id == opp_cls)
+        {
+            const int32_t pw = ((int32_t)t->w * (int32_t)MISSION_OPENING_OPP_BASE_EXP_PCT + 50) / 100;
+            const int32_t ph = ((int32_t)t->h * (int32_t)MISSION_OPENING_OPP_BASE_EXP_PCT + 50) / 100;
+            l -= pw;
+            r += pw;
+            top -= ph;
+            b += ph;
+        }
+        else
+        {
+            const int32_t pw = ((int32_t)t->w * (int32_t)MISSION_OPENING_OWN_BASE_EXP_X_PCT + 50) / 100;
+            const int32_t pb = ((int32_t)t->h * (int32_t)MISSION_OPENING_OWN_BASE_EXP_BOT_PCT + 50) / 100;
+            l -= pw;
+            r += pw;
+            b += pb;
+        }
+        if (cx >= l && cx <= r && bot >= top && bot <= b)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 按扫描传递的目标 Hint 在当前帧中优先锚定同一目标，消除重复选块与跨块跳变。 */
+static bool match_hinted_target(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                uint32_t now_ms, bool team_is_red,
+                                const approach_p0_target_hint_t *hint,
+                                uint8_t *cls_out, float *x_out, float *y_out)
+{
+    if (snap == NULL || servo == NULL || hint == NULL || !hint->valid)
+    {
+        return false;
+    }
+
+    float exp_bearing_deg = 0.0f;
+    if (hint->has_abs_yaw)
+    {
+        heading_get_status(&work_heading);
+        if (work_heading.valid)
+        {
+            exp_bearing_deg = mission_wrap_deg_180(
+                (hint->target_yaw_rad - work_heading.yaw_rad) * MISSION_RAD_TO_DEG);
+        }
+    }
+
+    const bool is_pair_hint = (hint->pick_kind == MISSION_PICK_GREEN_GREEN ||
+                               hint->pick_kind == MISSION_PICK_GREEN_BLACK ||
+                               hint->pick_kind == MISSION_PICK_BLACK_BLACK);
+    if (is_pair_hint &&
+        mission_select_unlocked_target(snap, servo, now_ms, team_is_red,
+                                       VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                       &ctx.unlocked_opts, &work_unlocked_sel))
+    {
+        const float b_err = fabsf(work_unlocked_sel.geo.bearing_deg - exp_bearing_deg);
+        const float r_err = fabsf(work_unlocked_sel.geo.range_mm - hint->expected_range_mm);
+        if ((work_unlocked_sel.kind == hint->pick_kind ||
+             work_unlocked_sel.locked_class_id == hint->class_id) &&
+            b_err <= APPROACH_HINT_MAX_BEARING_ERR_DEG &&
+            r_err <= APPROACH_HINT_MAX_RANGE_ERR_MM)
+        {
+            *cls_out = work_unlocked_sel.locked_class_id;
+            *x_out = work_unlocked_sel.geo.x_mm;
+            *y_out = work_unlocked_sel.geo.y_mm;
+            return true;
+        }
+    }
+
+    const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
+                              ? snap->detection.target_count
+                              : VISION_MAX_TARGETS;
+    const uint8_t mask = (hint->capture_mask != 0U)
+                             ? (uint8_t)(hint->capture_mask & VISION_MASK_SAFE_OBJECTS)
+                             : VISION_MASK_SAFE_OBJECTS;
+    bool found = false;
+    float best_cost = 1.0e9f;
+
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *t = &snap->detection.targets[i];
+        if (t->class_id > VISION_CLASS_BLACK_PYRAMID ||
+            t->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE ||
+            t->w == 0U || t->h == 0U)
+        {
+            continue;
+        }
+        const uint8_t bit = (uint8_t)(1U << t->class_id);
+        if ((mask & bit) == 0U)
+        {
+            continue;
+        }
+        const int32_t bot = (int32_t)t->cy + (int32_t)(t->h / 2U);
+        if (point_in_any_base_box(snap, count, team_is_red, (int32_t)t->cx, bot))
+        {
+            continue;
+        }
+        vision_geo_point_t pt;
+        const vision_geo_status_t st = vision_geo_project_target(
+            servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &pt);
+        if (!vision_geo_is_valid(st) || pt.x_mm <= 0.0f || pt.x_mm > MISSION_UNLOCKED_MAX_X_MM)
+        {
+            continue;
+        }
+        const float b_err = fabsf(pt.bearing_deg - exp_bearing_deg);
+        const float r_err = fabsf(pt.range_mm - hint->expected_range_mm);
+        if (b_err > APPROACH_HINT_MAX_BEARING_ERR_DEG || r_err > APPROACH_HINT_MAX_RANGE_ERR_MM)
+        {
+            continue;
+        }
+        const float cls_pen = (t->class_id == hint->class_id) ? 0.0f : 40.0f;
+        const float cost = r_err + 8.0f * b_err + cls_pen;
+        if (!found || cost < best_cost)
+        {
+            found = true;
+            best_cost = cost;
+            *cls_out = t->class_id;
+            *x_out = pt.x_mm;
+            *y_out = pt.y_mm;
+        }
+    }
+    return found;
+}
+
 static bool has_opp_base_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                 uint32_t now_ms, bool team_is_red)
 {
@@ -274,18 +517,30 @@ static void step_locking(uint32_t now_ms)
     }
     else if (ctx.unlocked_mode)
     {
-        /* M6 解锁后模式复用两级效用选块（含基地禁区、蓝块闸门、橙块隔离与天然双收）。 */
-        if (!mission_select_unlocked_target(&work_snap, &servo, now_ms, ctx.status.team_is_red,
-                                            VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                            &ctx.unlocked_opts, &work_unlocked_sel))
+        /* M6 解锁后：优先按扫描 Hint 直接锚定同一目标不跳变；目标消失时自动回退效用选块。 */
+        if (ctx.hint.valid &&
+            match_hinted_target(&work_snap, &servo, now_ms, ctx.status.team_is_red, &ctx.hint,
+                                &cand_class_id, &cand_x_mm, &cand_y_mm))
+        {
+            ctx.status.capture_mask = (ctx.hint.capture_mask != 0U)
+                                          ? ctx.hint.capture_mask
+                                          : VISION_MASK_SAFE_OBJECTS;
+            ctx.status.pick_kind = ctx.hint.pick_kind;
+        }
+        else if (mission_select_unlocked_target(&work_snap, &servo, now_ms, ctx.status.team_is_red,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                                &ctx.unlocked_opts, &work_unlocked_sel))
+        {
+            cand_class_id = work_unlocked_sel.locked_class_id;
+            cand_x_mm = work_unlocked_sel.geo.x_mm;
+            cand_y_mm = work_unlocked_sel.geo.y_mm;
+            ctx.status.capture_mask = work_unlocked_sel.capture_mask;
+            ctx.status.pick_kind = work_unlocked_sel.kind;
+        }
+        else
         {
             return;
         }
-        cand_class_id = work_unlocked_sel.locked_class_id;
-        cand_x_mm = work_unlocked_sel.geo.x_mm;
-        cand_y_mm = work_unlocked_sel.geo.y_mm;
-        ctx.status.capture_mask = work_unlocked_sel.capture_mask;
-        ctx.status.pick_kind = work_unlocked_sel.kind;
     }
     else
     {
@@ -348,18 +603,31 @@ static void step_locking(uint32_t now_ms)
     ctx.status.remaining_mm = drive_mm;
     taskEXIT_CRITICAL();
 
-    /* 启动前安全预检：走廊蓝块或对方基地过近时直接拒绝发车（含小距原地转向扫掠及目标前重叠区）。 */
+    /* 启动前安全预检：首趟维持 125 mm 单段严控；解锁态切换为与选块同构的两段式阶梯走廊（前铲 112 + 闭爪 68）。 */
     if (drive_mm > MISSION_APPROACH_MIN_DRIVE_MM ||
         fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG)
     {
-        const float max_x = drive_mm + MISSION_APPROACH_OVERLAP_X_MM + 40.0f;
-        const bool blue_hazard =
-            (fabsf(turn_deg) <= MISSION_APPROACH_TURN_DEADBAND_DEG)
-                ? vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
-                                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                                 max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL)
-                : has_ray_blue_hazard(&work_snap, &servo, now_ms, turn_rad, max_x,
-                                      MISSION_APPROACH_CORRIDOR_HALF_Y_MM);
+        bool blue_hazard = false;
+        if (ctx.unlocked_mode)
+        {
+            const float body_max_x =
+                drive_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_STATIC_MARGIN_MM;
+            const float claw_max_x =
+                drive_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_STATIC_MARGIN_MM;
+            blue_hazard = has_two_stage_blue_hazard(&work_snap, &servo, now_ms, turn_rad,
+                                                    body_max_x, claw_max_x);
+        }
+        else
+        {
+            const float max_x = drive_mm + MISSION_APPROACH_OVERLAP_X_MM + 40.0f;
+            blue_hazard =
+                (fabsf(turn_deg) <= MISSION_APPROACH_TURN_DEADBAND_DEG)
+                    ? vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+                                                     VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                                     max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL)
+                    : has_ray_blue_hazard(&work_snap, &servo, now_ms, turn_rad, max_x,
+                                          MISSION_APPROACH_CORRIDOR_HALF_Y_MM);
+        }
         if (blue_hazard)
         {
             publish_finish(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
@@ -504,11 +772,26 @@ static void step_driving(uint32_t now_ms)
         return;
     }
 
-    /* 哨兵 1：蓝块走廊侵入（覆盖至目标前重叠区及延迟裕量，并含贴底边与宽框侧缘侵入）。 */
-    const float corridor_max_x = rem + MISSION_APPROACH_OVERLAP_X_MM + 60.0f;
-    if (vision_geo_has_corridor_hazard(&work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
-                                       VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                       corridor_max_x, MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL))
+    /* 哨兵 1：蓝块走廊侵入（首趟保持 125 mm 单段严控；解锁态用两段式阶梯走廊 + 70 mm 动态制动延迟余量）。 */
+    bool drive_blue_hazard = false;
+    if (ctx.unlocked_mode)
+    {
+        const float body_max_x =
+            rem + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_DYNAMIC_MARGIN_MM;
+        const float claw_max_x =
+            rem + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_DYNAMIC_MARGIN_MM;
+        drive_blue_hazard = has_two_stage_blue_hazard(&work_snap, &servo, now_ms, 0.0f,
+                                                      body_max_x, claw_max_x);
+    }
+    else
+    {
+        const float corridor_max_x = rem + MISSION_APPROACH_OVERLAP_X_MM + 60.0f;
+        drive_blue_hazard = vision_geo_has_corridor_hazard(
+            &work_snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+            VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, corridor_max_x,
+            MISSION_APPROACH_CORRIDOR_HALF_Y_MM, NULL);
+    }
+    if (drive_blue_hazard)
     {
         trigger_brake_and_wait(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
         return;
@@ -621,7 +904,7 @@ void approach_p0_init(void)
 
 static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, bool first_trip,
                            bool unlocked_mode, const mission_select_unlocked_opts_t *unlocked_opts,
-                           uint32_t now_ms)
+                           const approach_p0_target_hint_t *hint, uint32_t now_ms)
 {
     /* 安全硬约束：强制屏蔽蓝块，并拒绝非法掩码或超限速度。 */
     if ((class_mask & VISION_MASK_BLUE_ONLY) != 0U ||
@@ -661,6 +944,10 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
     {
         ctx.unlocked_opts = *unlocked_opts;
     }
+    if (unlocked_mode && hint != NULL && hint->valid)
+    {
+        ctx.hint = *hint;
+    }
     ctx.unlocked_opts.class_mask = class_mask;
     ctx.status.state = APPROACH_P0_LOCKING;
     ctx.status.result = APPROACH_P0_RES_NONE;
@@ -684,21 +971,28 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
 
 bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms)
 {
-    return start_internal(class_mask, v_mm_s, team_is_red, false, false, NULL, now_ms);
+    return start_internal(class_mask, v_mm_s, team_is_red, false, false, NULL, NULL, now_ms);
 }
 
 bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms)
 {
-    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, false, NULL, now_ms);
+    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, false, NULL, NULL, now_ms);
 }
 
 bool approach_p0_start_unlocked(const mission_select_unlocked_opts_t *opts, float v_mm_s,
                                 bool team_is_red, uint32_t now_ms)
 {
+    return approach_p0_start_unlocked_hint(opts, NULL, v_mm_s, team_is_red, now_ms);
+}
+
+bool approach_p0_start_unlocked_hint(const mission_select_unlocked_opts_t *opts,
+                                     const approach_p0_target_hint_t *hint,
+                                     float v_mm_s, bool team_is_red, uint32_t now_ms)
+{
     const uint8_t mask = (opts != NULL && opts->class_mask != 0U)
                              ? (uint8_t)(opts->class_mask & VISION_MASK_SAFE_OBJECTS)
                              : VISION_MASK_SAFE_OBJECTS;
-    return start_internal(mask, v_mm_s, team_is_red, false, true, opts, now_ms);
+    return start_internal(mask, v_mm_s, team_is_red, false, true, opts, hint, now_ms);
 }
 
 void approach_p0_abort(void)

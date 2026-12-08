@@ -132,6 +132,49 @@ static void report_capture(char *response, size_t capacity)
              (unsigned long)st.elapsed_ms);
 }
 
+static void report_ring_config(char *response, size_t capacity)
+{
+    capture_p1_ring_config_t c;
+    capture_p1_get_ring_config(&c);
+    snprintf(response, capacity,
+             "OK capture cfg ring_cx=%ld ring_cy=%ld ring_rx=%ld ring_ry=%ld "
+             "blue_rx=%ld blue_ry=%ld\r\n",
+             round_l(c.ring_cx_mm), round_l(c.ring_cy_mm),
+             round_l(c.ring_rx_mm), round_l(c.ring_ry_mm),
+             round_l(c.blue_rx_mm), round_l(c.blue_ry_mm));
+}
+
+static bool execute_set(const char *param, const char *val_str, char *response, size_t capacity)
+{
+    float val = 0.0f;
+    if (param == NULL || val_str == NULL || !parse_float(val_str, &val))
+    {
+        snprintf(response, capacity,
+                 "ERR capture set; params: ring_cx|ring_cy|ring_rx|ring_ry|blue_rx|blue_ry <mm>\r\n");
+        return true;
+    }
+    capture_p1_ring_config_t c;
+    capture_p1_get_ring_config(&c);
+    if (strcmp(param, "ring_cx") == 0) { c.ring_cx_mm = val; }
+    else if (strcmp(param, "ring_cy") == 0) { c.ring_cy_mm = val; }
+    else if (strcmp(param, "ring_rx") == 0) { c.ring_rx_mm = val; }
+    else if (strcmp(param, "ring_ry") == 0) { c.ring_ry_mm = val; }
+    else if (strcmp(param, "blue_rx") == 0) { c.blue_rx_mm = val; }
+    else if (strcmp(param, "blue_ry") == 0) { c.blue_ry_mm = val; }
+    else
+    {
+        snprintf(response, capacity, "ERR unknown capture param\r\n");
+        return true;
+    }
+    if (!capture_p1_set_ring_config(&c))
+    {
+        snprintf(response, capacity, "ERR capture set value out of safe range\r\n");
+        return true;
+    }
+    report_ring_config(response, capacity);
+    return true;
+}
+
 void capture_commands_init(void)
 {
     taskENTER_CRITICAL();
@@ -227,6 +270,17 @@ bool capture_commands_execute(char *line, uint32_t now_ms, char *response, size_
     {
         report_capture(response, capacity);
         return true;
+    }
+
+    if (action != NULL && strcmp(action, "cfg") == 0 && arg1 == NULL)
+    {
+        report_ring_config(response, capacity);
+        return true;
+    }
+
+    if (action != NULL && strcmp(action, "set") == 0 && arg3 == NULL)
+    {
+        return execute_set(arg1, arg2, response, capacity);
     }
 
     if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
@@ -382,6 +436,7 @@ bool capture_commands_execute(char *line, uint32_t now_ms, char *response, size_
 
     snprintf(response, capacity,
              "ERR unknown capture command; use: capture start [safe|green|orange|black] [first|unlock] | "
-             "capture auto [safe|green|orange|black] [v_mm_s] [first|unlock] | capture stop | capture get\r\n");
+             "capture auto [safe|green|orange|black] [v_mm_s] [first|unlock] | "
+             "capture stop | capture get | capture cfg | capture set <param> <mm>\r\n");
     return true;
 }

@@ -51,6 +51,16 @@ typedef struct
 
 typedef struct
 {
+    float ring_cx_mm; /* 椭圆环心 X（默认 119.0，安全范围 80..160） */
+    float ring_cy_mm; /* 椭圆环心 Y（默认 0.0，安全范围 -30..30） */
+    float ring_rx_mm; /* 普通物块 X 半轴（默认 35.0，安全范围 15..70） */
+    float ring_ry_mm; /* 普通物块 Y 半轴（默认 53.0，安全范围 25..80） */
+    float blue_rx_mm; /* 蓝块 X 半轴（默认 38.0，安全范围 15..70） */
+    float blue_ry_mm; /* 蓝块 Y 半轴（默认 55.0，安全范围 25..80） */
+} capture_p1_ring_config_t;
+
+typedef struct
+{
     capture_p1_state_t state;
     capture_p1_result_t result;
     uint8_t class_mask;
@@ -69,6 +79,10 @@ typedef struct
 } capture_p1_status_t;
 
 void capture_p1_init(void);
+
+/* 读写 P1 闭爪椭圆复检几何参数（线程安全，供串口 capture cfg/set 现场标定）。 */
+void capture_p1_get_ring_config(capture_p1_ring_config_t *out);
+bool capture_p1_set_ring_config(const capture_p1_ring_config_t *cfg);
 
 /* 启动 P1 静止定距进爪与双检围拢：强制屏蔽蓝块；first_trip=true 时仅允许绿块掩码。 */
 bool capture_p1_start(uint8_t class_mask, bool first_trip, uint32_t now_ms);

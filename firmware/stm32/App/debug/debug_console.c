@@ -383,7 +383,7 @@ static void execute_line(char *line)
         write_text("OK help[3/4]: imu get | imu rate <0..200> | mode get | qspi get | "
                    "servo get | servo gimbal <p0|p1|off> | servo gripper <open|closed|off> | "
                    "vision get/base/stream/stat/cfg | motion get\r\n");
-        write_text("OK help[4/4]: approach start/stop/get | capture start/auto/stop/get | "
+        write_text("OK help[4/4]: approach start/stop/get | capture start/auto/stop/get/cfg/set | "
                    "deliver start/push/auto/stop/get/cfg/set/anchor | "
                    "mission run/first/stat/corner/stop/get/cfg/set/match\r\n");
     }

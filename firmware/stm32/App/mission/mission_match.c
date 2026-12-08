@@ -103,7 +103,7 @@ bool match_require_wheels_released(uint32_t now_ms)
     return false;
 }
 
-void match_build_select_opts(mission_select_unlocked_opts_t *out_opts)
+void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *out_opts)
 {
     if (out_opts == NULL)
     {
@@ -112,10 +112,40 @@ void match_build_select_opts(mission_select_unlocked_opts_t *out_opts)
     memset(out_opts, 0, sizeof(*out_opts));
     out_opts->class_mask = VISION_MASK_SAFE_OBJECTS;
     out_opts->p_deliver_black = match_ctx.cfg.p_deliver_black;
-    for (unsigned i = 0U; i < 4U; i++)
+
+    /* 按具体局部失败点过滤（15 s TTL），不再把单点失败连坐至全场地同类高分块。 */
+    float px = 0.0f;
+    float py = 0.0f;
+    float pyaw = 0.0f;
+    const bool has_pose = motion_history_get_local_pose(&px, &py, &pyaw);
+    const float c = has_pose ? cosf(pyaw) : 1.0f;
+    const float s = has_pose ? sinf(pyaw) : 0.0f;
+
+    for (unsigned i = 0U; i < MISSION_UNLOCKED_FAIL_SPOT_CAP; i++)
     {
-        out_opts->class_fail_count[i] = match_ctx.status.class_fail_count[i];
+        match_fail_spot_t *sp = &match_ctx.fail_spots[i];
+        if (!sp->active)
+        {
+            continue;
+        }
+        if ((int32_t)(now_ms - sp->expire_ms) >= 0)
+        {
+            sp->active = false;
+            continue;
+        }
+        if (has_pose && out_opts->fail_spot_count < MISSION_UNLOCKED_FAIL_SPOT_CAP)
+        {
+            const float dx = sp->odom_x_mm - px;
+            const float dy = sp->odom_y_mm - py;
+            out_opts->fail_spots[out_opts->fail_spot_count++] = (mission_fail_spot_body_t){
+                .class_id = sp->class_id,
+                .fail_count = sp->fail_count,
+                .x_mm = dx * c + dy * s,
+                .y_mm = -dx * s + dy * c
+            };
+        }
     }
+
     if (match_ctx.status.remaining_ms <= MISSION_MATCH_ENDGAME_FILTER_MS)
     {
         float max_s = (float)match_ctx.status.remaining_ms * 0.001f - MISSION_MATCH_ENDGAME_MARGIN_S;
@@ -137,12 +167,87 @@ void match_record_class_failure(uint8_t class_id)
     }
 }
 
+void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_mm, uint32_t now_ms)
+{
+    match_record_class_failure(class_id);
+    if (class_id >= 4U || !isfinite(body_x_mm) || !isfinite(body_y_mm) || body_x_mm <= 0.0f)
+    {
+        return;
+    }
+    float px = 0.0f;
+    float py = 0.0f;
+    float pyaw = 0.0f;
+    if (!motion_history_get_local_pose(&px, &py, &pyaw))
+    {
+        return;
+    }
+    const float ox = px + body_x_mm * cosf(pyaw) - body_y_mm * sinf(pyaw);
+    const float oy = py + body_x_mm * sinf(pyaw) + body_y_mm * cosf(pyaw);
+    const float r2 = MISSION_UNLOCKED_FAIL_SPOT_RADIUS_MM * MISSION_UNLOCKED_FAIL_SPOT_RADIUS_MM;
+
+    unsigned target_slot = MISSION_UNLOCKED_FAIL_SPOT_CAP;
+    unsigned free_slot = MISSION_UNLOCKED_FAIL_SPOT_CAP;
+    unsigned oldest_slot = 0U;
+    for (unsigned i = 0U; i < MISSION_UNLOCKED_FAIL_SPOT_CAP; i++)
+    {
+        match_fail_spot_t *sp = &match_ctx.fail_spots[i];
+        if (!sp->active || (int32_t)(now_ms - sp->expire_ms) >= 0)
+        {
+            sp->active = false;
+            if (free_slot == MISSION_UNLOCKED_FAIL_SPOT_CAP)
+            {
+                free_slot = i;
+            }
+            continue;
+        }
+        if (sp->class_id == class_id)
+        {
+            const float dx = ox - sp->odom_x_mm;
+            const float dy = oy - sp->odom_y_mm;
+            if (dx * dx + dy * dy <= r2)
+            {
+                target_slot = i;
+                break;
+            }
+        }
+        if ((int32_t)(sp->expire_ms - match_ctx.fail_spots[oldest_slot].expire_ms) < 0)
+        {
+            oldest_slot = i;
+        }
+    }
+
+    if (target_slot < MISSION_UNLOCKED_FAIL_SPOT_CAP)
+    {
+        match_fail_spot_t *sp = &match_ctx.fail_spots[target_slot];
+        if (sp->fail_count < 255U)
+        {
+            sp->fail_count++;
+        }
+        sp->odom_x_mm = ox;
+        sp->odom_y_mm = oy;
+        sp->expire_ms = now_ms + MISSION_UNLOCKED_FAIL_SPOT_TTL_MS;
+        return;
+    }
+
+    const unsigned slot = (free_slot < MISSION_UNLOCKED_FAIL_SPOT_CAP) ? free_slot : oldest_slot;
+    match_ctx.fail_spots[slot] = (match_fail_spot_t){
+        .active = true,
+        .class_id = class_id,
+        .fail_count = 1U,
+        .odom_x_mm = ox,
+        .odom_y_mm = oy,
+        .expire_ms = now_ms + MISSION_UNLOCKED_FAIL_SPOT_TTL_MS
+    };
+}
+
 void match_start_approach_unlocked(uint32_t now_ms)
 {
     mission_select_unlocked_opts_t opts;
-    match_build_select_opts(&opts);
-    if (!approach_p0_start_unlocked(&opts, MISSION_V_APPROACH_MM_S,
-                                    match_ctx.status.team_is_red, now_ms))
+    match_build_select_opts(now_ms, &opts);
+    const approach_p0_target_hint_t *hint =
+        match_ctx.pending_hint.valid ? &match_ctx.pending_hint : NULL;
+    if (!approach_p0_start_unlocked_hint(&opts, hint, MISSION_V_APPROACH_MM_S,
+                                         match_ctx.status.team_is_red, now_ms))
     {
         match_enter_finish(MATCH_RES_FAULT, now_ms);
         return;
@@ -282,8 +387,10 @@ static void step_opening(uint32_t now_ms)
         taskEXIT_CRITICAL();
         match_ctx.consec_unsticks = 0U;
         match_ctx.consec_mixed_rejects = 0U;
+        match_ctx.consec_pick_fails = 0U;
         match_ctx.deliver_retries = 0U;
         match_ctx.repos_cycle = 0U;
+        match_ctx.pending_hint.valid = false;
         match_enter_obs_confirm(false, now_ms);
         return;
     }
@@ -316,6 +423,7 @@ static void step_approach(uint32_t now_ms)
         match_ctx.target_class_id = ap.locked_class_id;
         match_ctx.target_capture_mask =
             (ap.capture_mask != 0U) ? ap.capture_mask : VISION_MASK_SAFE_OBJECTS;
+        match_ctx.pending_hint.valid = false;
         taskENTER_CRITICAL();
         match_ctx.status.last_pick_kind = ap.pick_kind;
         taskEXIT_CRITICAL();
@@ -332,9 +440,31 @@ static void step_approach(uint32_t now_ms)
         return;
     }
 
-    match_record_class_failure(ap.locked_class_id);
+    if (ap.locked_x_mm > 10.0f)
+    {
+        match_record_spot_failure(ap.locked_class_id, ap.locked_x_mm, ap.locked_y_mm, now_ms);
+    }
+    else if (match_ctx.pending_hint.valid && match_ctx.pending_hint.expected_range_mm > 10.0f)
+    {
+        match_record_spot_failure(match_ctx.pending_hint.class_id,
+                                  match_ctx.pending_hint.expected_range_mm, 0.0f, now_ms);
+    }
+    else
+    {
+        match_record_class_failure(ap.locked_class_id);
+    }
+    match_ctx.pending_hint.valid = false;
     match_ctx.consec_unsticks = 0U;
-    match_enter_scan_field(now_ms);
+    match_ctx.consec_pick_fails++;
+    if (match_ctx.consec_pick_fails >= 3U)
+    {
+        match_enter_reposition(now_ms);
+    }
+    else
+    {
+        /* 失败后优先就地快速观察当前视野，若有其他可用目标立即切换，避免无意义原地转圈。 */
+        match_enter_obs_confirm(false, now_ms);
+    }
 }
 
 static void step_capture(uint32_t now_ms)
@@ -366,21 +496,35 @@ static void step_capture(uint32_t now_ms)
         match_ctx.pending_load = cp.load;
         match_ctx.pending_profile = prof;
         match_ctx.deliver_retries = 0U;
+        match_ctx.consec_pick_fails = 0U;
+        match_ctx.consec_mixed_rejects = 0U;
         match_start_deliver_pending(now_ms);
         return;
     }
 
-    match_record_class_failure(match_ctx.target_class_id);
+    const bool backed_out = (cp.result == CAPTURE_P1_RES_MIXED_REJECTED ||
+                             cp.result == CAPTURE_P1_RES_BLUE_REJECTED);
+    const float fail_x = backed_out
+                             ? (MISSION_CAPTURE_REJECT_BACK_MM + MISSION_CAPTURE_RING_CX_MM)
+                             : ((cp.locked_x_mm > 10.0f) ? cp.locked_x_mm : 150.0f);
+    const float fail_y = backed_out ? 0.0f : cp.locked_y_mm;
+    match_record_spot_failure(match_ctx.target_class_id, fail_x, fail_y, now_ms);
+    match_ctx.pending_hint.valid = false;
+    match_ctx.consec_pick_fails++;
+
     servo_status_t servo;
     servo_get_status(&servo);
     if (servo.gripper_state == SERVO_GRIPPER_OPEN)
     {
-        /* 预检或进爪途中遇蓝块等未走完拒收倒车时，必须保持开爪倒车脱离后再闭爪进扫描。 */
+        /* 预检或进爪途中遇蓝块等未走完拒收倒车时，必须保持开爪倒车脱离后再闭爪观察/扫描。 */
         enter_retry_back(false, true, now_ms);
+    }
+    else if (match_ctx.consec_pick_fails >= 3U)
+    {
+        match_enter_reposition(now_ms);
     }
     else if (cp.result == CAPTURE_P1_RES_MIXED_REJECTED)
     {
-        /* 真混抓松爪倒车脱离后主动偏转 45° 避开正前方同一坨块；连续 2 次混抓拒收则直接换位。 */
         match_ctx.consec_mixed_rejects++;
         if (match_ctx.consec_mixed_rejects >= 2U)
         {
@@ -388,14 +532,13 @@ static void step_capture(uint32_t now_ms)
         }
         else
         {
-            const float avoid_deg = 45.0f * (float)match_ctx.unstick_turn_sign;
-            match_ctx.unstick_turn_sign = (int8_t)(-match_ctx.unstick_turn_sign);
-            match_enter_avoid_turn(avoid_deg, now_ms);
+            /* 混抓松爪倒车脱离后优先就地观察视野内其他可用目标（刚失败位置已按位降权）。 */
+            match_enter_obs_confirm(false, now_ms);
         }
     }
     else
     {
-        match_enter_scan_field(now_ms);
+        match_enter_obs_confirm(false, now_ms);
     }
 }
 
@@ -432,8 +575,10 @@ static void step_deliver(uint32_t now_ms)
 
         match_ctx.consec_unsticks = 0U;
         match_ctx.consec_mixed_rejects = 0U;
+        match_ctx.consec_pick_fails = 0U;
         match_ctx.deliver_retries = 0U;
         match_ctx.repos_cycle = 0U;
+        match_ctx.pending_hint.valid = false;
         match_enter_obs_confirm(false, now_ms);
         return;
     }
@@ -518,9 +663,13 @@ static void step_retry_back(uint32_t now_ms)
     {
         match_start_deliver_pending(now_ms);
     }
+    else if (match_ctx.consec_pick_fails >= 3U)
+    {
+        match_enter_reposition(now_ms);
+    }
     else
     {
-        match_enter_scan_field(now_ms);
+        match_enter_obs_confirm(false, now_ms);
     }
 }
 

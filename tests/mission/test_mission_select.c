@@ -245,18 +245,64 @@ int main(void)
                ures.capture_mask == (VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY));
     }
 
-    /* 10. M6 橙块 90 mm 伴生硬淘汰与蓝块 120 mm/走廊拦截。 */
+    /* 10. M6 两段式阶梯走廊 + 邻近蓝块 0.90 软降权（单块与双物资）+ 近距伴生 0.55 软降权。 */
     {
+        /* 10a. 两段式走廊几何纯函数单测：前铲段 [0, 381]x112 命中，爪侧 (420, 90) 放行，窄爪段 (420, 60) 命中。 */
+        assert(mission_segment_hits_two_stage_corridor(250.0f, 95.0f, 250.0f, 105.0f,
+                                                       381.0f, 112.0f, 476.0f, 68.0f));
+        assert(!mission_segment_hits_two_stage_corridor(420.0f, 80.0f, 420.0f, 100.0f,
+                                                        381.0f, 112.0f, 476.0f, 68.0f));
+        assert(mission_segment_hits_two_stage_corridor(420.0f, 55.0f, 420.0f, 75.0f,
+                                                       381.0f, 112.0f, 476.0f, 68.0f));
+        assert(!mission_segment_hits_two_stage_corridor(500.0f, 0.0f, 520.0f, 0.0f,
+                                                        381.0f, 112.0f, 476.0f, 68.0f));
+
+        /* 10b. 临蓝单伤员（蓝块在目标侧旁 70 mm，不挡行驶走廊）仅降权 0.90 -> 13.5 仍胜过同距干净单黑 8.0。 */
         mission_select_unlocked_result_t ures;
-        vision_target_t tgts[3] = {
-            make_obj(VISION_CLASS_ORANGE_CUBE, 580.0f, 0.0f, 40.0f),
-            make_obj(VISION_CLASS_GREEN_CUBE, 580.0f, 70.0f, 40.0f), /* 伴生距 70 < 90 mm */
-            make_obj(VISION_CLASS_BLACK_PYRAMID, 700.0f, -180.0f, 40.0f)
+        vision_target_t near_blue_tgts[3] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 600.0f, 70.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, -180.0f, 40.0f)
         };
-        vision_snapshot_t snap = make_snap(tgts, 3U);
+        vision_snapshot_t snap = make_snap(near_blue_tgts, 3U);
         assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
-        assert(ures.kind == MISSION_PICK_BLACK_SINGLE && ures.rejected_orange_iso == 1U);
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.near_blue);
+
+        /* 10c. 临蓝双绿（9.0）仍胜过同距干净单黑（8.0）。 */
+        vision_target_t near_pair_tgts[4] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 60.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 600.0f, 125.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, -180.0f, 40.0f)
+        };
+        snap = make_snap(near_pair_tgts, 4U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_GREEN && ures.near_blue);
+
+        /* 10d. 蓝块明显挡在前铲宽体段 (260, 90) 时硬淘汰该目标，转向选旁边干净黑锥。 */
+        vision_target_t blocked_tgts[3] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 260.0f, 90.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 650.0f, -200.0f, 40.0f)
+        };
+        snap = make_snap(blocked_tgts, 3U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_BLACK_SINGLE && ures.rejected_blue == 1U);
+
+        /* 10e. 橙块紧贴非蓝伴生 (< 45 mm) 软降权 0.55：干净双绿 (10.0) 胜过紧贴橙 (8.25)。 */
+        vision_target_t mix_tgts[4] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 42.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -160.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -225.0f, 40.0f)
+        };
+        snap = make_snap(mix_tgts, 4U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_GREEN);
     }
 
     /* 11. M6 失败阶梯降权（1.0->0.8->0.6->0.4）与 Endgame 残局最大耗时淘汰。 */
@@ -309,7 +355,53 @@ int main(void)
         assert(ures.rejected_base_zone == 1U);
     }
 
+    /* 13. 双物资中心距放宽至 75 mm，且横向并排（1.05 加分）优先于同距前后排列双绿。 */
+    {
+        vision_target_t tgts[4] = {
+            /* 左侧横向并排双绿（中点 (620, +160)，间距 70 mm <= 75 mm） */
+            make_obj(VISION_CLASS_GREEN_CUBE, 620.0f, 125.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 620.0f, 195.0f, 40.0f),
+            /* 右侧前后排列双绿（中点 (620, -160)，间距 70 mm <= 75 mm） */
+            make_obj(VISION_CLASS_GREEN_CUBE, 585.0f, -160.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 655.0f, -160.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 4U);
+        mission_select_unlocked_result_t ures;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_GREEN && ures.geo.y_mm > 100.0f);
+    }
+
+    /* 14. 按具体目标位置失败记忆：单点首败降权 0.30 让位给视野他块，同类远处橙块不受连坐；再败精准跳过该点。 */
+    {
+        vision_target_t tgts[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 550.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 720.0f, 190.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 2U);
+        mission_select_unlocked_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.fail_spot_count = 1U;
+        opts.fail_spots[0] = (mission_fail_spot_body_t){
+            .class_id = VISION_CLASS_ORANGE_CUBE,
+            .fail_count = 1U,
+            .x_mm = 550.0f,
+            .y_mm = 10.0f
+        };
+        mission_select_unlocked_result_t ures;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.geo.y_mm > 120.0f);
+
+        /* 该位置 fail_count=2 且视野仅剩该块时精准跳过并报 REJECTED_FAIL_SPOT。 */
+        opts.fail_spots[0].fail_count = 2U;
+        snap = make_snap(tgts, 1U);
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.rejected_fail_spot == 1U && ures.reason == MISSION_SELECT_ERR_REJECTED_FAIL_SPOT);
+    }
+
     assert(critical == 0U);
-    puts("PASS: mission_select (first-trip + M6 unlocked utility/pair/retry-weight/endgame/own-base-pad)");
+    puts("PASS: mission_select (first-trip + M6 two-stage/near-blue/pair-75/fail-spot/endgame/own-base-pad)");
     return 0;
 }
