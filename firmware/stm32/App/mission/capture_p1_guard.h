@@ -35,7 +35,7 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
                                 float max_x_mm, float ref_y_mm,
                                 const capture_p1_ring_config_t *ring_cfg, bool first_trip);
 
-/* 预检与进爪动态伴生块拦截：首趟严格防扫入第二块；解锁态橙块仅拦截选项 1A 极窄正前必撞区（40 mm）。 */
+/* 预检与进爪动态伴生块拦截（底边三点横向跨度）：首趟严控第二块；解锁态双向拦截橙 <-> 绿/黑与双橙（半宽 48 mm）。 */
 bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                      float target_x_mm, float target_y_mm, float s_plan_mm,
                                      uint8_t target_class_id,
@@ -43,7 +43,7 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
                                      float same_obj_tol_mm, bool compensate,
                                      uint32_t capture_ms, uint32_t now_ms);
 
-/* 统计单帧落入 P1 闭爪椭圆环内的各类物块数量（超宽合并框按 2 块计）。 */
+/* 统计单帧落入 P1 闭爪主椭圆环内的载荷，并在环内已见橙或物资时启用异类混夹警戒椭圆与半遮挡复扫。 */
 void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_status_t *servo,
                                  const capture_p1_ring_config_t *ring_cfg,
                                  capture_p1_ring_counts_t *out);

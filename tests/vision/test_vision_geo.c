@@ -321,7 +321,7 @@ int main(void)
         .cx = 410U, .cy = 170U, .w = 36U, .h = 30U};
     vision_drop_verify_t dv;
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 15.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                0.0f, 150.0f, 15.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
@@ -331,7 +331,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 230U, .cy = 203U, .w = 36U, .h = 30U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 15.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                0.0f, 150.0f, 15.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
@@ -349,7 +349,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 73U, .cy = 192U, .w = 34U, .h = 30U}; /* v_bot=207 -> X≈443.9 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.residual_count == 1U && dv.in_slot_count == 0U);
@@ -363,23 +363,37 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 101U, .cy = 161U, .w = 34U, .h = 30U}; /* v_bot=176 -> X≈516.3 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -20.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -20.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
 
-    /* 3) 安全区贴紫框内沿实测块：div_x≈529.1 mm，绿块 x≈535.9 mm (107,169)，差约 +6.8 mm -> 默认直接入区。 */
+    /* 2b) 基地法向系旋转补偿回归：当车身相对基地法向顺时针微斜 -0.25 rad (-14.3°) 时，
+     *     左侧入区块在车体系 X 看似落后隔板 12.9 mm（未旋转时误判残留），旋回基地法向后准确判为 in_slot=1。 */
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                -10.0f, 150.0f, 0.0f, 530.0f, -0.25f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
+
+    /* 3) 安全区贴紫框内沿实测块：div_x≈529.1 mm，绿块 x≈535.9 mm (107,169)，差约 +6.8 mm -> 默认直接入区；
+     *    反之若车身逆时针偏 +0.25 rad，实际位于斜坡外的该块旋回基地法向后深度为负，必须准确判为残留。 */
     snap.detection.targets[2] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 107U, .cy = 154U, .w = 34U, .h = 30U}; /* v_bot=169 -> X≈535.9 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
+    vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.25f, VISION_MASK_GREEN_ONLY,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
+    assert(dv.own_base_seen && dv.divider_valid);
+    assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
 
     /* 4) 显式坡高反算接口回归（无遮挡平齐隔板场景）：传 ramp_height=15 mm、resid_x=0 时，
      *    (515,155,13) -> (99,162)（Z=0 投影 558.1 mm）仍须按坡面反算判残留不入区。 */
@@ -387,7 +401,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 99U, .cy = 147U, .w = 34U, .h = 30U}; /* v_bot=162 -> Z=0 投影 558.1 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                0.0f, 150.0f, 15.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                0.0f, 150.0f, 15.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.residual_count == 1U && dv.in_slot_count == 0U);
@@ -397,7 +411,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 128U, .cy = 132U, .w = 34U, .h = 30U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 0U);
@@ -408,7 +422,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 850U,
         .cx = 190U, .cy = 240U, .w = 110U, .h = 40U};
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && dv.divider_valid);
     assert(dv.in_slot_count == 1U && dv.residual_count == 1U);
@@ -425,7 +439,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 890U,
         .cx = 230U, .cy = 10U, .w = 34U, .h = 10U}; /* v_bot=15 -> 投影无效但落在基地框内 */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.own_base_seen && !dv.divider_valid && dv.in_slot_count == 0U);
 
@@ -441,7 +455,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
         .cx = 230U, .cy = 250U, .w = 40U, .h = 40U}; /* v_bot=270 > base_b=260 */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 530.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 530.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
 
@@ -452,7 +466,7 @@ int main(void)
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
         .cx = 281U, .cy = 128U, .w = 34U, .h = 30U}; /* v_bot=143 -> X≈615 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
-                                -10.0f, 150.0f, 0.0f, 620.0f, VISION_MASK_GREEN_ONLY,
+                                -10.0f, 150.0f, 0.0f, 620.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(!dv.divider_valid && dv.residual_count == 1U && dv.in_slot_count == 0U);
 

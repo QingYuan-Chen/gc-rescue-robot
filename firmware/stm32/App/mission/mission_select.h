@@ -111,9 +111,16 @@ bool mission_segment_hits_two_stage_corridor(float ax, float ay, float bx, float
                                              float body_max_x_mm, float body_half_y_mm,
                                              float claw_max_x_mm, float claw_half_y_mm);
 
+/* 解锁态非蓝块目标投影（保留贴边裁切门控，按 MISSION_UNLOCKED_*_W_MM 放宽接地宽度上限与宽高比，
+ * 兼容斜角单绿、紧贴双物资及旋转模糊；首趟单绿仍严格调用 vision_geo_project_target()）。 */
+vision_geo_status_t mission_select_project_unlocked_object(servo_gimbal_pose_t gimbal_pose,
+                                                           uint16_t img_w, uint16_t img_h,
+                                                           const vision_target_t *target,
+                                                           vision_geo_point_t *out);
+
 /* M6 解锁后两级效用选块与天然双物资聚合（无状态纯函数）：
- * 1) 硬淘汰：蓝块自身、贴边/超宽合并框、本方/对方基地禁区、两段式走廊明显挡路蓝块、连续 >=2 次失败的局部点；
- * 2) 软降权：邻近蓝块 (<90 mm) 乘 0.90、近距混夹伴生 (<45 mm) 乘 0.55、局部首败点乘 0.30；
+ * 1) 硬淘汰：蓝块自身、贴边/超宽合并框、本方/对方基地禁区（含近距对方基地方向预筛）、两段式走廊明显挡路蓝块、连续 >=2 次失败的局部点；
+ * 2) 软降权：邻近蓝块 (<90 mm) 乘 0.90、近距混夹伴生 (<45 mm，橙<->物资双向) 乘 0.55、局部首败点乘 0.30；
  * 3) 枚举单块与天然双物资（中心距 <=75 mm，横向并排乘 1.05 聚拢加分），按效用 U 择优并支持 Endgame 耗时过滤。 */
 bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_status_t *servo,
                                     uint32_t now_ms, bool team_is_red,

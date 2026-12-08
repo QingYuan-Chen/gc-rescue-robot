@@ -371,7 +371,7 @@ static bool make_box_world(servo_gimbal_pose_t pose, uint8_t class_id, double wx
     float xb = 0.0f, yb = 0.0f;
     world_to_body(wx, wy, &xb, &yb);
     const float min_x = (pose == SERVO_GIMBAL_OVERLOOK) ? 95.0f : 205.0f;
-    if (xb < min_x || xb > 1800.0f) { return false; }
+    if (xb < min_x || xb > 2200.0f) { return false; }
 
     float uc = 0.0f, vc = 0.0f, ul = 0.0f, vl = 0.0f, ur = 0.0f, vr = 0.0f;
     if (!project_ground_to_pixel(pose, xb, yb, &uc, &vc) ||
@@ -646,8 +646,8 @@ static void test_reposition_on_empty_scan(void)
 {
     reset_sim(0.0, -900.0, -0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
     motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
-    /* 仅放远方绿块（初始距 1450 mm > 1300 mm 上限，换位向中心推进 450 mm 后距 1000 mm 进入视野）。 */
-    add_world_obj(VISION_CLASS_GREEN_CUBE, 0.0, 550.0, 40.0f);
+    /* 仅放超远方绿块（初始距 2300 mm > 2000 mm 上限，换位向中心推进 450 mm 后距 1850 mm 进入视野）。 */
+    add_world_obj(VISION_CLASS_GREEN_CUBE, 0.0, 1400.0, 40.0f);
 
     assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
     bool saw_repos = false;
@@ -862,6 +862,142 @@ static void test_scan_direct_to_approach_and_spot_failure_isolation(void)
     assert(st.orange_delivered >= 1U && st.est_score >= 15U);
 }
 
+/* 场景 8：扫描 1 帧噪点不误刹 + 2 帧切目标不停顿清零 + 右偏 -8° 先转正 + 1750 mm 远距直达 + 受阻换位脱困。 */
+static void test_scan_stability_far_target_and_reposition_escape(void)
+{
+    mission_match_status_t st;
+
+    /* 8a. 1 帧噪点不误刹停，连续 2 帧切换更高分目标（帧 1 绿、帧 2 出现橙）不重置 scan_hits 直接进 APPROACH。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    /* 等待进入 MATCH_SCAN_FIELD 并启动稳定扫描。 */
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD) { break; }
+    }
+    assert(st.state == MATCH_SCAN_FIELD);
+    /* 注入单帧瞬态目标噪点：必须仍保持 MATCH_SCAN_FIELD，不得误刹。 */
+    add_world_obj(VISION_CLASS_GREEN_CUBE, 0.0, 150.0, 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
+    world_obj_count = 0U;
+    for (unsigned step = 0U; step < 8U; step++) { step_10ms(true); }
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_SCAN_FIELD);
+
+    /* 连续 2 帧目标竞争：先放正前方绿块（1 帧），再同帧加入更高分橙块，应立刻切入 APPROACH 不卡转。 */
+    const double cur_yaw = sim_yaw_rad;
+    add_world_obj(VISION_CLASS_GREEN_CUBE,
+                  sim_x_mm + 650.0 * cos(cur_yaw), sim_y_mm + 650.0 * sin(cur_yaw), 40.0f);
+    bool added_orange = false;
+    bool left_scan_to_approach = false;
+    for (unsigned step = 0U; step < 40U; step++)
+    {
+        if (!added_orange && step == 4U)
+        {
+            add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                          sim_x_mm + 650.0 * cos(cur_yaw + 0.08),
+                          sim_y_mm + 650.0 * sin(cur_yaw + 0.08), 40.0f);
+            added_orange = true;
+        }
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_APPROACH)
+        {
+            left_scan_to_approach = true;
+            break;
+        }
+    }
+    assert(added_orange && left_scan_to_approach);
+
+    /* 8b. 目标在 CCW 扫描中出现于视野右侧 -8°（右于 -5° 阈值）：必须先经 MATCH_SCAN_ALIGN 拉正再进 APPROACH。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    bool saw_scan_8b = false;
+    bool injected_right_8b = false;
+    bool saw_align_8b = false;
+    bool reached_approach_8b = false;
+    for (unsigned step = 0U; step < 800U && mission_match_is_active(); step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD)
+        {
+            saw_scan_8b = true;
+            if (!injected_right_8b && sim_act_rpm[1] > 5.0f)
+            {
+                /* 在当前扫描航向右侧 -8° 处放置橙块（模拟解遮挡进入右侧视场）。 */
+                const double tgt_ang = sim_yaw_rad - 8.0 * SIM_DEG_TO_RAD;
+                add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                              sim_x_mm + 700.0 * cos(tgt_ang),
+                              sim_y_mm + 700.0 * sin(tgt_ang), 40.0f);
+                injected_right_8b = true;
+            }
+        }
+        if (saw_scan_8b && st.state == MATCH_SCAN_ALIGN) { saw_align_8b = true; }
+        if (saw_align_8b && st.state == MATCH_APPROACH)
+        {
+            reached_approach_8b = true;
+            break;
+        }
+    }
+    assert(saw_scan_8b && injected_right_8b && saw_align_8b && reached_approach_8b);
+
+    /* 8c. 1750 mm 远距目标：直接两跳逼近抓取投递，零空转、零换位。 */
+    reset_sim(0.0, -900.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 850.0, 80.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+    for (unsigned step = 0U; step < 4500U && mission_match_is_active(); step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.orange_delivered >= 1U) { break; }
+    }
+    mission_match_get_status(&st);
+    assert(st.orange_delivered >= 1U);
+    assert(st.reposition_count == 0U);
+
+    /* 8d. 换位受阻 (< 150 mm 遇前方蓝块刹停)：下一次换位自动跳过小偏角转向更大角度成功脱困。 */
+    reset_sim(0.0, -900.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    /* 在正前 0° 中心方向 300 mm 处放蓝块阻挡首次换位，使行驶 < 150 mm 急停；无合法可抓块迫使二次换位。 */
+    add_world_obj(VISION_CLASS_BLUE_CUBE, 0.0, -600.0, 40.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    double yaw_repos_1 = 0.0;
+    double yaw_repos_2 = 0.0;
+    unsigned repos_seen = 0U;
+    mission_match_state_t prev_st = MATCH_IDLE;
+    for (unsigned step = 0U; step < 3000U && mission_match_is_active(); step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_REPOSITION && prev_st != MATCH_REPOSITION)
+        {
+            repos_seen++;
+        }
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (st.state == MATCH_REPOSITION && ch.mode == CHASSIS_STRAIGHT)
+        {
+            if (repos_seen == 1U && yaw_repos_1 == 0.0) { yaw_repos_1 = sim_yaw_rad; }
+            if (repos_seen == 2U && yaw_repos_2 == 0.0)
+            {
+                yaw_repos_2 = sim_yaw_rad;
+                break;
+            }
+        }
+        prev_st = st.state;
+    }
+    assert(repos_seen >= 2U && yaw_repos_1 != 0.0 && yaw_repos_2 != 0.0);
+    /* 首次受阻后二次换位跳过 +45° 直接选大偏角（-45° 或更大），与首次朝向差 > 35° (0.6 rad)。 */
+    const double dyaw = fabs(atan2(sin(yaw_repos_2 - yaw_repos_1), cos(yaw_repos_2 - yaw_repos_1)));
+    assert(dyaw > 0.6);
+}
+
 int main(void)
 {
     test_full_multi_trip_match();
@@ -871,7 +1007,8 @@ int main(void)
     test_cli_and_guard();
     test_verify_failed_triggers_reposition();
     test_scan_direct_to_approach_and_spot_failure_isolation();
+    test_scan_stability_far_target_and_reposition_escape();
     assert(critical == 0U);
-    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos, direct-scan, spot-fail)");
+    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos, scan-stability, far-1750mm, escape)");
     return 0;
 }

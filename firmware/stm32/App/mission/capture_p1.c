@@ -6,6 +6,7 @@
 #include "config/vision_config.h"
 #include "mission/capture_p1_guard.h"
 #include "mission/mission_common.h"
+#include "mission/mission_select.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
@@ -21,7 +22,7 @@
 #include <string.h>
 
 #define CAPTURE_PRE_JUMP_MAX_MM 60.0f
-#define CAPTURE_DRIVE_TIMEOUT_MS 2000U
+#define CAPTURE_DRIVE_TIMEOUT_MS 2500U
 #define CAPTURE_CLOSE_TIMEOUT_MS 1000U
 #define CAPTURE_OPEN_TIMEOUT_MS 1000U
 #define CAPTURE_SAME_OBJ_TOL_MM 18.0f
@@ -148,7 +149,7 @@ static bool select_unlocked_pre_target(const vision_snapshot_t *snap, const serv
             continue;
         }
         vision_geo_point_t pt;
-        const vision_geo_status_t st = vision_geo_project_target(
+        const vision_geo_status_t st = mission_select_project_unlocked_object(
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &pt);
         if (!vision_geo_is_valid(st) || pt.x_mm < MISSION_CAPTURE_X_MIN_MM ||
             pt.x_mm > MISSION_CAPTURE_X_MAX_MM)
@@ -371,7 +372,7 @@ static void step_pre_scan(uint32_t now_ms)
                            ? (0.5f * (ctx.scan_y[0] + ctx.scan_y[1]))
                            : mission_median3f(ctx.scan_y[0], ctx.scan_y[1], ctx.scan_y[2]);
 
-    /* 完整进爪通道安全检查：首趟 1 帧严控；解锁态对齐张爪 150 mm + 50/40 mm 半宽并启用 2 帧防抖。 */
+    /* 完整进爪通道安全检查：首趟 1 帧严控；解锁态对齐张爪 150 mm + 蓝块 50 mm / 伴生跨度 48 mm 并启用 2 帧防抖。 */
     float s_plan_check = x_p1 - MISSION_CAPTURE_X_TARGET_MM;
     if (s_plan_check < 0.0f) { s_plan_check = 0.0f; }
     if (s_plan_check > MISSION_CAPTURE_DRIVE_MAX_MM) { s_plan_check = MISSION_CAPTURE_DRIVE_MAX_MM; }
@@ -763,8 +764,7 @@ static void step_post_verify(uint32_t now_ms)
     }
     ctx.status.verify_samples++;
 
-    /* 解锁态 2 帧快通：前 2 帧均见蓝立即松爪；前 2 帧无蓝且载荷完全一致合法立即返航（与 3 帧中位数数学等价）；
-     * 有分歧或暂不合法则继续采第 3 帧中位数裁决。首趟仍固定采满 3 帧最大值。 */
+    /* 解锁态保留前 2 帧均见蓝立即快拒；有效载荷一律采满 3 帧，避免半遮挡异类块仅在第 3 帧露出时被 2 帧快通放走。 */
     if (!ctx.status.first_trip && ctx.status.verify_samples == 2U)
     {
         if (ctx.blue_hit_frames >= MISSION_CAPTURE_BLUE_VERIFY_HITS)
@@ -779,23 +779,6 @@ static void step_post_verify(uint32_t now_ms)
             };
             taskEXIT_CRITICAL();
             start_reject_sequence(CAPTURE_P1_RES_BLUE_REJECTED, true, now_ms);
-            return;
-        }
-        if (ctx.blue_hit_frames == 0U &&
-            ctx.verify_green[0] == ctx.verify_green[1] &&
-            ctx.verify_black[0] == ctx.verify_black[1] &&
-            ctx.verify_orange[0] == ctx.verify_orange[1])
-        {
-            capture_p1_load_t fast_load;
-            if (classify_unlocked_load(ctx.verify_green[0], ctx.verify_black[0],
-                                       ctx.verify_orange[0], &fast_load))
-            {
-                taskENTER_CRITICAL();
-                ctx.status.load = fast_load;
-                taskEXIT_CRITICAL();
-                publish_finish(CAPTURE_P1_RES_OK, now_ms);
-                return;
-            }
         }
         return;
     }
@@ -805,7 +788,7 @@ static void step_post_verify(uint32_t now_ms)
         return;
     }
 
-    /* 首趟保持 3 帧最大值严控防漏检多块；解锁后绿/黑/橙改用 3 帧中位数消除单帧反光与抖裂误松爪。 */
+    /* 首趟保持 3 帧最大值严控防漏检多块；解锁后绿/黑/橙同区计数用 3 帧中位数消除单帧反光抖裂误松爪。 */
     const uint8_t g = ctx.status.first_trip
                           ? ctx.vote_green
                           : median3_u8(ctx.verify_green[0], ctx.verify_green[1], ctx.verify_green[2]);
@@ -831,6 +814,24 @@ static void step_post_verify(uint32_t now_ms)
         };
         taskEXIT_CRITICAL();
         start_reject_sequence(CAPTURE_P1_RES_BLUE_REJECTED, true, now_ms);
+        return;
+    }
+
+    /* 解锁态跨类混夹一票否决：3 帧复检中只要任一帧检出橙块且任一帧检出绿/黑（含警戒椭圆半遮挡放宽），
+     * 即便因遮挡导致中位数为 0，也必须立即松爪倒车脱离，绝不把混夹载荷送往伤员区。 */
+    if (!ctx.status.first_trip && ctx.vote_orange > 0U &&
+        (ctx.vote_green > 0U || ctx.vote_black > 0U))
+    {
+        taskENTER_CRITICAL();
+        ctx.status.load = (capture_p1_load_t){
+            .type = CAPTURE_LOAD_NONE,
+            .green_count = ctx.vote_green,
+            .black_count = ctx.vote_black,
+            .orange_count = ctx.vote_orange,
+            .blue_count = b
+        };
+        taskEXIT_CRITICAL();
+        start_reject_sequence(CAPTURE_P1_RES_MIXED_REJECTED, true, now_ms);
         return;
     }
 
@@ -874,26 +875,11 @@ static void step_post_verify(uint32_t now_ms)
         return;
     }
 
-    if (o == 1U && g == 0U && k == 0U)
+    capture_p1_load_t final_load;
+    if (classify_unlocked_load(g, k, o, &final_load))
     {
         taskENTER_CRITICAL();
-        ctx.status.load = (capture_p1_load_t){
-            .type = CAPTURE_LOAD_CASUALTY,
-            .orange_count = 1U
-        };
-        taskEXIT_CRITICAL();
-        publish_finish(CAPTURE_P1_RES_OK, now_ms);
-        return;
-    }
-
-    if (o == 0U && (uint8_t)(g + k) >= 1U && (uint8_t)(g + k) <= 2U)
-    {
-        taskENTER_CRITICAL();
-        ctx.status.load = (capture_p1_load_t){
-            .type = CAPTURE_LOAD_SUPPLY,
-            .green_count = g,
-            .black_count = k
-        };
+        ctx.status.load = final_load;
         taskEXIT_CRITICAL();
         publish_finish(CAPTURE_P1_RES_OK, now_ms);
         return;

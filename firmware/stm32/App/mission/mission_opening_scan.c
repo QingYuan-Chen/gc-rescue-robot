@@ -322,6 +322,8 @@ void opening_step_obs_scan(uint32_t now_ms)
             opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
             return;
         }
+        heading_get_status(&opening_work.heading);
+        opening_ctx.scan_start_yaw_rad = opening_work.heading.yaw_rad;
         opening_ctx.scan_spinning = true;
         opening_ctx.scan_spin_start_ms = now_ms;
         opening_ctx.last_vw_ms = now_ms;
@@ -329,7 +331,10 @@ void opening_step_obs_scan(uint32_t now_ms)
         return;
     }
 
-    if ((uint32_t)(now_ms - opening_ctx.scan_spin_start_ms) >= MISSION_FIRST_SCAN_TIMEOUT_MS)
+    heading_get_status(&opening_work.heading);
+    if ((opening_work.heading.valid &&
+         fabsf(opening_work.heading.yaw_rad - opening_ctx.scan_start_yaw_rad) >= 2.0f * MISSION_PI) ||
+        (uint32_t)(now_ms - opening_ctx.scan_spin_start_ms) >= MISSION_FIRST_SCAN_TIMEOUT_MS)
     {
         chassis_brake_stop();
         opening_publish_finish(OPENING_RES_NO_GREEN, now_ms);

@@ -401,7 +401,89 @@ int main(void)
         assert(ures.rejected_fail_spot == 1U && ures.reason == MISSION_SELECT_ERR_REJECTED_FAIL_SPOT);
     }
 
+    /* 15. 解锁态远距扩容至 2000 mm：1750 mm 远目标合法入选，2150 mm 超限拒绝。 */
+    {
+        vision_target_t far_ok = make_obj(VISION_CLASS_ORANGE_CUBE, 1750.0f, 0.0f, 80.0f);
+        vision_snapshot_t snap = make_snap(&far_ok, 1U);
+        mission_select_unlocked_result_t ures;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.geo.x_mm > 1700.0f);
+
+        vision_target_t too_far = make_obj(VISION_CLASS_ORANGE_CUBE, 2150.0f, 0.0f, 80.0f);
+        snap = make_snap(&too_far, 1U);
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+    }
+
+    /* 16. 解锁态专用宽度容差：斜角 74 mm 绿块与 15 mm 黑锥在解锁态放行，首趟绿块仍严格拦截 74 mm。 */
+    {
+        vision_target_t diag_green = make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 0.0f, 74.0f);
+        vision_snapshot_t snap = make_snap(&diag_green, 1U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        mission_select_unlocked_result_t ures;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE);
+
+        vision_target_t slim_black = make_obj(VISION_CLASS_BLACK_PYRAMID, 650.0f, 0.0f, 15.0f);
+        snap = make_snap(&slim_black, 1U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_BLACK_SINGLE);
+    }
+
+    /* 17. 统一 25 mm 解锁态蓝块走廊：位于旧 55 mm 断层内 (535, 95) 放行，侵入前铲段 (485, 95) 稳定拦截。 */
+    {
+        vision_target_t tgts_pass[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 535.0f, 95.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts_pass, 2U);
+        mission_select_unlocked_result_t ures;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE);
+
+        vision_target_t tgts_blk[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 485.0f, 95.0f, 40.0f)
+        };
+        snap = make_snap(tgts_blk, 2U);
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.rejected_blue == 1U);
+    }
+
+    /* 18. 对方基地近距 (< 480 mm) 预筛：屏蔽朝向对方基地 ±35° 内候选，保留同帧安全侧目标。 */
+    {
+        float u_opp = 0.0f, v_opp = 0.0f;
+        assert(project_ground_to_pixel(400.0f, -150.0f, &u_opp, &v_opp));
+        vision_target_t opp_base = {
+            .class_id = VISION_CLASS_BLUE_BASE,
+            .score_permille = 920U,
+            .cx = (uint16_t)lroundf(u_opp),
+            .cy = (uint16_t)lroundf(v_opp - 50.0f),
+            .w = 180U,
+            .h = 100U
+        };
+        vision_target_t tgts[3] = {
+            opp_base,
+            /* 右侧朝向对方基地的橙块（高分但在 ±35° 禁区内）-> 预筛剔除 */
+            make_obj(VISION_CLASS_ORANGE_CUBE, 700.0f, -140.0f, 40.0f),
+            /* 左侧远离对方基地方向（夹角 > 35°）的绿块 -> 合法入选 */
+            make_obj(VISION_CLASS_GREEN_CUBE, 700.0f, 300.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(tgts, 3U);
+        mission_select_unlocked_result_t ures;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE && ures.geo.y_mm > 200.0f);
+        assert(ures.rejected_base_zone == 1U);
+    }
+
     assert(critical == 0U);
-    puts("PASS: mission_select (first-trip + M6 two-stage/near-blue/pair-75/fail-spot/endgame/own-base-pad)");
+    puts("PASS: mission_select (first-trip + M6 two-stage/2000mm/unlocked-width/opp-base-prefilter/fail-spot)");
     return 0;
 }

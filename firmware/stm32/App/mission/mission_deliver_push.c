@@ -28,6 +28,20 @@ static void start_turn_away_or_finish(uint32_t now_ms)
 
 void deliver_start_push(float x_div_now_mm, uint32_t now_ms)
 {
+    /* 起推瞬间二次核验 IMU 对正：持有有效基地法线锚点时若偏角超 3.5°，先转正再推，杜绝斜推。 */
+    float anchor_yaw = 0.0f;
+    heading_get_status(&deliver_work.heading);
+    if (deliver_work.heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL))
+    {
+        const float yaw_err_deg = fabsf(mission_wrap_deg_180(
+            (anchor_yaw - deliver_work.heading.yaw_rad) * MISSION_RAD_TO_DEG));
+        if (yaw_err_deg > MISSION_DELIVER_ANCHOR_BEARING_DEG)
+        {
+            deliver_enter_align_or_square(false, deliver_ctx.align_moving, now_ms);
+            return;
+        }
+    }
+
     const unsigned pidx = (unsigned)deliver_ctx.status.profile;
     const bool is_repush = (deliver_ctx.status.repush_count > 0U);
     float v_push = deliver_ctx.cfg.v_push_mm_s[pidx];
@@ -250,8 +264,11 @@ void deliver_step_verify_drop(uint32_t now_ms)
 
     servo_status_t servo;
     servo_get_status(&servo);
+    uint32_t capture_ms = 0U;
     if (!mission_poll_settled_frame(&deliver_ctx.frame, now_ms, &servo, SERVO_GIMBAL_SEARCH,
-                                    MISSION_GRIPPER_OPEN_MS, true, &deliver_work.snap, NULL))
+                                    MISSION_GRIPPER_OPEN_MS, true, &deliver_work.snap,
+                                    &capture_ms) ||
+        (int32_t)(capture_ms - deliver_ctx.status.state_enter_ms) < 0)
     {
         return;
     }
@@ -264,11 +281,19 @@ void deliver_step_verify_drop(uint32_t now_ms)
         deliver_profile_verify_mask(deliver_ctx.status.profile, deliver_ctx.status.first_trip);
     const float fallback_div_x = deliver_estimate_post_reverse_divider_x_mm();
 
+    float yaw_from_base = 0.0f;
+    float base_yaw = 0.0f;
+    heading_get_status(&deliver_work.heading);
+    if (deliver_work.heading.valid && motion_history_get_base_yaw_anchor(&base_yaw, NULL, NULL))
+    {
+        yaw_from_base = mission_wrap_pi(deliver_work.heading.yaw_rad - base_yaw);
+    }
+
     vision_geo_eval_drop_verify(&deliver_work.snap, &servo, now_ms, deliver_ctx.status.team_is_red,
                                 slot_side, y_off, deliver_ctx.cfg.residual_extra_x_mm,
                                 MISSION_DELIVER_RESIDUAL_HALF_Y_MM, MISSION_DELIVER_RAMP_HEIGHT_MM,
-                                fallback_div_x, vmask, VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                &deliver_work.drop);
+                                fallback_div_x, yaw_from_base, vmask,
+                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &deliver_work.drop);
 
     if (deliver_work.drop.residual_count > 0U)
     {
@@ -277,6 +302,12 @@ void deliver_step_verify_drop(uint32_t now_ms)
     if (deliver_work.drop.in_slot_count > 0U)
     {
         deliver_ctx.status.verify_in_slot_hits++;
+    }
+    /* 首趟短暂遮挡隔板且无门口残留的帧不消耗 3 帧计票窗口，等待有效隔板观察。 */
+    if (deliver_ctx.status.first_trip && !deliver_work.drop.divider_valid &&
+        deliver_work.drop.residual_count == 0U)
+    {
+        return;
     }
     deliver_ctx.verify_samples++;
 

@@ -446,8 +446,20 @@ static void step_approach(uint32_t now_ms)
     }
     else if (match_ctx.pending_hint.valid && match_ctx.pending_hint.expected_range_mm > 10.0f)
     {
-        match_record_spot_failure(match_ctx.pending_hint.class_id,
-                                  match_ctx.pending_hint.expected_range_mm, 0.0f, now_ms);
+        float fx = match_ctx.pending_hint.expected_range_mm;
+        float fy = 0.0f;
+        if (match_ctx.pending_hint.has_abs_yaw)
+        {
+            heading_get_status(&match_work.heading);
+            if (match_work.heading.valid)
+            {
+                const float rel = mission_wrap_pi(
+                    match_ctx.pending_hint.target_yaw_rad - match_work.heading.yaw_rad);
+                fx = match_ctx.pending_hint.expected_range_mm * cosf(rel);
+                fy = match_ctx.pending_hint.expected_range_mm * sinf(rel);
+            }
+        }
+        match_record_spot_failure(match_ctx.pending_hint.class_id, fx, fy, now_ms);
     }
     else
     {

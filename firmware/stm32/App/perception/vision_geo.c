@@ -10,6 +10,7 @@
 typedef struct
 {
     float cam_x_mm;
+    float cam_y_mm;
     float cam_z_mm;
     float h[3][3];
 } vision_pose_calib_t;
@@ -24,6 +25,7 @@ typedef struct
 
 static const vision_pose_calib_t p0_search_calib = {
     .cam_x_mm = VISION_CALIB_P0_CAM_X_MM,
+    .cam_y_mm = VISION_CALIB_P0_CAM_Y_MM,
     .cam_z_mm = VISION_CALIB_P0_CAM_Z_MM,
     .h = {
         {VISION_CALIB_H_P0_00, VISION_CALIB_H_P0_01, VISION_CALIB_H_P0_02},
@@ -34,6 +36,7 @@ static const vision_pose_calib_t p0_search_calib = {
 
 static const vision_pose_calib_t p1_overlook_calib = {
     .cam_x_mm = VISION_CALIB_P1_CAM_X_MM,
+    .cam_y_mm = VISION_CALIB_P1_CAM_Y_MM,
     .cam_z_mm = VISION_CALIB_P1_CAM_Z_MM,
     .h = {
         {VISION_CALIB_H_P1_00, VISION_CALIB_H_P1_01, VISION_CALIB_H_P1_02},
@@ -747,7 +750,8 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
                                  uint32_t now_ms, bool team_is_red, vision_base_side_t slot_side,
                                  float slot_y_offset_mm, float residual_extra_x_mm,
                                  float residual_half_y_mm, float ramp_height_mm,
-                                 float fallback_divider_x_mm, uint8_t target_class_mask,
+                                 float fallback_divider_x_mm, float yaw_from_base_rad,
+                                 uint8_t target_class_mask,
                                  uint16_t min_score_permille, vision_drop_verify_t *out)
 {
     if (out == NULL)
@@ -845,9 +849,11 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         }
     }
 
-    const float slot_y_mm =
-        (slot_side == VISION_BASE_SIDE_LEFT) ? (out->divider_y_mm + slot_y_offset_mm)
-                                             : (out->divider_y_mm - slot_y_offset_mm);
+    const float yaw_rel = isfinite(yaw_from_base_rad) ? yaw_from_base_rad : 0.0f;
+    const float cos_b = cosf(yaw_rel);
+    const float sin_b = sinf(yaw_rel);
+    const float slot_lat_mm =
+        (slot_side == VISION_BASE_SIDE_LEFT) ? slot_y_offset_mm : -slot_y_offset_mm;
     const float max_v = (float)(snap->detection.img_h - 1U);
 
     for (uint8_t i = 0U; i < count; i++)
@@ -875,22 +881,28 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             continue;
         }
 
-        /* 按光心高度将射线反算至 Z = eff_ramp_h 斜坡平面，消除坡高视差把卡坡物块虚推入基地的误判。 */
+        /* 按光心高度将射线反算至 Z = eff_ramp_h 斜坡平面，并将相对隔板位移旋回基地法向系，
+         * 消除车身微斜角引入的 ∓155·sin(theta) 门口残留误判。 */
         const float x_on_ramp = calib->cam_x_mm + (pt.x_mm - calib->cam_x_mm) * ramp_scale;
+        const float y_on_ramp = calib->cam_y_mm + (pt.y_mm - calib->cam_y_mm) * ramp_scale;
+        const float dx_div = x_on_ramp - out->divider_x_mm;
+        const float dy_div = y_on_ramp - out->divider_y_mm;
+        const float depth_base = dx_div * cos_b - dy_div * sin_b;
+        const float lat_base = dx_div * sin_b + dy_div * cos_b;
 
         /* 1) 门口/30 mm 紫色斜坡残留判定（跳过合并框剔除防两块卡坡漏报）：
          *    隔板不可用时按本趟实际倒车距离估算的 fb_div_x 动态覆盖斜坡区。 */
         bool is_residual = false;
         if (out->divider_valid)
         {
-            if (x_on_ramp <= out->divider_x_mm + residual_extra_x_mm &&
-                fabsf(pt.y_mm - slot_y_mm) <= residual_half_y_mm)
+            if (depth_base <= residual_extra_x_mm &&
+                fabsf(lat_base - slot_lat_mm) <= residual_half_y_mm)
             {
                 is_residual = true;
             }
         }
         else if (x_on_ramp <= fb_div_x + residual_extra_x_mm + 15.0f &&
-                 fabsf(pt.y_mm) <= residual_half_y_mm + 20.0f)
+                 fabsf(y_on_ramp) <= residual_half_y_mm + 20.0f)
         {
             is_residual = true;
         }
@@ -901,7 +913,7 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
         }
 
         /* 2) 本方基地目标半区入区确认：必须具备有效隔板投影与有效目标投影（fail-closed），
-         *    且底边中点在目标半区内、同时坡面反算前向距越过与残留判定一致的边界 divider_x + residual_extra_x_mm，
+         *    且底边中点在目标半区内、同时基地法向深度越过与残留判定一致的边界 residual_extra_x_mm，
          *    确保负 resid_x 调宽时无“既不补推也不入区”的死区。 */
         if (out->own_base_seen && div_best != NULL && out->divider_valid)
         {
@@ -910,9 +922,9 @@ void vision_geo_eval_drop_verify(const vision_snapshot_t *snap, const servo_stat
             const bool in_base = (cx >= base_l) && (cx <= base_r) &&
                                  (bot_i >= base_t) && (bot_i <= base_b);
             const bool on_side = (slot_side == VISION_BASE_SIDE_LEFT)
-                                     ? (cx < (int32_t)div_best->cx)
-                                     : (cx > (int32_t)div_best->cx);
-            if (in_base && on_side && x_on_ramp > out->divider_x_mm + residual_extra_x_mm)
+                                     ? (lat_base > 0.0f)
+                                     : (lat_base < 0.0f);
+            if (in_base && on_side && depth_base > residual_extra_x_mm)
             {
                 out->in_slot_count++;
             }

@@ -247,25 +247,25 @@ static bool project_ground_to_p0_pixel(float x_mm, float y_mm, float *u_out, flo
     return true;
 }
 
-/* 由车体地面坐标构造物理宽度 40 mm、宽高比约 1.0 的逼真目标框。 */
-static bool make_cube_target_body(uint8_t class_id, float x_body, float y_body,
-                                  vision_target_t *out)
+/* 由车体地面坐标构造指定物理宽度（mm）的逼真目标框。 */
+static bool make_box_target_body(uint8_t class_id, float x_body, float y_body, float width_mm,
+                                 vision_target_t *out)
 {
     float u_c = 0.0f, v_c = 0.0f, u_l = 0.0f, v_l = 0.0f, u_r = 0.0f, v_r = 0.0f;
     if (!project_ground_to_p0_pixel(x_body, y_body, &u_c, &v_c) ||
-        !project_ground_to_p0_pixel(x_body, y_body + 20.0f, &u_l, &v_l) ||
-        !project_ground_to_p0_pixel(x_body, y_body - 20.0f, &u_r, &v_r))
+        !project_ground_to_p0_pixel(x_body, y_body + 0.5f * width_mm, &u_l, &v_l) ||
+        !project_ground_to_p0_pixel(x_body, y_body - 0.5f * width_mm, &u_r, &v_r))
     {
         return false;
     }
     const float w_f = fabsf(u_r - u_l);
-    if (w_f < 10.0f || u_c - 0.5f * w_f < 2.0f || u_c + 0.5f * w_f > 637.0f ||
+    if (w_f < 6.0f || u_c - 0.5f * w_f < 2.0f || u_c + 0.5f * w_f > 637.0f ||
         v_c < 20.0f || v_c > 477.0f)
     {
         return false;
     }
     const uint16_t w = (uint16_t)lroundf(w_f);
-    const uint16_t h = w;
+    const uint16_t h = (w >= 12U) ? w : 12U;
     const float cy_f = v_c - 0.5f * (float)h;
     if (cy_f - 0.5f * (float)h < 2.0f)
     {
@@ -281,6 +281,24 @@ static bool make_cube_target_body(uint8_t class_id, float x_body, float y_body,
         .h = h
     };
     return true;
+}
+
+static bool make_box_target_world(uint8_t class_id, double wx, double wy, float width_mm,
+                                  vision_target_t *out)
+{
+    const double dx = wx - sim_x_mm;
+    const double dy = wy - sim_y_mm;
+    const float xb = (float)(dx * cos(sim_yaw_rad) + dy * sin(sim_yaw_rad));
+    const float yb = (float)(-dx * sin(sim_yaw_rad) + dy * cos(sim_yaw_rad));
+    if (xb < 210.0f) { return false; }
+    return make_box_target_body(class_id, xb, yb, width_mm, out);
+}
+
+/* 由车体地面坐标构造物理宽度 40 mm、宽高比约 1.0 的逼真目标框。 */
+static bool make_cube_target_body(uint8_t class_id, float x_body, float y_body,
+                                  vision_target_t *out)
+{
+    return make_box_target_body(class_id, x_body, y_body, 40.0f, out);
 }
 
 static bool make_cube_target_world(uint8_t class_id, double wx, double wy, vision_target_t *out)
@@ -893,6 +911,183 @@ static void test_unlocked_hint_and_two_stage_corridor(void)
     assert(sim_chassis_set_count == 0U);
 }
 
+/* ======================== 12. 远距两跳逼近、统一走廊去断层、底边裁切防爆与行进抗模糊 ======================== */
+static void test_two_hop_unified_corridor_and_blur_tolerance(void)
+{
+    mission_select_unlocked_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+
+    /* 12a. 1750 mm 远距目标：自动两跳抵近（首跳停在 ~600 mm 重锁，二跳精锁停入 250 mm 重叠带，零超时）。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    const double far_wx = 1750.0;
+    const double far_wy = 120.0;
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    unsigned lock_entries = 0U;
+    approach_p0_state_t prev_st = APPROACH_P0_IDLE;
+    for (unsigned step = 0U; step < 900U && approach_p0_is_active(); step++)
+    {
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (cur.state == APPROACH_P0_LOCKING && prev_st != APPROACH_P0_LOCKING)
+        {
+            lock_entries++;
+        }
+        prev_st = cur.state;
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_target_world(VISION_CLASS_ORANGE_CUBE, far_wx, far_wy, 80.0f, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(lock_entries >= 2U);
+    const double final_dist = hypot(far_wx - sim_x_mm, far_wy - sim_y_mm);
+    assert(fabs(final_dist - (double)MISSION_APPROACH_OVERLAP_X_MM) < 35.0);
+
+    /* 12b. 统一 25 mm 静/动走廊：蓝块在旧 55 mm 断层区 (535, 95) 时选块、锁点与行进全程一致放行，零急刹。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 650.0, 0.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 535.0, 95.0, &tgts[n])) { n++; }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(fabs(650.0 - sim_x_mm - (double)MISSION_APPROACH_OVERLAP_X_MM) < 35.0);
+
+    /* 12c. bottom_clipped 防拉爆与近端保底：
+     *      右下角贴底蓝块（u=[614..638], v_bot=479 -> Y≈[-116..-125]，在车体 ±112 mm 外）不误报；
+     *      同时正前贴底蓝块（X≈188, Y≈0）即便 s_drive 很短仍由 260 mm 近端通道可靠拦截。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 700.0, 0.0, &tgts[n])) { n++; }
+            /* 贴底边但在右侧车体外（cx=626, w=24 -> u=[614..638], Y≈-116..-125 mm）。 */
+            tgts[n++] = (vision_target_t){
+                .class_id = VISION_CLASS_BLUE_CUBE,
+                .track_id = 9U,
+                .score_permille = 880U,
+                .cx = 626U,
+                .cy = 460U,
+                .w = 24U,
+                .h = 40U
+            };
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    const approach_p0_target_hint_t close_hint = {
+        .valid = true,
+        .class_id = VISION_CLASS_ORANGE_CUBE,
+        .capture_mask = VISION_MASK_ORANGE_ONLY,
+        .pick_kind = MISSION_PICK_ORANGE_SINGLE,
+        .has_abs_yaw = true,
+        .target_yaw_rad = 0.0f,
+        .expected_range_mm = 290.0f
+    };
+    assert(approach_p0_start_unlocked_hint(&opts, &close_hint, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 60U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_cube_target_body(VISION_CLASS_ORANGE_CUBE, 290.0f, 0.0f, &tgts[0]));
+            tgts[1] = (vision_target_t){
+                .class_id = VISION_CLASS_BLUE_CUBE,
+                .track_id = 10U,
+                .score_permille = 880U,
+                .cx = 320U,
+                .cy = 460U,
+                .w = 40U,
+                .h = 40U
+            };
+            inject_vision_frame(tgts, 2U, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+
+    /* 12d. 解锁态行进抗瞬时模糊（容忍 2 帧跳变不误报，连跳 4 帧可靠急停）+ 斜角 74 mm 绿块 Hint 直锁。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    unsigned blur_frames = 0U;
+    for (unsigned step = 0U; step < 450U && approach_p0_is_active(); step++)
+    {
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            double wx = 1050.0;
+            if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 150.0 && blur_frames < 2U)
+            {
+                wx = 1280.0; /* 2 帧瞬时跳变 > 120 mm（< 解锁容忍上限 4 帧） */
+                blur_frames++;
+            }
+            vision_target_t t;
+            if (make_box_target_world(VISION_CLASS_GREEN_CUBE, wx, 0.0, 74.0f, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(blur_frames == 2U && st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+
+    /* 连续 4 帧大幅跳变必须可靠触发 TARGET_LOST 急停。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    blur_frames = 0U;
+    for (unsigned step = 0U; step < 450U && approach_p0_is_active(); step++)
+    {
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            double wx = 1050.0;
+            if (cur.state == APPROACH_P0_DRIVING && sim_x_mm > 150.0)
+            {
+                wx = 1320.0;
+                blur_frames++;
+            }
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, wx, 0.0, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(blur_frames >= 4U && st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_TARGET_LOST);
+    assert(sim_brake_stop_count >= 1U);
+}
+
 int main(void)
 {
     test_full_closed_loop_and_cli();
@@ -906,7 +1101,8 @@ int main(void)
     test_external_stop_clean_abort();
     test_overlap_blue_and_vision_timeout_brakes();
     test_unlocked_hint_and_two_stage_corridor();
+    test_two_hop_unified_corridor_and_blur_tolerance();
     assert(critical == 0U);
-    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, hint, two-stage corridor, CLI)");
+    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, hint, two-hop, unified corridor, blur tolerance, CLI)");
     return 0;
 }

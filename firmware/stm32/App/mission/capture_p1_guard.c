@@ -8,30 +8,79 @@
 #include <stddef.h>
 #include <string.h>
 
-static float object_min_width_mm(uint8_t class_id)
+static float object_min_width_mm(uint8_t class_id, bool first_trip)
 {
     if (class_id == VISION_CLASS_ORANGE_CUBE)
     {
-        return VISION_GEO_ORANGE_MIN_W_MM;
+        return first_trip ? VISION_GEO_ORANGE_MIN_W_MM : MISSION_UNLOCKED_ORANGE_MIN_W_MM;
     }
     if (class_id == VISION_CLASS_BLACK_PYRAMID)
     {
-        return VISION_GEO_PYRAMID_MIN_W_MM;
+        return first_trip ? VISION_GEO_PYRAMID_MIN_W_MM : MISSION_UNLOCKED_PYRAMID_MIN_W_MM;
     }
-    return VISION_GEO_CUBE_MIN_W_MM;
+    return first_trip ? VISION_GEO_CUBE_MIN_W_MM : MISSION_UNLOCKED_CUBE_MIN_W_MM;
 }
 
-static float object_max_width_mm(uint8_t class_id)
+static float object_max_width_mm(uint8_t class_id, bool first_trip)
 {
     if (class_id == VISION_CLASS_ORANGE_CUBE)
     {
+        /* 双橙块并排可达 ~160 mm，自目标排重保留 135 mm 上限以免把合并双橙误当单块放行。 */
         return VISION_GEO_ORANGE_MAX_W_MM;
     }
     if (class_id == VISION_CLASS_BLACK_PYRAMID)
     {
-        return VISION_GEO_PYRAMID_MAX_W_MM;
+        return first_trip ? VISION_GEO_PYRAMID_MAX_W_MM : MISSION_UNLOCKED_PYRAMID_MAX_W_MM;
     }
-    return VISION_GEO_CUBE_MAX_W_MM;
+    return first_trip ? VISION_GEO_CUBE_MAX_W_MM : MISSION_UNLOCKED_CUBE_MAX_W_MM;
+}
+
+typedef struct
+{
+    vision_geo_point_t mid;
+    vision_geo_point_t left;
+    vision_geo_point_t right;
+    bool has_edges;
+    bool gw_valid;
+    float gw_mm;
+} capture_p1_contact_span_t;
+
+static bool project_raw_contact_span(const vision_target_t *tgt, uint16_t img_w, uint16_t img_h,
+                                     servo_gimbal_pose_t pose, capture_p1_contact_span_t *out)
+{
+    if (tgt == NULL || out == NULL || img_w == 0U || img_h == 0U)
+    {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const float u = (float)tgt->cx;
+    float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
+    if (v_bot > (float)(img_h - 1U))
+    {
+        v_bot = (float)(img_h - 1U);
+    }
+    const vision_geo_status_t st = vision_geo_project_pixel(pose, img_w, img_h, u, v_bot, &out->mid);
+    if (!vision_geo_is_valid(st))
+    {
+        return false;
+    }
+    float u_l = (float)tgt->cx - 0.5f * (float)tgt->w;
+    float u_r = (float)tgt->cx + 0.5f * (float)tgt->w;
+    if (u_l < 0.0f) { u_l = 0.0f; }
+    if (u_r > (float)(img_w - 1U)) { u_r = (float)(img_w - 1U); }
+    if (vision_geo_is_valid(vision_geo_project_pixel(pose, img_w, img_h, u_l, v_bot, &out->left)) &&
+        vision_geo_is_valid(vision_geo_project_pixel(pose, img_w, img_h, u_r, v_bot, &out->right)))
+    {
+        out->has_edges = true;
+        out->gw_mm = hypotf(out->right.x_mm - out->left.x_mm, out->right.y_mm - out->left.y_mm);
+        out->gw_valid = isfinite(out->gw_mm);
+    }
+    return true;
+}
+
+static bool intervals_overlap(float a_min, float a_max, float b_min, float b_max)
+{
+    return a_min <= b_max && a_max >= b_min;
 }
 
 float capture_p1_bbox_iou(const vision_target_t *a, const vision_target_t *b)
@@ -168,6 +217,21 @@ static bool point_in_ellipse(float x_mm, float y_mm, float cx_mm, float cy_mm,
     return (dx * dx + dy * dy) <= 1.0f;
 }
 
+static bool span_hits_ellipse(const capture_p1_contact_span_t *span,
+                              float cx_mm, float cy_mm, float rx_mm, float ry_mm)
+{
+    if (point_in_ellipse(span->mid.x_mm, span->mid.y_mm, cx_mm, cy_mm, rx_mm, ry_mm))
+    {
+        return true;
+    }
+    if (!span->has_edges)
+    {
+        return false;
+    }
+    return point_in_ellipse(span->left.x_mm, span->left.y_mm, cx_mm, cy_mm, rx_mm, ry_mm) ||
+           point_in_ellipse(span->right.x_mm, span->right.y_mm, cx_mm, cy_mm, rx_mm, ry_mm);
+}
+
 bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                 float max_x_mm, float ref_y_mm,
                                 const capture_p1_ring_config_t *ring_cfg, bool first_trip)
@@ -238,10 +302,6 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
     {
         return false;
     }
-    if (!first_trip && target_class_id != VISION_CLASS_ORANGE_CUBE)
-    {
-        return false;
-    }
     const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
@@ -270,8 +330,8 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         float gw_mm = 0.0f;
         if (!capture_p1_project_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
                                             servo->gimbal_pose, &pt, &gw_valid, &gw_mm) ||
-            !gw_valid || gw_mm < object_min_width_mm(tgt->class_id) ||
-            gw_mm > object_max_width_mm(tgt->class_id))
+            !gw_valid || gw_mm < object_min_width_mm(tgt->class_id, first_trip) ||
+            gw_mm > object_max_width_mm(tgt->class_id, first_trip))
         {
             continue;
         }
@@ -289,6 +349,10 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         }
     }
 
+    const float half_y = first_trip
+                             ? MISSION_CAPTURE_COMPANION_HALF_Y_MM
+                             : MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM;
+
     for (uint8_t i = 0U; i < count; i++)
     {
         if ((int16_t)i == self_idx)
@@ -301,43 +365,65 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         {
             continue;
         }
-        vision_geo_point_t pt;
-        bool gw_valid = false;
-        float gw_mm = 0.0f;
-        if (!capture_p1_project_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
-                                            servo->gimbal_pose, &pt, &gw_valid, &gw_mm))
+        if (!first_trip)
+        {
+            /* 蓝块由专用蓝块哨兵拦截；解锁态放行绿/黑同区双物资，双向拦截橙 <-> 绿/黑与双橙。 */
+            if (tgt->class_id == VISION_CLASS_BLUE_CUBE)
+            {
+                continue;
+            }
+            if (target_class_id != VISION_CLASS_ORANGE_CUBE &&
+                tgt->class_id != VISION_CLASS_ORANGE_CUBE)
+            {
+                continue;
+            }
+        }
+        capture_p1_contact_span_t span;
+        if (!project_raw_contact_span(tgt, snap->detection.img_w, snap->detection.img_h,
+                                      servo->gimbal_pose, &span))
         {
             continue;
         }
-        if (!gw_valid || gw_mm < object_min_width_mm(tgt->class_id))
+        if (!span.gw_valid || span.gw_mm < object_min_width_mm(tgt->class_id, first_trip))
         {
             continue;
         }
-        float px = pt.x_mm;
-        float py = pt.y_mm;
-        if (compensate)
+        float pts_x[3];
+        float pts_y[3];
+        uint8_t npts = 1U;
+        pts_x[0] = span.mid.x_mm;
+        pts_y[0] = span.mid.y_mm;
+        if (span.has_edges)
         {
-            (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm, &px, &py);
+            pts_x[1] = span.left.x_mm;
+            pts_y[1] = span.left.y_mm;
+            pts_x[2] = span.right.x_mm;
+            pts_y[2] = span.right.y_mm;
+            npts = 3U;
         }
-        if (px >= MISSION_CAPTURE_RING_X_MIN_MM && px <= sweep_max_x)
+        float x_min = 1.0e9f;
+        float x_max = -1.0e9f;
+        float y_min = 1.0e9f;
+        float y_max = -1.0e9f;
+        for (uint8_t k = 0U; k < npts; k++)
         {
-            if (first_trip)
+            float px = pts_x[k];
+            float py = pts_y[k];
+            if (compensate)
             {
-                if (fabsf(py - target_y_mm) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM ||
-                    fabsf(py) <= MISSION_CAPTURE_COMPANION_HALF_Y_MM)
-                {
-                    return true;
-                }
+                (void)motion_history_compensate_point(capture_ms, now_ms, pts_x[k], pts_y[k],
+                                                      &px, &py);
             }
-            else
-            {
-                /* 选项 1A：解锁态橙块仅拦截正前必撞核心区（|y|<=40 且 |y-target_y|<=40 mm）。 */
-                if (fabsf(py) <= MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM &&
-                    fabsf(py - target_y_mm) <= MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM)
-                {
-                    return true;
-                }
-            }
+            if (px < x_min) { x_min = px; }
+            if (px > x_max) { x_max = px; }
+            if (py < y_min) { y_min = py; }
+            if (py > y_max) { y_max = py; }
+        }
+        if (intervals_overlap(x_min, x_max, MISSION_CAPTURE_RING_X_MIN_MM, sweep_max_x) &&
+            (intervals_overlap(y_min, y_max, -half_y, half_y) ||
+             intervals_overlap(y_min, y_max, target_y_mm - half_y, target_y_mm + half_y)))
+        {
+            return true;
         }
     }
     return false;
@@ -361,6 +447,8 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
+
+    /* 第一遍：按主载荷紧凑椭圆与蓝块椭圆统计环内明确载荷（橙长块兼顾底边三点穿环）。 */
     for (uint8_t i = 0U; i < count; i++)
     {
         const vision_target_t *tgt = &snap->detection.targets[i];
@@ -382,21 +470,24 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
         {
             continue;
         }
-        vision_geo_point_t pt;
-        bool gw_valid = false;
-        float gw_mm = 0.0f;
-        if (!capture_p1_project_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
-                                            servo->gimbal_pose, &pt, &gw_valid, &gw_mm))
+        capture_p1_contact_span_t span;
+        if (!project_raw_contact_span(tgt, snap->detection.img_w, snap->detection.img_h,
+                                      servo->gimbal_pose, &span))
         {
             continue;
         }
-        if (!gw_valid || gw_mm < object_min_width_mm(tgt->class_id))
+        if (!span.gw_valid || span.gw_mm < object_min_width_mm(tgt->class_id, true))
         {
             continue;
         }
         const float rx = (tgt->class_id == VISION_CLASS_BLUE_CUBE) ? cfg.blue_rx_mm : cfg.ring_rx_mm;
         const float ry = (tgt->class_id == VISION_CLASS_BLUE_CUBE) ? cfg.blue_ry_mm : cfg.ring_ry_mm;
-        if (!point_in_ellipse(pt.x_mm, pt.y_mm, cfg.ring_cx_mm, cfg.ring_cy_mm, rx, ry))
+        const bool in_ring =
+            (tgt->class_id == VISION_CLASS_ORANGE_CUBE)
+                ? span_hits_ellipse(&span, cfg.ring_cx_mm, cfg.ring_cy_mm, rx, ry)
+                : point_in_ellipse(span.mid.x_mm, span.mid.y_mm, cfg.ring_cx_mm, cfg.ring_cy_mm,
+                                   rx, ry);
+        if (!in_ring)
         {
             continue;
         }
@@ -408,15 +499,81 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
         else if (tgt->class_id == VISION_CLASS_GREEN_CUBE)
         {
             /* 环内双绿块紧贴被合为一个超宽框时按 2 块计，防首趟多块漏判。 */
-            out->green = (uint8_t)(out->green + ((gw_mm > VISION_GEO_CUBE_MAX_W_MM) ? 2U : 1U));
+            out->green = (uint8_t)(out->green + ((span.gw_mm > VISION_GEO_CUBE_MAX_W_MM) ? 2U : 1U));
         }
         else if (tgt->class_id == VISION_CLASS_BLACK_PYRAMID)
         {
-            out->black = (uint8_t)(out->black + ((gw_mm > VISION_GEO_PYRAMID_MAX_W_MM) ? 2U : 1U));
+            out->black = (uint8_t)(out->black + ((span.gw_mm > VISION_GEO_PYRAMID_MAX_W_MM) ? 2U : 1U));
         }
         else if (tgt->class_id == VISION_CLASS_ORANGE_CUBE)
         {
-            out->orange = (uint8_t)(out->orange + ((gw_mm > VISION_GEO_ORANGE_MAX_W_MM) ? 2U : 1U));
+            out->orange = (uint8_t)(out->orange + ((span.gw_mm > VISION_GEO_ORANGE_MAX_W_MM) ? 2U : 1U));
+        }
+    }
+
+    /* 第二遍（异类混夹警戒椭圆）：仅当环内已确认单侧类别时，以放大椭圆+半遮挡低门槛复扫对侧异类，
+     * 专防撑爪微张前凸、伤员竖夹旁挤绿块及高块半遮挡低分窄框漏判。 */
+    const bool scan_supply_mix = (out->orange > 0U && out->green == 0U && out->black == 0U);
+    const bool scan_orange_mix = ((out->green > 0U || out->black > 0U) && out->orange == 0U);
+    if (!scan_supply_mix && !scan_orange_mix)
+    {
+        return;
+    }
+
+    const float mix_rx = cfg.ring_rx_mm + MISSION_CAPTURE_MIX_RX_EXTRA_MM;
+    const float mix_ry = cfg.ring_ry_mm + MISSION_CAPTURE_MIX_RY_EXTRA_MM;
+    for (uint8_t i = 0U; i < count; i++)
+    {
+        const vision_target_t *tgt = &snap->detection.targets[i];
+        if (tgt->w < MISSION_CAPTURE_MIX_MIN_BOX_PX ||
+            tgt->h < MISSION_CAPTURE_MIX_MIN_BOX_PX ||
+            tgt->score_permille < MISSION_CAPTURE_MIX_MIN_SCORE_PERMILLE)
+        {
+            continue;
+        }
+        if (scan_supply_mix)
+        {
+            if (tgt->class_id != VISION_CLASS_GREEN_CUBE &&
+                tgt->class_id != VISION_CLASS_BLACK_PYRAMID)
+            {
+                continue;
+            }
+        }
+        else
+        {
+            if (tgt->class_id != VISION_CLASS_ORANGE_CUBE)
+            {
+                continue;
+            }
+        }
+        capture_p1_contact_span_t span;
+        if (!project_raw_contact_span(tgt, snap->detection.img_w, snap->detection.img_h,
+                                      servo->gimbal_pose, &span))
+        {
+            continue;
+        }
+        const float min_w = (tgt->class_id == VISION_CLASS_ORANGE_CUBE)
+                                ? MISSION_CAPTURE_MIX_ORANGE_MIN_W_MM
+                                : MISSION_CAPTURE_MIX_MIN_W_MM;
+        if (!span.gw_valid || span.gw_mm < min_w)
+        {
+            continue;
+        }
+        if (!span_hits_ellipse(&span, cfg.ring_cx_mm, cfg.ring_cy_mm, mix_rx, mix_ry))
+        {
+            continue;
+        }
+        if (tgt->class_id == VISION_CLASS_GREEN_CUBE)
+        {
+            out->green++;
+        }
+        else if (tgt->class_id == VISION_CLASS_BLACK_PYRAMID)
+        {
+            out->black++;
+        }
+        else if (tgt->class_id == VISION_CLASS_ORANGE_CUBE)
+        {
+            out->orange++;
         }
     }
 }

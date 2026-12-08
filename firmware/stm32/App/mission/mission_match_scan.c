@@ -12,8 +12,8 @@
 #define MATCH_MAX_SCAN_CYCLES 2U
 #define MATCH_REPOS_DRIVE_TIMEOUT_MS 3500U
 #define MATCH_UNSTICK_DRIVE_TIMEOUT_MS 2000U
-#define MATCH_SAME_TARGET_BEARING_TOL_DEG 20.0f
-#define MATCH_SCAN_DIRECT_MIN_BEARING_DEG (-12.0f)
+#define MATCH_SCAN_DIRECT_MIN_BEARING_DEG (-5.0f)
+#define MATCH_REPOS_MIN_PROGRESS_MM 150.0f
 
 static void save_pending_hint(const mission_select_unlocked_result_t *sel, bool has_abs_yaw,
                               float abs_yaw_rad)
@@ -106,7 +106,7 @@ void match_enter_scan_field(uint32_t now_ms)
 
 void match_enter_reposition(uint32_t now_ms)
 {
-    static const float center_offsets_deg[3] = {0.0f, 35.0f, -35.0f};
+    static const float center_offsets_deg[5] = {0.0f, 45.0f, -45.0f, 90.0f, -90.0f};
     servo_status_t servo;
     servo_get_status(&servo);
     if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
@@ -122,7 +122,7 @@ void match_enter_reposition(uint32_t now_ms)
     heading_get_status(&match_work.heading);
     const bool has_anchor =
         match_work.heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL);
-    const float off_deg = center_offsets_deg[match_ctx.repos_cycle % 3U];
+    const float off_deg = center_offsets_deg[match_ctx.repos_cycle % 5U];
     match_ctx.repos_cycle++;
     match_ctx.repos_has_abs_yaw = has_anchor;
     match_ctx.repos_target_yaw_rad =
@@ -184,17 +184,9 @@ void match_step_obs_confirm(uint32_t now_ms)
                                        VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts,
                                        &match_work.sel))
     {
-        if (match_ctx.confirm_hits > 0U &&
-            (match_work.sel.locked_class_id != match_ctx.confirm_last_class_id ||
-             fabsf(match_work.sel.geo.bearing_deg - match_ctx.confirm_last_bearing_deg) >
-                 MATCH_SAME_TARGET_BEARING_TOL_DEG))
-        {
-            match_ctx.confirm_hits = 0U;
-        }
+        /* 连续 2 帧存在任意合法目标即直接进 P0（第 2 帧切至更高分目标时不清空计数，消除双目标竞争犹豫）。 */
         match_ctx.confirm_hits++;
         match_ctx.confirm_misses = 0U;
-        match_ctx.confirm_last_class_id = match_work.sel.locked_class_id;
-        match_ctx.confirm_last_bearing_deg = match_work.sel.geo.bearing_deg;
         match_ctx.target_class_id = match_work.sel.locked_class_id;
         match_ctx.target_capture_mask = match_work.sel.capture_mask;
         taskENTER_CRITICAL();
@@ -203,7 +195,7 @@ void match_step_obs_confirm(uint32_t now_ms)
 
         if (match_ctx.confirm_hits >= MISSION_MATCH_CONFIRM_FRAMES)
         {
-            /* 静止视野内已连采 2 帧同一目标：保留目标 Hint 直接进 P0，由 P0 唯一一次精转后直冲。 */
+            /* 静止视野内已连采 2 帧合法目标：保留最新高分目标 Hint 直接进 P0，由 P0 唯一一次精转后直冲。 */
             heading_get_status(&match_work.heading);
             const bool has_abs = match_work.heading.valid;
             const float abs_yaw =
@@ -259,6 +251,8 @@ void match_step_scan_field(uint32_t now_ms)
             match_enter_finish(MATCH_RES_FAULT, now_ms);
             return;
         }
+        heading_get_status(&match_work.heading);
+        match_ctx.scan_start_yaw_rad = match_work.heading.yaw_rad;
         match_ctx.scan_spinning = true;
         match_ctx.scan_spin_start_ms = now_ms;
         match_ctx.last_vw_ms = now_ms;
@@ -266,8 +260,11 @@ void match_step_scan_field(uint32_t now_ms)
         return;
     }
 
-    /* 满圈无合法目标 -> 电制动后切入安全换位。 */
-    if ((uint32_t)(now_ms - match_ctx.scan_spin_start_ms) >= MISSION_MATCH_SCAN_TIMEOUT_MS)
+    /* IMU 转满 360° 或达到扫描超时仍无合法目标 -> 电制动后切入安全换位，杜绝原地空转两三圈。 */
+    heading_get_status(&match_work.heading);
+    if ((match_work.heading.valid &&
+         fabsf(match_work.heading.yaw_rad - match_ctx.scan_start_yaw_rad) >= 2.0f * MISSION_PI) ||
+        (uint32_t)(now_ms - match_ctx.scan_spin_start_ms) >= MISSION_MATCH_SCAN_TIMEOUT_MS)
     {
         chassis_brake_stop();
         match_enter_reposition(now_ms);
@@ -311,16 +308,8 @@ void match_step_scan_field(uint32_t now_ms)
         float bearing_now = match_work.sel.geo.bearing_deg;
         (void)motion_history_compensate_bearing(capture_ms, now_ms,
                                                 match_work.sel.geo.bearing_deg, &bearing_now);
-        if (match_ctx.scan_hits > 0U &&
-            (match_work.sel.locked_class_id != match_ctx.scan_last_class_id ||
-             fabsf(bearing_now - match_ctx.scan_last_bearing_deg) >
-                 MATCH_SAME_TARGET_BEARING_TOL_DEG))
-        {
-            match_ctx.scan_hits = 0U;
-        }
+        /* 任意合法候选连续命中 2 帧即刹停（滤除单帧误检，同时允许第 2 帧切至更高分目标不清零计数）。 */
         match_ctx.scan_hits++;
-        match_ctx.scan_last_class_id = match_work.sel.locked_class_id;
-        match_ctx.scan_last_bearing_deg = bearing_now;
         match_ctx.target_class_id = match_work.sel.locked_class_id;
         match_ctx.target_capture_mask = match_work.sel.capture_mask;
         taskENTER_CRITICAL();
@@ -336,8 +325,8 @@ void match_step_scan_field(uint32_t now_ms)
             save_pending_hint(&match_work.sel, has_abs, abs_yaw);
             match_ctx.scan_align_cycles++;
             chassis_brake_stop();
-            /* CCW 扫描中目标在 bearing >= -12° 时制动后仍稳留视场内，直接携 Hint 进 P0（省去 SCAN_ALIGN 与 OBS_CONFIRM）；
-             * 仅贴右边缘将滑出视场时走一次 SCAN_ALIGN 回拉后直进 P0。 */
+            /* CCW 扫描中目标在 bearing >= -5° 时制动后仍稳留视场内，直接携 Hint 进 P0；
+             * 偏右 (< -5°) 走一次 SCAN_ALIGN 拉回中轴再进 P0，避免制动惯性把目标甩出右边沿引发超时。 */
             if (bearing_now >= MATCH_SCAN_DIRECT_MIN_BEARING_DEG)
             {
                 match_start_approach_unlocked(now_ms);
@@ -506,6 +495,10 @@ void match_step_reposition(uint32_t now_ms)
                 match_enter_finish(MATCH_RES_ABORTED, now_ms);
                 return;
             }
+            if (fabsf(match_work.chassis.distance_mm) < MATCH_REPOS_MIN_PROGRESS_MM)
+            {
+                match_ctx.repos_cycle++;
+            }
             match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_END;
             return;
         }
@@ -515,6 +508,10 @@ void match_step_reposition(uint32_t now_ms)
         if (vision_obs_is_stale_or_fault(&match_work.snap, VISION_FRAME_TIMEOUT_MS))
         {
             chassis_brake_stop();
+            if (fabsf(match_work.chassis.distance_mm) < MATCH_REPOS_MIN_PROGRESS_MM)
+            {
+                match_ctx.repos_cycle++;
+            }
             match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_END;
             return;
         }
@@ -536,6 +533,10 @@ void match_step_reposition(uint32_t now_ms)
                                            MISSION_VEHICLE_BODY_HALF_Y_MM, NULL))
         {
             chassis_brake_stop();
+            if (fabsf(match_work.chassis.distance_mm) < MATCH_REPOS_MIN_PROGRESS_MM)
+            {
+                match_ctx.repos_cycle++;
+            }
             match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_END;
             return;
         }
@@ -545,6 +546,10 @@ void match_step_reposition(uint32_t now_ms)
         if (mission_has_opp_base_hazard(&match_work.nav))
         {
             chassis_brake_stop();
+            if (fabsf(match_work.chassis.distance_mm) < MATCH_REPOS_MIN_PROGRESS_MM)
+            {
+                match_ctx.repos_cycle++;
+            }
             match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_END;
             return;
         }
@@ -562,6 +567,10 @@ void match_step_reposition(uint32_t now_ms)
             if (near_x <= MISSION_MATCH_REPOS_STOP_X_MM)
             {
                 chassis_brake_stop();
+                if (fabsf(match_work.chassis.distance_mm) < MATCH_REPOS_MIN_PROGRESS_MM)
+                {
+                    match_ctx.repos_cycle++;
+                }
                 match_ctx.repos_phase = MATCH_SUB_PHASE_WAIT_END;
             }
         }

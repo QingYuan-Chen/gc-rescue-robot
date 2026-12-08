@@ -38,6 +38,7 @@ typedef struct
     bool confirm_after_align;
     bool scan_spinning;
     uint32_t scan_spin_start_ms;
+    float scan_start_yaw_rad;
     uint8_t scan_align_cycles;
     uint8_t scan_hits;
     float align_bearing_deg;

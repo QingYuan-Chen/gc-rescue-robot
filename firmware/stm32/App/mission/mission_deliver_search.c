@@ -46,15 +46,28 @@ void deliver_enter_search_scan(uint32_t now_ms)
     taskEXIT_CRITICAL();
 }
 
-/* 两级门槛 + 隔板窄度斜视门控刷新 yaw_own_base 锚点：
- * 1) 首次冷启动建锚宽松（r∈[0.42,0.58]、|bearing|<=6°），已有锚点刷新严格（r∈[0.45,0.55]、|bearing|<=3.5°）；
- * 2) 仅当本方基地左右不贴边（divider_rel_valid）且隔板像素宽占比 <= 0.13（正对中轴窄条）时允许确认，
- *    阻断侧翼斜瞄隔板把斜角误锁成基地法线；
- * 3) RETURN_APPROACH 中远距黄金窗口（700~1250 mm、非急转 |omega|<=20°/s）提前建锚，避免进近后贴边死锁。 */
+/* 两级门槛 + 锚点保护门控刷新 yaw_own_base 锚点：
+ * 1) 已有有效锚点（如 S1..S4 出发角先验或已建基准）时：
+ *    - RETURN_APPROACH 运动回巢期间绝不覆写锚点（实测斜视 25°~30° 时 r 仍可近 0.50、宽占比 <0.13）；
+ *    - 仅在 ALIGN_DIVIDER 稳态且当前车身已贴近旧锚点（<=5°）、单次偏差 <=3°、且距上次刷新 >=1000 ms 时，
+ *      按 0.25 权重低通微调，阻断多帧连续小步把法线拉偏；
+ * 2) 无锚点冷启动（AUTO）：要求更严隔板窄度（<=0.11）、居中（±0.06）与方位（<=5°），减少斜视误锁。 */
 void deliver_try_update_base_yaw_anchor(const vision_base_nav_t *nav, uint32_t capture_ms,
                                         uint32_t now_ms, bool is_approach_window)
 {
     if (nav == NULL || nav->stage != VISION_BASE_STAGE_DIVIDER_GUIDED || !nav->divider_rel_valid)
+    {
+        deliver_ctx.anchor_confirm_frames = 0U;
+        return;
+    }
+
+    float prior_yaw = 0.0f;
+    uint32_t prior_updated_ms = 0U;
+    const bool has_anchor =
+        motion_history_get_base_yaw_anchor(&prior_yaw, NULL, &prior_updated_ms);
+
+    /* 已有有效基地法线锚点时，禁止在 RETURN_APPROACH 斜向回巢途中修改锚点。 */
+    if (has_anchor && is_approach_window)
     {
         deliver_ctx.anchor_confirm_frames = 0U;
         return;
@@ -78,14 +91,15 @@ void deliver_try_update_base_yaw_anchor(const vision_base_nav_t *nav, uint32_t c
         }
     }
 
+    const float div_w_max = has_anchor ? MISSION_DELIVER_ANCHOR_DIV_W_RATIO_MAX
+                                       : MISSION_DELIVER_ANCHOR_COLD_DIV_W_RATIO_MAX;
     if (!isfinite(nav->divider_width_ratio) || nav->divider_width_ratio <= 0.0f ||
-        nav->divider_width_ratio > MISSION_DELIVER_ANCHOR_DIV_W_RATIO_MAX)
+        nav->divider_width_ratio > div_w_max)
     {
         deliver_ctx.anchor_confirm_frames = 0U;
         return;
     }
 
-    const bool has_anchor = motion_history_get_base_yaw_anchor(NULL, NULL, NULL);
     const float rel_tol =
         has_anchor ? MISSION_DELIVER_ANCHOR_REL_TOL : MISSION_DELIVER_ANCHOR_COLD_REL_TOL;
     const float bearing_tol =
@@ -110,9 +124,27 @@ void deliver_try_update_base_yaw_anchor(const vision_base_nav_t *nav, uint32_t c
             float bearing_now_deg = nav->divider_bearing_deg;
             (void)motion_history_compensate_bearing(capture_ms, now_ms, nav->divider_bearing_deg,
                                                     &bearing_now_deg);
-            const float yaw_anchor_rad =
+            const float yaw_cand_rad =
                 deliver_work.heading.yaw_rad + bearing_now_deg * MISSION_DEG_TO_RAD;
-            motion_history_set_base_yaw_anchor(yaw_anchor_rad, now_ms);
+            if (!has_anchor)
+            {
+                motion_history_set_base_yaw_anchor(yaw_cand_rad, now_ms);
+            }
+            else
+            {
+                const float body_err_deg = fabsf(mission_wrap_deg_180(
+                    (deliver_work.heading.yaw_rad - prior_yaw) * MISSION_RAD_TO_DEG));
+                const float diff_rad = mission_wrap_pi(yaw_cand_rad - prior_yaw);
+                const float diff_deg = fabsf(diff_rad * MISSION_RAD_TO_DEG);
+                if (body_err_deg <= MISSION_DELIVER_SQUARE_RECHECK_DEG &&
+                    diff_deg <= MISSION_DELIVER_ANCHOR_TRIM_MAX_DEG &&
+                    (uint32_t)(now_ms - prior_updated_ms) >= MISSION_DELIVER_ANCHOR_TRIM_MIN_MS)
+                {
+                    const float trimmed =
+                        mission_wrap_pi(prior_yaw + MISSION_DELIVER_ANCHOR_TRIM_GAIN * diff_rad);
+                    motion_history_set_base_yaw_anchor(trimmed, now_ms);
+                }
+            }
         }
     }
 }

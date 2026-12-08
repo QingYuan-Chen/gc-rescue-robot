@@ -1555,6 +1555,118 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     assert(fabsf(first_locked_div_x - (float)(base_x - stopped_x_mm)) < 25.0f);
 }
 
+/* ======================== 7. 防斜推锚点锁定、横移绝对航向还原与无锚点复核降级 ======================== */
+static void test_anchor_anti_poison_shift_abs_yaw_and_unanchored_verify(void)
+{
+    const double base_x = 1450.0;
+
+    /* 7a. 携带 S1..S4 先验锚点（yaw=0）从侧翼 -25.8° 斜向进入 RETURN_APPROACH，
+     *     连续 12+ 帧刻意制造看似居中的对称假象（divider_rel_pos≈0.49, width_ratio<=0.10）：
+     *     先验锚点必须纹丝不动（漂移 < 0.005 rad），且冲推前经 SQUARE_TURN 转正。 */
+    reset_sim(300.0, 400.0, -0.45, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    unsigned oblique_frames = 0U;
+    double yaw_at_push = 999.0;
+    for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_PUSHING && yaw_at_push > 100.0)
+        {
+            yaw_at_push = sim_yaw_rad;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            if (cur.state == DELIVER_RETURN_APPROACH && n >= 2U)
+            {
+                /* 复现 S11_v15_f000046 实拍：斜视下隔板居基地框中点 r≈0.49、宽比≈0.08。 */
+                tgts[0].cx = tgts[1].cx;
+                if (tgts[0].w < 140U) { tgts[0].w = 140U; }
+                tgts[1].w = (uint16_t)(tgts[0].w / 12U);
+                if (tgts[1].w < 8U) { tgts[1].w = 8U; }
+                oblique_frames++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_status_t st;
+    mission_deliver_get_status(&st);
+    float anc_rad = 99.0f;
+    assert(oblique_frames >= 10U);
+    assert(motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL));
+    assert(fabsf(anc_rad) < 0.005f);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabs(atan2(sin(yaw_at_push), cos(yaw_at_push))) < 0.06);
+
+    /* 7b. 横移绝对航向闭环：SHIFT_DRIVE 期间人为注入 +4.6° 打滑偏航，
+     *     SHIFT_TURN_BACK 必须按绝对锚点 yaw=0 还原至 <= 1.7°，杜绝相对转角累积歪斜。 */
+    reset_sim(840.0, 320.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    bool injected_slip = false;
+    yaw_at_push = 999.0;
+    for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (!injected_slip && cur.state == DELIVER_SHIFT_DRIVE)
+        {
+            sim_yaw_rad += 0.08;
+            sim_heading.yaw_rad = (float)sim_yaw_rad;
+            injected_slip = true;
+        }
+        if (cur.state == DELIVER_PUSHING && yaw_at_push > 100.0)
+        {
+            yaw_at_push = sim_yaw_rad;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(injected_slip);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabs(atan2(sin(yaw_at_push), cos(yaw_at_push))) <= 0.03);
+
+    /* 7c. 无锚点 VERIFY_DROP 降级回归：不设基地锚点且开启首趟复核，绝不因缺锚点卡死超时。 */
+    reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(!motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
+    bool released = false;
+    for (unsigned step = 0U; step < 1600U && mission_deliver_is_active(); step++)
+    {
+        if (!released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
+        {
+            released = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[5];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            if (released &&
+                make_box_world(SERVO_GIMBAL_SEARCH, VISION_CLASS_GREEN_CUBE,
+                               base_x + 90.0, 155.0, 40.0f, &tgts[n]))
+            {
+                n++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(released);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(st.first_trip_unlocked);
+}
+
 int main(void)
 {
     test_full_h1_to_h4_first_trip_supply_unlock();
@@ -1563,7 +1675,8 @@ int main(void)
     test_safety_sentinels_and_external_stop();
     test_m2_m3_m4_end_to_end_deliver_auto();
     test_base_squaring_anchor_and_skew_orbit();
+    test_anchor_anti_poison_shift_abs_yaw_and_unanchored_verify();
     assert(critical == 0U);
-    puts("PASS: mission_deliver (H1-H4, square turn, skew orbit, 3-step shift, push guard, repush, sentinels, M2+M3+M4 auto)");
+    puts("PASS: mission_deliver (H1-H4, square turn, skew orbit, anti-poison anchor, abs-yaw shift, unanchored verify, M2+M3+M4 auto)");
     return 0;
 }

@@ -38,6 +38,8 @@ typedef struct
     approach_p0_target_hint_t hint;
     bool turn_waiting_release;
     bool saw_moving_before_lock;
+    bool two_hop_pending;
+    float planned_stop_x_mm;
     uint32_t turn_release_ms;
     uint32_t start_ms;
     mission_frame_tracker_t frame;
@@ -176,10 +178,12 @@ static bool has_ray_blue_hazard(const vision_snapshot_t *snap, const servo_statu
     return false;
 }
 
-/* 解锁态两段式阶梯蓝块走廊检测（选块/P0预检/P0行进共用整车几何：前铲宽体 112 mm + 闭合爪窄段 68 mm）。 */
+/* 解锁态两段式阶梯蓝块走廊检测（选块/P0预检/P0行进共用整车停稳包络：前铲 112 mm + 闭爪 68 mm + 25 mm；
+ * 行进态先按 motion_history_compensate_point() 扣除视觉运动延迟，彻底消除 55 mm 静/动走廊断层）。 */
 static bool has_two_stage_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                       uint32_t now_ms, float ray_angle_rad,
-                                      float body_max_x_mm, float claw_max_x_mm)
+                                      float body_max_x_mm, float claw_max_x_mm,
+                                      bool compensate, uint32_t capture_ms)
 {
     if (snap == NULL || servo == NULL || !snap->fresh ||
         snap->link_state != VISION_LINK_OK_TARGETS ||
@@ -232,19 +236,23 @@ static bool has_two_stage_blue_hazard(const vision_snapshot_t *snap, const servo
                 vision_geo_project_pixel(servo->gimbal_pose, img_w, img_h, sample_u[k], v_bot, &pt);
             if (vision_geo_is_valid(st) && pt.x_mm > 0.0f)
             {
-                rx[n_pts] = pt.x_mm * c + pt.y_mm * s;
-                ry[n_pts] = -pt.x_mm * s + pt.y_mm * c;
+                float px = pt.x_mm;
+                float py = pt.y_mm;
+                if (compensate)
+                {
+                    (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm,
+                                                          &px, &py);
+                }
+                rx[n_pts] = px * c + py * s;
+                ry[n_pts] = -px * s + py * c;
                 n_pts++;
             }
         }
+        /* 底边贴边代表蓝块极近（x≈160..240 mm），仅保证纳入 [0, 260 mm] 近端通道检查，不再拉爆至 2500 mm。 */
         const float eff_body_max =
-            (bottom_clipped && body_max_x_mm < VISION_GEO_MAX_X_MM)
-                ? VISION_GEO_MAX_X_MM
-                : body_max_x_mm;
+            (bottom_clipped && body_max_x_mm < 260.0f) ? 260.0f : body_max_x_mm;
         const float eff_claw_max =
-            (bottom_clipped && claw_max_x_mm < VISION_GEO_MAX_X_MM)
-                ? VISION_GEO_MAX_X_MM
-                : claw_max_x_mm;
+            (bottom_clipped && claw_max_x_mm < 260.0f) ? 260.0f : claw_max_x_mm;
         if (n_pts == 1U)
         {
             if (mission_segment_hits_two_stage_corridor(rx[0], ry[0], rx[0], ry[0],
@@ -389,7 +397,7 @@ static bool match_hinted_target(const vision_snapshot_t *snap, const servo_statu
             continue;
         }
         vision_geo_point_t pt;
-        const vision_geo_status_t st = vision_geo_project_target(
+        const vision_geo_status_t st = mission_select_project_unlocked_object(
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &pt);
         if (!vision_geo_is_valid(st) || pt.x_mm <= 0.0f || pt.x_mm > MISSION_UNLOCKED_MAX_X_MM)
         {
@@ -592,8 +600,24 @@ static void step_locking(uint32_t now_ms)
     const float r0 = hypotf(x0, y0);
     const float turn_rad = atan2f(y0, x0);
     const float turn_deg = turn_rad * MISSION_RAD_TO_DEG;
-    const float raw_drive_mm = r0 - MISSION_APPROACH_OVERLAP_X_MM;
+    float raw_drive_mm = r0 - MISSION_APPROACH_OVERLAP_X_MM;
+    if (ctx.unlocked_mode && !ctx.two_hop_pending &&
+        raw_drive_mm > MISSION_APPROACH_TWO_HOP_TRIG_MM)
+    {
+        /* 远距（> 1350 mm）采用两跳：首跳先抵近至 600 mm 精测带（单跳 <= 1350 mm，稳低于 5000 ms 上限），再自动重锁短冲。 */
+        raw_drive_mm = r0 - MISSION_APPROACH_HOP_STOP_X_MM;
+        if (raw_drive_mm > 1350.0f)
+        {
+            raw_drive_mm = 1350.0f;
+        }
+        ctx.two_hop_pending = true;
+    }
+    else
+    {
+        ctx.two_hop_pending = false;
+    }
     const float drive_mm = (raw_drive_mm > 0.0f) ? raw_drive_mm : 0.0f;
+    ctx.planned_stop_x_mm = r0 - drive_mm;
 
     taskENTER_CRITICAL();
     ctx.status.locked_x_mm = x0;
@@ -603,7 +627,7 @@ static void step_locking(uint32_t now_ms)
     ctx.status.remaining_mm = drive_mm;
     taskEXIT_CRITICAL();
 
-    /* 启动前安全预检：首趟维持 125 mm 单段严控；解锁态切换为与选块同构的两段式阶梯走廊（前铲 112 + 闭爪 68）。 */
+    /* 启动前安全预检：首趟维持 125 mm 单段严控；解锁态与选块/行进共用两段式阶梯走廊（+25 mm）。 */
     if (drive_mm > MISSION_APPROACH_MIN_DRIVE_MM ||
         fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG)
     {
@@ -611,11 +635,11 @@ static void step_locking(uint32_t now_ms)
         if (ctx.unlocked_mode)
         {
             const float body_max_x =
-                drive_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_STATIC_MARGIN_MM;
+                drive_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
             const float claw_max_x =
-                drive_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_STATIC_MARGIN_MM;
+                drive_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
             blue_hazard = has_two_stage_blue_hazard(&work_snap, &servo, now_ms, turn_rad,
-                                                    body_max_x, claw_max_x);
+                                                    body_max_x, claw_max_x, false, 0U);
         }
         else
         {
@@ -772,16 +796,16 @@ static void step_driving(uint32_t now_ms)
         return;
     }
 
-    /* 哨兵 1：蓝块走廊侵入（首趟保持 125 mm 单段严控；解锁态用两段式阶梯走廊 + 70 mm 动态制动延迟余量）。 */
+    /* 哨兵 1：蓝块走廊侵入（首趟保持 125 mm 单段严控；解锁态先扣除视觉运动延迟，再用与选块完全一致的 +25 mm 两段式包络）。 */
     bool drive_blue_hazard = false;
     if (ctx.unlocked_mode)
     {
         const float body_max_x =
-            rem + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_DYNAMIC_MARGIN_MM;
+            rem + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
         const float claw_max_x =
-            rem + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_DYNAMIC_MARGIN_MM;
+            rem + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
         drive_blue_hazard = has_two_stage_blue_hazard(&work_snap, &servo, now_ms, 0.0f,
-                                                      body_max_x, claw_max_x);
+                                                      body_max_x, claw_max_x, true, capture_ms);
     }
     else
     {
@@ -812,11 +836,15 @@ static void step_driving(uint32_t now_ms)
         return;
     }
 
-    const float exp_x = rem + MISSION_APPROACH_OVERLAP_X_MM;
+    const float stop_x = (ctx.planned_stop_x_mm > 10.0f) ? ctx.planned_stop_x_mm
+                                                         : MISSION_APPROACH_OVERLAP_X_MM;
+    const float exp_x = rem + stop_x;
     const float exp_y = 0.0f;
     const uint8_t count = work_snap.detection.target_count <= VISION_MAX_TARGETS
                               ? work_snap.detection.target_count
                               : VISION_MAX_TARGETS;
+    const float max_v = (work_snap.detection.img_h > 0U) ? (float)(work_snap.detection.img_h - 1U)
+                                                         : 0.0f;
 
     bool matched = false;
     bool found_same_class = false;
@@ -834,9 +862,20 @@ static void step_driving(uint32_t now_ms)
             continue;
         }
         vision_geo_point_t pt;
-        const vision_geo_status_t pt_st =
-            vision_geo_project_target(servo.gimbal_pose, work_snap.detection.img_w,
-                                      work_snap.detection.img_h, tgt, &pt);
+        vision_geo_status_t pt_st;
+        if (ctx.unlocked_mode)
+        {
+            /* 解锁态高速行进用裸底边投影跟踪，避免加速模糊或紧贴双块被 MERGED_BOX 误判丢点急刹。 */
+            float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
+            if (v_bot > max_v) { v_bot = max_v; }
+            pt_st = vision_geo_project_pixel(servo.gimbal_pose, work_snap.detection.img_w,
+                                             work_snap.detection.img_h, (float)tgt->cx, v_bot, &pt);
+        }
+        else
+        {
+            pt_st = vision_geo_project_target(servo.gimbal_pose, work_snap.detection.img_w,
+                                              work_snap.detection.img_h, tgt, &pt);
+        }
         if (!vision_geo_is_valid(pt_st))
         {
             continue;
@@ -870,7 +909,9 @@ static void step_driving(uint32_t now_ms)
         ctx.status.miss_frames++;
     }
 
-    if (ctx.status.jump_frames >= MISSION_APPROACH_MAX_JUMP_FRAMES ||
+    const uint8_t max_jumps = ctx.unlocked_mode ? MISSION_APPROACH_MAX_JUMP_FRAMES_UNLOCKED
+                                                : MISSION_APPROACH_MAX_JUMP_FRAMES;
+    if (ctx.status.jump_frames >= max_jumps ||
         ctx.status.miss_frames >= MISSION_APPROACH_MAX_MISS_FRAMES)
     {
         trigger_brake_and_wait(APPROACH_P0_RES_TARGET_LOST, now_ms);
@@ -881,6 +922,35 @@ static void step_wait_stop(uint32_t now_ms)
 {
     if (wheel_io_is_stopped())
     {
+        if (ctx.pending_result == APPROACH_P0_RES_OK && ctx.two_hop_pending)
+        {
+            /* 远距首跳已平稳停入精测带：无缝重进静止锁点完成第二跳短冲，不退出重扫。 */
+            ctx.two_hop_pending = false;
+            ctx.hint = (approach_p0_target_hint_t){
+                .valid = true,
+                .class_id = ctx.status.locked_class_id,
+                .capture_mask = ctx.status.capture_mask,
+                .pick_kind = ctx.status.pick_kind,
+                .has_abs_yaw = false,
+                .target_yaw_rad = 0.0f,
+                .expected_range_mm = ctx.planned_stop_x_mm
+            };
+            heading_get_status(&work_heading);
+            if (work_heading.valid)
+            {
+                ctx.hint.has_abs_yaw = true;
+                ctx.hint.target_yaw_rad = work_heading.yaw_rad;
+            }
+            mission_frame_sync(&ctx.frame, now_ms, &work_snap);
+            taskENTER_CRITICAL();
+            ctx.status.state = APPROACH_P0_LOCKING;
+            ctx.status.state_enter_ms = now_ms;
+            ctx.status.lock_samples = 0U;
+            ctx.status.remaining_mm = 0.0f;
+            ctx.pending_result = APPROACH_P0_RES_NONE;
+            taskEXIT_CRITICAL();
+            return;
+        }
         publish_finish(ctx.pending_result, now_ms);
         return;
     }

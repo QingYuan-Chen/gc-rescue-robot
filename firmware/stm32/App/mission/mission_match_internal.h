@@ -60,14 +60,11 @@ typedef struct
     /* 观察与扫描对准状态 */
     uint8_t confirm_hits;
     uint8_t confirm_misses;
-    uint8_t confirm_last_class_id;
-    float confirm_last_bearing_deg;
     bool confirm_after_align;
     bool scan_spinning;
     uint32_t scan_spin_start_ms;
+    float scan_start_yaw_rad;
     uint8_t scan_hits;
-    uint8_t scan_last_class_id;
-    float scan_last_bearing_deg;
     uint8_t scan_align_cycles;
     float align_bearing_deg;
     bool align_has_abs_yaw;

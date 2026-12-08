@@ -230,6 +230,7 @@ bool deliver_try_enter_align_fov_safe(float dx_now_mm, float dy_now_mm, bool cur
 static void start_divider_recovery_backup(uint32_t now_ms)
 {
     deliver_ctx.divider_recoveries++;
+    deliver_ctx.status.shift_retries = 0U;
     deliver_ctx.shift_backup_only = true;
     deliver_ctx.shift_is_flank = false;
     deliver_ctx.shift_has_abs_yaw = false;
@@ -250,6 +251,26 @@ static void start_divider_recovery_backup(uint32_t now_ms)
     deliver_ctx.status.state_enter_ms = now_ms;
     deliver_ctx.wheel_wait.waiting = false;
     taskEXIT_CRITICAL();
+}
+
+static void recover_alignment(uint32_t now_ms)
+{
+    deliver_ctx.align_has_lock = false;
+    if (deliver_ctx.divider_recoveries >= MISSION_DELIVER_MAX_DIV_RECOVERIES)
+    {
+        deliver_trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
+        return;
+    }
+    if (deliver_ctx.align_moving)
+    {
+        chassis_brake_stop();
+        deliver_ctx.align_stopping_for_recover = true;
+        deliver_ctx.wheel_wait.waiting = false;
+    }
+    else
+    {
+        start_divider_recovery_backup(now_ms);
+    }
 }
 
 void deliver_start_shift(float x_div_now_mm, float e_y_mm, uint32_t now_ms)
@@ -296,11 +317,40 @@ void deliver_start_shift(float x_div_now_mm, float e_y_mm, uint32_t now_ms)
     const float drive_mm =
         mission_clampf(fabsf(e_y_mm) / sin_theta, DELIVER_SHIFT_MIN_MM, DELIVER_SHIFT_MAX_MM);
 
+    float turn_cmd_deg = theta_deg;
+    float anchor_yaw = 0.0f;
+    heading_get_status(&deliver_work.heading);
+    if (deliver_work.heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL))
+    {
+        /* 持有基地法线锚点时全程锁绝对航向，确保三步平移回正精准对齐 anchor_yaw 不累积误差。 */
+        const float target_yaw = mission_wrap_pi(anchor_yaw + theta_deg * MISSION_DEG_TO_RAD);
+        deliver_ctx.shift_has_abs_yaw = true;
+        deliver_ctx.shift_target_yaw_rad = target_yaw;
+        deliver_ctx.shift_restore_yaw_rad = anchor_yaw;
+        turn_cmd_deg =
+            mission_wrap_deg_180((target_yaw - deliver_work.heading.yaw_rad) * MISSION_RAD_TO_DEG);
+    }
+
     deliver_ctx.shift_turn_deg = theta_deg;
     deliver_ctx.shift_drive_mm = drive_mm;
     deliver_ctx.shift_restore_deg = -theta_deg;
 
-    if (!chassis_start_turn(theta_deg))
+    if (fabsf(turn_cmd_deg) <= 2.0f)
+    {
+        if (!chassis_start_straight(MISSION_DELIVER_SHIFT_V_MM_S, DELIVER_DRIVE_TIMEOUT_MS,
+                                    drive_mm))
+        {
+            deliver_trigger_abort_brake(DELIVER_RES_CHASSIS_ERR, now_ms);
+            return;
+        }
+        taskENTER_CRITICAL();
+        deliver_ctx.status.state = DELIVER_SHIFT_DRIVE;
+        deliver_ctx.status.state_enter_ms = now_ms;
+        deliver_ctx.wheel_wait.waiting = false;
+        taskEXIT_CRITICAL();
+        return;
+    }
+    if (!chassis_start_turn(turn_cmd_deg))
     {
         deliver_trigger_abort_brake(DELIVER_RES_CHASSIS_ERR, now_ms);
         return;
@@ -417,21 +467,7 @@ void deliver_step_align_divider(uint32_t now_ms)
 
     if ((uint32_t)(now_ms - deliver_ctx.status.state_enter_ms) >= MISSION_DELIVER_ALIGN_TIMEOUT_MS)
     {
-        if (deliver_ctx.divider_recoveries < MISSION_DELIVER_MAX_DIV_RECOVERIES)
-        {
-            if (deliver_ctx.align_moving)
-            {
-                chassis_brake_stop();
-                deliver_ctx.align_stopping_for_recover = true;
-                deliver_ctx.wheel_wait.waiting = false;
-            }
-            else
-            {
-                start_divider_recovery_backup(now_ms);
-            }
-            return;
-        }
-        deliver_trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
+        recover_alignment(now_ms);
         return;
     }
 
@@ -471,10 +507,9 @@ void deliver_step_align_divider(uint32_t now_ms)
             return;
         }
 
-        /* 已有 3 帧稳态锁点且横偏合格（或已达最大平移上限）时，100 Hz 里程追踪在精确跨过 X_push_start 拍触发冲推。 */
+        /* 已有 3 帧稳态锁点且横偏合格时，100 Hz 里程追踪在精确跨过 X_push_start 拍触发冲推（绝不超偏硬推）。 */
         if (deliver_ctx.align_has_lock &&
-            (fabsf(deliver_ctx.status.lateral_err_mm) <= MISSION_DELIVER_Y_TOL_MM ||
-             deliver_ctx.status.shift_retries >= MISSION_DELIVER_MAX_SHIFTS))
+            fabsf(deliver_ctx.status.lateral_err_mm) <= MISSION_DELIVER_Y_TOL_MM)
         {
             const float x_div_est =
                 deliver_ctx.align_x_ref_mm - fabsf(deliver_work.chassis.distance_mm);
@@ -529,23 +564,7 @@ void deliver_step_align_divider(uint32_t now_ms)
         deliver_ctx.align_miss_frames++;
         if (deliver_ctx.align_miss_frames >= DELIVER_DIVIDER_LOST_FRAMES)
         {
-            if (deliver_ctx.divider_recoveries < MISSION_DELIVER_MAX_DIV_RECOVERIES)
-            {
-                if (deliver_ctx.align_moving)
-                {
-                    chassis_brake_stop();
-                    deliver_ctx.align_stopping_for_recover = true;
-                    deliver_ctx.wheel_wait.waiting = false;
-                }
-                else
-                {
-                    start_divider_recovery_backup(now_ms);
-                }
-            }
-            else
-            {
-                deliver_trigger_abort_brake(DELIVER_RES_DIVIDER_LOST, now_ms);
-            }
+            recover_alignment(now_ms);
         }
         return;
     }
@@ -627,9 +646,11 @@ void deliver_step_align_divider(uint32_t now_ms)
             return;
         }
     }
-    /* 2) 对正基地保障 B：无 yaw_own_base 且 r 明显偏离 0.50（|r-0.50|>0.20）时先绕正再平移。 */
+    /* 2) 对正基地保障 B：无 yaw_own_base 且 r 明显偏离 0.50 或隔板明显拉宽斜视时先绕正再平移。 */
     else if (r_all_valid &&
-             fabsf(r_med - 0.50f) > MISSION_DELIVER_SKEW_REL_MAX &&
+             (fabsf(r_med - 0.50f) > MISSION_DELIVER_SKEW_REL_MAX ||
+              (deliver_work.nav.divider_width_ratio > MISSION_DELIVER_ANCHOR_DIV_W_RATIO_MAX &&
+               fabsf(r_med - 0.50f) > MISSION_DELIVER_ANCHOR_REL_TOL)) &&
              deliver_ctx.status.skew_retries < MISSION_DELIVER_MAX_SKEW_RETRIES)
     {
         taskENTER_CRITICAL();
@@ -667,10 +688,15 @@ void deliver_step_align_divider(uint32_t now_ms)
     deliver_ctx.status.lateral_err_mm = e_y;
     taskEXIT_CRITICAL();
 
-    /* 横偏超容差（|e_y| > 40 mm）：执行闭爪三步平移后静止重读确认。 */
-    if (fabsf(e_y) > MISSION_DELIVER_Y_TOL_MM &&
-        deliver_ctx.status.shift_retries < MISSION_DELIVER_MAX_SHIFTS)
+    /* 横偏超容差（|e_y| > 40 mm）：执行闭爪三步平移后静止重读确认；平移次数耗尽仍超偏则倒车自愈，绝不歪推。 */
+    if (fabsf(e_y) > MISSION_DELIVER_Y_TOL_MM)
     {
+        deliver_ctx.align_has_lock = false;
+        if (deliver_ctx.status.shift_retries >= MISSION_DELIVER_MAX_SHIFTS)
+        {
+            recover_alignment(now_ms);
+            return;
+        }
         if (deliver_ctx.align_moving)
         {
             chassis_brake_stop();
@@ -684,7 +710,7 @@ void deliver_step_align_divider(uint32_t now_ms)
         return;
     }
 
-    /* 横偏已合格（或已达最大平移次数）：若已到冲推起点直接冲推，否则启动 220 mm/s 匀速推进。 */
+    /* 横偏已合格：若已到冲推起点直接冲推，否则启动 220 mm/s 匀速推进。 */
     if (x_div_now <= deliver_ctx.cfg.x_push_start_mm)
     {
         deliver_start_push(x_div_now, now_ms);
