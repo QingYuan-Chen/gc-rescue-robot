@@ -1,9 +1,9 @@
 #ifndef ROBOT_CHASSIS_CONFIG_H
 #define ROBOT_CHASSIS_CONFIG_H
 
-/* 多个模块共用的底盘几何与命令范围（MG370 实车标定基线）。 */
+/* 多个模块共用的底盘几何与命令范围（MG370 实车标定基线：编码器+IMU 联合实测有效轮距 178.3 mm）。 */
 #define CHASSIS_WHEEL_DIAMETER_MM 66.3f
-#define CHASSIS_TRACK_WIDTH_MM 156.0f
+#define CHASSIS_TRACK_WIDTH_MM 178.3f
 #define CHASSIS_COMMAND_MIN_MS 10U
 #define CHASSIS_COMMAND_MAX_MS 5000U
 #define CHASSIS_MAX_LINEAR_SPEED_MM_S 800.0f
