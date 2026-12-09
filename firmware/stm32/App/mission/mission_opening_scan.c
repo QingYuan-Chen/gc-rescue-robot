@@ -6,8 +6,6 @@
 #include <math.h>
 #include <stddef.h>
 
-#define OPENING_VW_CMD_MS 500U
-#define OPENING_VW_REFRESH_MS 100U
 #define OPENING_CONFIRM_TIMEOUT_MS 1200U
 #define OPENING_CONFIRM_MAX_MISSES 4U
 #define OPENING_CLOSE_TIMEOUT_MS 1000U
@@ -16,63 +14,65 @@
 static void enter_obs_confirm(bool after_align, uint32_t now_ms)
 {
     /* 全程保持闭爪搜寻与对准（仅在 M3 P1 抓块和 M4 基地释放时张爪），防物块卡入爪臂近车身间隙。 */
-    servo_status_t servo;
-    servo_get_status(&servo);
-    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
-    {
-        (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
-    }
-    if (servo.gripper_state != SERVO_GRIPPER_CLOSED)
-    {
-        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
-    }
+    mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     mission_frame_sync(&opening_ctx.frame, now_ms, &opening_work.snap);
     opening_ctx.confirm_hits = 0U;
     opening_ctx.confirm_misses = 0U;
     opening_ctx.confirm_after_align = after_align;
-
-    taskENTER_CRITICAL();
-    opening_ctx.status.state = OPENING_OBS_CONFIRM;
-    opening_ctx.status.state_enter_ms = now_ms;
-    taskEXIT_CRITICAL();
+    opening_set_state(OPENING_OBS_CONFIRM, now_ms);
 }
 
 static void enter_scan_align(float bearing_deg, bool has_abs_yaw, float target_yaw_rad,
                              uint32_t now_ms)
 {
-    opening_ctx.align_bearing_deg = bearing_deg;
-    opening_ctx.align_has_abs_yaw = has_abs_yaw;
-    opening_ctx.align_target_yaw_rad = target_yaw_rad;
-    opening_ctx.align_turn_started = false;
-    opening_ctx.wheel_wait.waiting = false;
-    taskENTER_CRITICAL();
-    opening_ctx.status.state = OPENING_SCAN_ALIGN;
-    opening_ctx.status.state_enter_ms = now_ms;
-    taskEXIT_CRITICAL();
+    mission_align_turn_init(&opening_ctx.align_turn, has_abs_yaw, target_yaw_rad, bearing_deg,
+                            MISSION_FIRST_ALIGN_DEADBAND_DEG);
+    opening_set_state(OPENING_SCAN_ALIGN, now_ms);
 }
 
 void opening_enter_obs_scan(uint32_t now_ms)
 {
-    servo_status_t servo;
-    servo_get_status(&servo);
-    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
-    {
-        (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
-    }
-    if (servo.gripper_state != SERVO_GRIPPER_CLOSED)
-    {
-        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
-    }
+    mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     mission_frame_sync(&opening_ctx.frame, now_ms, &opening_work.snap);
     opening_ctx.scan_hits = 0U;
-    opening_ctx.scan_spinning = false;
-    opening_ctx.scan_spin_start_ms = now_ms;
-    opening_ctx.wheel_wait.waiting = false;
+    mission_spin_scan_reset(&opening_ctx.spin_scan, now_ms);
+    /* 先在 opening_step_obs_scan 中等底盘彻底释放且 P0 + 闭爪稳态后再启动 45°/s 扫描，消除切档盲区与 CHASSIS_ERR。 */
+    opening_set_state(OPENING_OBS_SCAN, now_ms);
+}
 
-    /* 先在 opening_step_obs_scan 中等底盘彻底释放且 P0 + 闭爪稳态后再启动 35°/s 扫描，消除切档盲区与 CHASSIS_ERR。 */
+static bool handle_drive_idle_to_obs(uint32_t now_ms)
+{
+    const mission_chassis_outcome_t outcome = mission_chassis_check_done(&opening_work.chassis);
+    if (outcome == MISSION_CHASSIS_RUNNING)
+    {
+        return false;
+    }
+    if (outcome == MISSION_CHASSIS_ABORTED)
+    {
+        opening_publish_finish(OPENING_RES_ABORTED, now_ms);
+        return true;
+    }
+    if (outcome != MISSION_CHASSIS_DONE)
+    {
+        opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+        return true;
+    }
+    opening_set_state(OPENING_WAIT_OBS_STOP, now_ms);
+    return true;
+}
+
+static void early_stop_to_obs(bool set_trigger_x, float trigger_x_mm, uint32_t now_ms)
+{
+    chassis_brake_stop();
     taskENTER_CRITICAL();
-    opening_ctx.status.state = OPENING_OBS_SCAN;
+    opening_ctx.status.obs_early_stopped = true;
+    if (set_trigger_x)
+    {
+        opening_ctx.status.obs_trigger_x_mm = trigger_x_mm;
+    }
+    opening_ctx.status.state = OPENING_WAIT_OBS_STOP;
     opening_ctx.status.state_enter_ms = now_ms;
+    opening_ctx.wheel_wait.waiting = false;
     taskEXIT_CRITICAL();
 }
 
@@ -82,22 +82,8 @@ void opening_step_depart_bumps(uint32_t now_ms)
     const float moved = fabsf(opening_work.chassis.distance_mm);
     opening_ctx.status.obs_stop_dist_mm = moved;
 
-    if (opening_work.chassis.mode == CHASSIS_IDLE)
+    if (handle_drive_idle_to_obs(now_ms))
     {
-        if (opening_work.chassis.stop_reason == 4U || opening_work.chassis.stop_reason == 0U)
-        {
-            opening_publish_finish(OPENING_RES_ABORTED, now_ms);
-            return;
-        }
-        if (opening_work.chassis.stop_reason != 1U)
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        taskENTER_CRITICAL();
-        opening_ctx.status.state = OPENING_WAIT_OBS_STOP;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
         return;
     }
 
@@ -106,10 +92,7 @@ void opening_step_depart_bumps(uint32_t now_ms)
     {
         opening_ctx.bump_clear_ms = now_ms;
         mission_frame_sync(&opening_ctx.frame, now_ms, &opening_work.snap);
-        taskENTER_CRITICAL();
-        opening_ctx.status.state = OPENING_TO_CENTER;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        opening_set_state(OPENING_TO_CENTER, now_ms);
     }
 }
 
@@ -118,22 +101,8 @@ void opening_step_to_center(uint32_t now_ms)
     chassis_get_status(&opening_work.chassis);
     opening_ctx.status.obs_stop_dist_mm = fabsf(opening_work.chassis.distance_mm);
 
-    if (opening_work.chassis.mode == CHASSIS_IDLE)
+    if (handle_drive_idle_to_obs(now_ms))
     {
-        if (opening_work.chassis.stop_reason == 4U || opening_work.chassis.stop_reason == 0U)
-        {
-            opening_publish_finish(OPENING_RES_ABORTED, now_ms);
-            return;
-        }
-        if (opening_work.chassis.stop_reason != 1U)
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        taskENTER_CRITICAL();
-        opening_ctx.status.state = OPENING_WAIT_OBS_STOP;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
         return;
     }
 
@@ -141,12 +110,7 @@ void opening_step_to_center(uint32_t now_ms)
     vision_obs_get_snapshot(now_ms, &opening_work.snap);
     if (vision_obs_is_stale_or_fault(&opening_work.snap, VISION_FRAME_TIMEOUT_MS))
     {
-        chassis_brake_stop();
-        taskENTER_CRITICAL();
-        opening_ctx.status.obs_early_stopped = true;
-        opening_ctx.status.state = OPENING_WAIT_OBS_STOP;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        early_stop_to_obs(false, 0.0f, now_ms);
         return;
     }
 
@@ -182,13 +146,7 @@ void opening_step_to_center(uint32_t now_ms)
     }
     if (opp_hazard)
     {
-        chassis_brake_stop();
-        taskENTER_CRITICAL();
-        opening_ctx.status.obs_early_stopped = true;
-        opening_ctx.status.obs_trigger_x_mm = opp_x_now;
-        opening_ctx.status.state = OPENING_WAIT_OBS_STOP;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        early_stop_to_obs(true, opp_x_now, now_ms);
         return;
     }
 
@@ -205,13 +163,7 @@ void opening_step_to_center(uint32_t now_ms)
                                               &near_y_now);
         if (near_x_now <= opening_ctx.cfg.obs_stop_x_mm)
         {
-            chassis_brake_stop();
-            taskENTER_CRITICAL();
-            opening_ctx.status.obs_early_stopped = true;
-            opening_ctx.status.obs_trigger_x_mm = near_x_now;
-            opening_ctx.status.state = OPENING_WAIT_OBS_STOP;
-            opening_ctx.status.state_enter_ms = now_ms;
-            taskEXIT_CRITICAL();
+            early_stop_to_obs(true, near_x_now, now_ms);
         }
     }
 }
@@ -296,69 +248,29 @@ void opening_step_obs_scan(uint32_t now_ms)
     servo_status_t servo;
     servo_get_status(&servo);
 
-    if (!opening_ctx.scan_spinning)
+    const mission_spin_scan_state_t spin = mission_spin_scan_step(
+        &opening_ctx.spin_scan, &opening_ctx.wheel_wait, &opening_ctx.frame, &servo,
+        MISSION_FIRST_SCAN_OMEGA_DPS, OPENING_CLOSE_TIMEOUT_MS + 1000U,
+        MISSION_FIRST_SCAN_TIMEOUT_MS, now_ms, &opening_work.chassis, &opening_work.wheel,
+        &opening_work.heading, &opening_work.snap);
+    if (spin == MISSION_SPIN_WAIT_START)
     {
-        if ((uint32_t)(now_ms - opening_ctx.status.state_enter_ms) >=
-            OPENING_CLOSE_TIMEOUT_MS + 1000U)
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        if (!opening_require_wheels_released(now_ms))
-        {
-            return;
-        }
-        if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH ||
-            !mission_is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, now_ms,
-                                   now_ms) ||
-            servo.gripper_state != SERVO_GRIPPER_CLOSED ||
-            !mission_is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS, now_ms,
-                                   now_ms))
-        {
-            return;
-        }
-        if (!chassis_start_vw(0.0f, MISSION_FIRST_SCAN_OMEGA_DPS, OPENING_VW_CMD_MS))
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        heading_get_status(&opening_work.heading);
-        opening_ctx.scan_start_yaw_rad = opening_work.heading.yaw_rad;
-        opening_ctx.scan_spinning = true;
-        opening_ctx.scan_spin_start_ms = now_ms;
-        opening_ctx.last_vw_ms = now_ms;
-        mission_frame_sync(&opening_ctx.frame, now_ms, &opening_work.snap);
         return;
     }
-
-    heading_get_status(&opening_work.heading);
-    if ((opening_work.heading.valid &&
-         fabsf(opening_work.heading.yaw_rad - opening_ctx.scan_start_yaw_rad) >= 2.0f * MISSION_PI) ||
-        (uint32_t)(now_ms - opening_ctx.scan_spin_start_ms) >= MISSION_FIRST_SCAN_TIMEOUT_MS)
+    if (spin == MISSION_SPIN_COMPLETE)
     {
-        chassis_brake_stop();
         opening_publish_finish(OPENING_RES_NO_GREEN, now_ms);
         return;
     }
-
-    chassis_get_status(&opening_work.chassis);
-    if (opening_work.chassis.mode == CHASSIS_IDLE &&
-        (opening_work.chassis.stop_reason == 4U || opening_work.chassis.stop_reason == 0U) &&
-        (uint32_t)(now_ms - opening_ctx.scan_spin_start_ms) > 50U)
+    if (spin == MISSION_SPIN_ABORTED)
     {
         opening_publish_finish(OPENING_RES_ABORTED, now_ms);
         return;
     }
-
-    if ((uint32_t)(now_ms - opening_ctx.last_vw_ms) >= OPENING_VW_REFRESH_MS)
+    if (spin != MISSION_SPIN_RUNNING)
     {
-        if (!chassis_start_vw(0.0f, MISSION_FIRST_SCAN_OMEGA_DPS, OPENING_VW_CMD_MS))
-        {
-            chassis_brake_stop();
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        opening_ctx.last_vw_ms = now_ms;
+        opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+        return;
     }
 
     uint32_t capture_ms = 0U;
@@ -397,54 +309,21 @@ void opening_step_obs_scan(uint32_t now_ms)
 
 void opening_step_scan_align(uint32_t now_ms)
 {
-    if (!opening_ctx.align_turn_started)
-    {
-        if (!opening_require_wheels_released(now_ms))
-        {
-            return;
-        }
-        float turn_deg = opening_ctx.align_bearing_deg;
-        if (opening_ctx.align_has_abs_yaw)
-        {
-            heading_get_status(&opening_work.heading);
-            if (opening_work.heading.valid)
-            {
-                turn_deg = mission_wrap_deg_180(
-                    (opening_ctx.align_target_yaw_rad - opening_work.heading.yaw_rad) *
-                    MISSION_RAD_TO_DEG);
-            }
-        }
-        if (fabsf(turn_deg) <= MISSION_FIRST_ALIGN_DEADBAND_DEG)
-        {
-            enter_obs_confirm(true, now_ms);
-            return;
-        }
-        if (!chassis_start_turn(turn_deg))
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        opening_ctx.align_turn_started = true;
-        return;
-    }
-
-    chassis_get_status(&opening_work.chassis);
-    if (opening_work.chassis.mode != CHASSIS_IDLE)
+    const mission_step_status_t st =
+        mission_align_turn_step(&opening_ctx.align_turn, &opening_ctx.wheel_wait, now_ms,
+                                &opening_work.chassis, &opening_work.wheel, &opening_work.heading);
+    if (st == MISSION_STEP_BUSY)
     {
         return;
     }
-    if (opening_work.chassis.stop_reason == 4U || opening_work.chassis.stop_reason == 0U)
+    if (st == MISSION_STEP_ABORTED)
     {
         opening_publish_finish(OPENING_RES_ABORTED, now_ms);
         return;
     }
-    if (opening_work.chassis.stop_reason != 1U)
+    if (st != MISSION_STEP_DONE)
     {
         opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-        return;
-    }
-    if (!opening_require_wheels_released(now_ms))
-    {
         return;
     }
     enter_obs_confirm(true, now_ms);

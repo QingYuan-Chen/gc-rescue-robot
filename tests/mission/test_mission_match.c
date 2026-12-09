@@ -636,9 +636,7 @@ static void test_full_multi_trip_match(void)
     assert(st.orange_delivered >= 1U);
     assert(st.black_delivered >= 1U);
     assert(st.est_score >= 30U);
-    assert(st.class_fail_count[VISION_CLASS_GREEN_CUBE] == 0U);
-    assert(st.class_fail_count[VISION_CLASS_ORANGE_CUBE] == 0U);
-    assert(st.class_fail_count[VISION_CLASS_BLACK_PYRAMID] == 0U);
+    assert(st.active_fail_spots == 0U);
 }
 
 /* 场景 2：空视野满圈扫描自动触发安全换位（MATCH_REPOSITION），并在换位后恢复扫描。 */
@@ -998,6 +996,98 @@ static void test_scan_stability_far_target_and_reposition_escape(void)
     assert(dyaw > 0.6);
 }
 
+/* 场景 9：空爪连 3 次脱困触发换位、MATCH_RETRY_BACK 受阻降级脱困（不报 FAULT）以及 M6 活跃拒绝联调链。 */
+static void test_unstick_to_repos_retry_back_downgrade_and_busy_guard(void)
+{
+    /* 9a. 空爪连续 3 次堵转脱困后主动切入 MATCH_REPOSITION，且运行中拒绝 capture/deliver auto。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 220.0, 40.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+
+    /* 验证 M6 运行中 capture auto / deliver auto 被统一忙态门控拒绝。 */
+    char resp[256];
+    char cmd_cap[] = "capture auto green";
+    assert(capture_commands_execute(cmd_cap, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR capture auto rejected (busy)") != NULL);
+    char cmd_del[] = "deliver auto green";
+    assert(deliver_commands_execute(cmd_del, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR deliver auto rejected (busy)") != NULL);
+
+    unsigned stalls_injected = 0U;
+    bool freezing = false;
+    bool saw_repos_after_3_unsticks = false;
+    mission_match_status_t st;
+    for (unsigned step = 0U; step < 5000U && mission_match_is_active(); step++)
+    {
+        approach_p0_status_t ap;
+        approach_p0_get_status(&ap);
+        mission_match_get_status(&st);
+        if (!freezing && stalls_injected < 3U && st.state == MATCH_APPROACH &&
+            ap.state == APPROACH_P0_DRIVING)
+        {
+            sim_stall_freeze = true;
+            freezing = true;
+            stalls_injected++;
+        }
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (freezing && st.state == MATCH_UNSTICK)
+        {
+            sim_stall_freeze = false;
+            freezing = false;
+        }
+        if (st.unstick_count >= 3U && st.state == MATCH_REPOSITION)
+        {
+            saw_repos_after_3_unsticks = true;
+            break;
+        }
+    }
+    sim_stall_freeze = false;
+    mission_match_get_status(&st);
+    assert(stalls_injected == 3U && st.unstick_count >= 3U && saw_repos_after_3_unsticks);
+
+    /* 9b. MATCH_RETRY_BACK 倒车遇阻（卡滞欠距超时）：降级转入 MATCH_UNSTICK 自愈而非 MATCH_RES_FAULT。 */
+    reset_sim(0.0, -450.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 260.0, 40.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+
+    bool blue_injected = false;
+    bool saw_retry_back = false;
+    bool saw_unstick_from_retry = false;
+    for (unsigned step = 0U; step < 3500U && mission_match_is_active(); step++)
+    {
+        capture_p1_status_t cp;
+        capture_p1_get_status(&cp);
+        mission_match_get_status(&st);
+        /* 进入 P1 FINAL_DRIVE（夹爪已张开）时注入蓝块，迫使 capture 立即带开爪退出 -> M6 进 MATCH_RETRY_BACK。 */
+        if (!blue_injected && st.state == MATCH_CAPTURE && cp.state == CAPTURE_P1_FINAL_DRIVE)
+        {
+            add_world_obj(VISION_CLASS_BLUE_CUBE, sim_x_mm, sim_y_mm + 210.0, 40.0f);
+            blue_injected = true;
+        }
+        if (st.state == MATCH_RETRY_BACK)
+        {
+            saw_retry_back = true;
+            /* 冻结车轮使倒车超时且行程 < 70%。 */
+            sim_stall_freeze = true;
+        }
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (saw_retry_back && st.state == MATCH_UNSTICK)
+        {
+            saw_unstick_from_retry = true;
+            sim_stall_freeze = false;
+            break;
+        }
+    }
+    sim_stall_freeze = false;
+    mission_match_get_status(&st);
+    assert(blue_injected && saw_retry_back && saw_unstick_from_retry);
+    assert(mission_match_is_active() && st.result == MATCH_RES_NONE);
+}
+
 int main(void)
 {
     test_full_multi_trip_match();
@@ -1008,7 +1098,8 @@ int main(void)
     test_verify_failed_triggers_reposition();
     test_scan_direct_to_approach_and_spot_failure_isolation();
     test_scan_stability_far_target_and_reposition_escape();
+    test_unstick_to_repos_retry_back_downgrade_and_busy_guard();
     assert(critical == 0U);
-    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos, scan-stability, far-1750mm, escape)");
+    puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos, scan-stability, far-1750mm, escape, 3x-unstick-repos, retry-back-unstick)");
     return 0;
 }

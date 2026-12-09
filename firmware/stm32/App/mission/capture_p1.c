@@ -293,16 +293,15 @@ static void step_pre_scan(uint32_t now_ms)
 
     capture_p1_ring_config_t rcfg;
     capture_p1_get_ring_config(&rcfg);
+    capture_p1_policy_t pol;
+    capture_p1_build_policy(ctx.status.first_trip, &rcfg, &pol);
 
     /* P1 近距环前蓝块拦截：首趟 1 帧即停；解锁态收窄至张开爪尖 150 mm / 半宽 50 mm 并做 2 帧防抖。 */
-    const float pre_blue_x = ctx.status.first_trip
-                                 ? (rcfg.ring_cx_mm + rcfg.blue_rx_mm)
-                                 : MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM;
-    if (capture_p1_has_blue_hazard(&work_snap, &servo, pre_blue_x, 0.0f, &rcfg,
+    if (capture_p1_has_blue_hazard(&work_snap, &servo, pol.pre_blue_max_x_mm, 0.0f, &rcfg,
                                    ctx.status.first_trip))
     {
         ctx.pre_blue_hits++;
-        if (ctx.status.first_trip || ctx.pre_blue_hits >= MISSION_CAPTURE_UNLOCKED_GUARD_HITS)
+        if (ctx.pre_blue_hits >= pol.guard_hits)
         {
             publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         }
@@ -358,8 +357,7 @@ static void step_pre_scan(uint32_t now_ms)
     ctx.status.locked_class_id = cand_cls;
     ctx.status.scan_samples = (uint8_t)(idx + 1U);
 
-    const uint8_t req_pre_frames = ctx.status.first_trip ? MISSION_CAPTURE_PRE_FRAMES
-                                                         : MISSION_CAPTURE_PRE_FRAMES_UNLOCKED;
+    const uint8_t req_pre_frames = pol.req_pre_frames;
     if (ctx.status.scan_samples < req_pre_frames)
     {
         return;
@@ -376,15 +374,11 @@ static void step_pre_scan(uint32_t now_ms)
     float s_plan_check = x_p1 - MISSION_CAPTURE_X_TARGET_MM;
     if (s_plan_check < 0.0f) { s_plan_check = 0.0f; }
     if (s_plan_check > MISSION_CAPTURE_DRIVE_MAX_MM) { s_plan_check = MISSION_CAPTURE_DRIVE_MAX_MM; }
-    const float sweep_blue_x = ctx.status.first_trip
-                                   ? (s_plan_check + rcfg.ring_cx_mm + rcfg.blue_rx_mm)
-                                   : (s_plan_check + MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM);
-    if (capture_p1_has_blue_hazard(&work_snap, &servo, sweep_blue_x, y_p1, &rcfg,
-                                   ctx.status.first_trip))
+    if (capture_p1_has_blue_hazard(&work_snap, &servo, s_plan_check + pol.sweep_blue_base_x_mm,
+                                   y_p1, &rcfg, ctx.status.first_trip))
     {
         ctx.pre_sweep_blue_hits++;
-        if (ctx.status.first_trip ||
-            ctx.pre_sweep_blue_hits >= MISSION_CAPTURE_UNLOCKED_GUARD_HITS)
+        if (ctx.pre_sweep_blue_hits >= pol.guard_hits)
         {
             publish_finish(CAPTURE_P1_RES_BLUE_HAZARD, now_ms);
         }
@@ -401,7 +395,7 @@ static void step_pre_scan(uint32_t now_ms)
                                         CAPTURE_SAME_OBJ_TOL_MM, false, 0U, now_ms))
     {
         ctx.pre_comp_hits++;
-        if (ctx.status.first_trip || ctx.pre_comp_hits >= MISSION_CAPTURE_UNLOCKED_GUARD_HITS)
+        if (ctx.pre_comp_hits >= pol.guard_hits)
         {
             publish_finish(ctx.status.first_trip ? CAPTURE_P1_RES_FIRST_TRIP_INVALID
                                                  : CAPTURE_P1_RES_MIXED_REJECTED,
@@ -477,16 +471,17 @@ static void step_pre_scan(uint32_t now_ms)
 static void step_align_turn(uint32_t now_ms)
 {
     chassis_get_status(&work_chassis);
-    if (work_chassis.mode != CHASSIS_IDLE)
+    const mission_chassis_outcome_t outcome = mission_chassis_check_done(&work_chassis);
+    if (outcome == MISSION_CHASSIS_RUNNING)
     {
         return;
     }
-    if (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U)
+    if (outcome == MISSION_CHASSIS_ABORTED)
     {
         publish_finish(CAPTURE_P1_RES_ABORTED, now_ms);
         return;
     }
-    if (work_chassis.stop_reason != 1U)
+    if (outcome != MISSION_CHASSIS_DONE)
     {
         publish_finish(CAPTURE_P1_RES_CHASSIS_ERR, now_ms);
         return;
@@ -542,9 +537,10 @@ static void step_final_drive(uint32_t now_ms)
         return;
     }
 
-    if (work_chassis.mode == CHASSIS_IDLE)
+    const mission_chassis_outcome_t outcome = mission_chassis_check_done(&work_chassis);
+    if (outcome != MISSION_CHASSIS_RUNNING)
     {
-        if (work_chassis.stop_reason == 1U)
+        if (outcome == MISSION_CHASSIS_DONE)
         {
             taskENTER_CRITICAL();
             ctx.status.state = CAPTURE_P1_WAIT_STOP;
@@ -553,7 +549,7 @@ static void step_final_drive(uint32_t now_ms)
             ctx.wait_stop_abort = false;
             taskEXIT_CRITICAL();
         }
-        else if (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U)
+        else if (outcome == MISSION_CHASSIS_ABORTED)
         {
             publish_finish(CAPTURE_P1_RES_ABORTED, now_ms);
         }
@@ -591,16 +587,16 @@ static void step_final_drive(uint32_t now_ms)
 
     capture_p1_ring_config_t rcfg;
     capture_p1_get_ring_config(&rcfg);
+    capture_p1_policy_t pol;
+    capture_p1_build_policy(ctx.status.first_trip, &rcfg, &pol);
 
     /* 短距进爪途中 P1 蓝块急停哨兵：首趟 1 帧即刹；解锁态对齐张爪 150 mm + 50 mm 半宽并启用 2 帧防抖。 */
-    const float drv_blue_x = ctx.status.first_trip
-                                 ? (rem + rcfg.ring_cx_mm + rcfg.blue_rx_mm + 20.0f)
-                                 : (rem + MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM);
+    const float drv_blue_x = rem + pol.sweep_blue_base_x_mm + pol.drive_blue_extra_x_mm;
     if (capture_p1_has_blue_hazard(&work_snap, &servo, drv_blue_x, 0.0f, &rcfg,
                                    ctx.status.first_trip))
     {
         ctx.drive_blue_hits++;
-        if (ctx.status.first_trip || ctx.drive_blue_hits >= MISSION_CAPTURE_UNLOCKED_GUARD_HITS)
+        if (ctx.drive_blue_hits >= pol.guard_hits)
         {
             chassis_brake_stop();
             taskENTER_CRITICAL();
@@ -616,7 +612,7 @@ static void step_final_drive(uint32_t now_ms)
 
     /* 首趟及橙块进爪途中动态复查伴生块：解锁态同样要求连中 2 帧才急停，避免单帧抖动误放弃。 */
     const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &work_snap);
-    const float drv_s_plan = ctx.status.first_trip ? (rem + 20.0f) : rem;
+    const float drv_s_plan = rem + pol.drive_comp_extra_x_mm;
     if (capture_p1_has_companion_hazard(&work_snap, &servo, rem + MISSION_CAPTURE_X_TARGET_MM,
                                         ctx.status.locked_y_mm, drv_s_plan,
                                         ctx.status.locked_class_id, &rcfg, ctx.status.first_trip,
@@ -624,7 +620,7 @@ static void step_final_drive(uint32_t now_ms)
                                         capture_ms, now_ms))
     {
         ctx.drive_comp_hits++;
-        if (ctx.status.first_trip || ctx.drive_comp_hits >= MISSION_CAPTURE_UNLOCKED_GUARD_HITS)
+        if (ctx.drive_comp_hits >= pol.guard_hits)
         {
             chassis_brake_stop();
             taskENTER_CRITICAL();
@@ -940,16 +936,17 @@ static void step_reject_back(uint32_t now_ms)
     ctx.status.remaining_mm = rem;
     taskEXIT_CRITICAL();
 
-    if (work_chassis.mode != CHASSIS_IDLE)
+    const mission_chassis_outcome_t outcome = mission_chassis_check_done(&work_chassis);
+    if (outcome == MISSION_CHASSIS_RUNNING)
     {
         return;
     }
-    if (work_chassis.stop_reason == 4U || work_chassis.stop_reason == 0U)
+    if (outcome == MISSION_CHASSIS_ABORTED)
     {
         publish_finish(CAPTURE_P1_RES_ABORTED, now_ms);
         return;
     }
-    if (work_chassis.stop_reason != 1U)
+    if (outcome != MISSION_CHASSIS_DONE)
     {
         publish_finish(CAPTURE_P1_RES_CHASSIS_ERR, now_ms);
         return;

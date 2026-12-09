@@ -12,7 +12,7 @@ typedef enum
     MATCH_IDLE = 0U,
     MATCH_OPENING,     /* 首趟严格解锁（托管给 mission_opening） */
     MATCH_OBS_CONFIRM, /* 解锁后静止 2 帧快检高分目标 */
-    MATCH_SCAN_FIELD,  /* 闭爪 35°/s 原地扫描 + 两级效用选块早停 */
+    MATCH_SCAN_FIELD,  /* 闭爪原地扫描（默认 60°/s）+ 两级效用选块早停 */
     MATCH_SCAN_ALIGN,  /* 200°/s 原地转正至选中目标绝对航向 */
     MATCH_REPOSITION,  /* 满圈无目标时朝向场地中心安全换位 450 mm */
     MATCH_APPROACH,    /* 串联 M2 approach_p0（解锁后统一锁点高速直冲） */
@@ -60,7 +60,7 @@ typedef struct
     uint16_t est_score;
     uint8_t reposition_count;
     uint8_t unstick_count;
-    uint8_t class_fail_count[4];
+    uint8_t active_fail_spots;
     mission_pick_kind_t last_pick_kind;
     uint32_t state_enter_ms;
 } mission_match_status_t;

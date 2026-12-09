@@ -85,6 +85,43 @@ typedef struct
     float divider_width_ratio;     /* div_w / own_base_w（divider_rel_valid 为真时有效，判斜视宽度） */
 } vision_base_nav_t;
 
+typedef struct
+{
+    vision_geo_point_t mid;
+    vision_geo_point_t left;
+    vision_geo_point_t right;
+    bool has_edges;
+    bool bottom_clipped;
+    bool gw_valid;
+    float gw_mm;
+} vision_geo_span_t;
+
+typedef struct
+{
+    float min_w_mm;
+    float max_w_mm;
+    float min_ar;
+    float max_ar;
+} vision_geo_box_limit_t;
+
+typedef bool (*vision_geo_point_transform_fn)(void *ctx, float x_in_mm, float y_in_mm,
+                                              float *out_x_mm, float *out_y_mm);
+
+/* 通用走廊危害查询配置（支持单段/两段阶梯走廊、目标射线旋转与可选运动延迟补偿）。 */
+typedef struct
+{
+    uint8_t hazard_class_mask;
+    uint16_t min_score_permille;
+    float ray_angle_rad;          /* 0 = 车体正前 +X；非 0 = 旋至目标射线坐标系 */
+    float body_max_x_mm;          /* 单段时为整段前向距；两段时为宽体前铲段前向距 */
+    float body_half_y_mm;         /* 单段/宽体段横向半宽 */
+    float claw_max_x_mm;          /* <= body_max_x_mm 表示单段走廊；> body_max_x_mm 启用窄爪段 */
+    float claw_half_y_mm;         /* 窄闭合爪段横向半宽 */
+    float bottom_clip_min_x_mm;   /* 底边贴边保底前向距（<=0 表示不扩展） */
+    vision_geo_point_transform_fn transform_fn;
+    void *transform_ctx;
+} vision_geo_corridor_query_t;
+
 /* 判断云台当前是否处于切档机械稳定等待窗内（支持 32 位 tick 回绕）。 */
 bool vision_geo_is_settling(const servo_status_t *servo, uint32_t now_ms);
 
@@ -92,6 +129,18 @@ bool vision_geo_is_settling(const servo_status_t *servo, uint32_t now_ms);
 vision_geo_status_t vision_geo_project_pixel(servo_gimbal_pose_t gimbal_pose, uint16_t img_w,
                                              uint16_t img_h, float u_px, float v_px,
                                              vision_geo_point_t *out);
+
+/* 无门控裸底边三点投影（左/中/右接地坐标与接地宽 gw_mm，供安全哨兵、邻域隔离与 P1 复检共用）。 */
+bool vision_geo_project_target_span(servo_gimbal_pose_t gimbal_pose, uint16_t img_w,
+                                    uint16_t img_h, const vision_target_t *target,
+                                    vision_geo_span_t *out);
+
+/* 带贴边裁切门控与自定义宽度/宽高比门限的目标解算（custom_limit==NULL 时使用默认单块严格表）。 */
+vision_geo_status_t vision_geo_project_target_with_limits(servo_gimbal_pose_t gimbal_pose,
+                                                          uint16_t img_w, uint16_t img_h,
+                                                          const vision_target_t *target,
+                                                          const vision_geo_box_limit_t *custom_limit,
+                                                          vision_geo_point_t *out);
 
 /* 解算单个视觉目标框（取底边中点 (cx, cy + h/2)，带贴边裁切门控与物块合并框物理宽度拦截）。 */
 vision_geo_status_t vision_geo_project_target(servo_gimbal_pose_t gimbal_pose, uint16_t img_w,
@@ -117,6 +166,17 @@ bool vision_geo_calc_base_slot_target(const vision_base_nav_t *nav, vision_base_
  * 若相交且 out_hit_x/out_hit_y 非空，返回交集段中前向距最近的点。 */
 bool vision_geo_segment_hits_corridor(float x0, float y0, float x1, float y1, float max_x_mm,
                                       float half_y_mm, float *out_hit_x, float *out_hit_y);
+
+/* 判断二维线段 (x0, y0)-(x1, y1) 是否与两段式阶梯走廊相交（claw_max_x_mm <= body_max_x_mm 退化为单段）。 */
+bool vision_geo_segment_hits_two_stage_corridor(float x0, float y0, float x1, float y1,
+                                                float body_max_x_mm, float body_half_y_mm,
+                                                float claw_max_x_mm, float claw_half_y_mm,
+                                                float *out_hit_x, float *out_hit_y);
+
+/* 通用走廊危害检测（支持单/双段走廊、目标射线旋转与可选点变换延迟补偿）。 */
+bool vision_geo_has_corridor_hazard_ex(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                       uint32_t now_ms, const vision_geo_corridor_query_t *query,
+                                       vision_geo_point_t *out_nearest);
 
 /* 检查车前安全走廊（0 <= x <= max_x_mm, |y| <= half_width_y_mm）内是否存在危险类别目标。
  * 为防漏报，对危险目标不做合并框剔除，基于底边线段二维求交，且底边贴近画面下沿的目标同样报警。 */

@@ -1667,6 +1667,128 @@ static void test_anchor_anti_poison_shift_abs_yaw_and_unanchored_verify(void)
     assert(st.first_trip_unlocked);
 }
 
+/* ======================== 8. 补推 3.5° 弹回扣界、直跳停稳防陈旧指标与 CLI 校验 ======================== */
+static void test_repush_bounce_bound_and_direct_stop_metrics(void)
+{
+    const double base_x = 1450.0;
+
+    /* 8a. 补推巡航途中发生 4.2° (> 3.5°) 偏航弹回 SQUARE_TURN：必须扣除巡航已走里程，
+     *     防止补推先验上界虚高导致二次冲推撞坡，同时驱动轮严守安全余量。 */
+    reset_sim(860.0, 155.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, true, true, false, sim_ms));
+
+    unsigned release_count = 0U;
+    bool prev_open = false;
+    bool injected_bounce = false;
+    bool saw_repush_square = false;
+    double block_wx = 0.0, block_wy = 155.0;
+    double max_robot_x = 0.0;
+    for (unsigned step = 0U; step < 2600U && mission_deliver_is_active(); step++)
+    {
+        if (sim_x_mm > max_robot_x) { max_robot_x = sim_x_mm; }
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        const bool is_open = (sim_servo.gripper_state == SERVO_GRIPPER_OPEN);
+        if (is_open && !prev_open)
+        {
+            release_count++;
+            block_wx = (release_count == 1U) ? (base_x - 18.0) : (base_x + 110.0);
+        }
+        prev_open = is_open;
+
+        /* 补推对齐已开始行进且走了至少 35 mm 时，注入 4.2° 偏航触发弹回 SQUARE_TURN。 */
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (cur.repush_count == 1U && cur.state == DELIVER_ALIGN_DIVIDER &&
+            ch.mode == CHASSIS_STRAIGHT && fabsf(ch.distance_mm) >= 35.0f && !injected_bounce)
+        {
+            sim_yaw_rad = 4.2 * SIM_PI / 180.0;
+            sim_heading.yaw_rad = (float)sim_yaw_rad;
+            injected_bounce = true;
+        }
+        if (injected_bounce && cur.state == DELIVER_SQUARE_TURN)
+        {
+            saw_repush_square = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[6];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            if (release_count > 0U &&
+                make_box_world(SERVO_GIMBAL_SEARCH, VISION_CLASS_GREEN_CUBE,
+                               block_wx, block_wy, 40.0f, &tgts[n]))
+            {
+                n++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_status_t st;
+    mission_deliver_get_status(&st);
+    assert(injected_bounce && saw_repush_square);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(st.repush_count == 1U && st.first_trip_unlocked);
+    assert(max_robot_x < base_x - 30.0 - 40.0);
+
+    /* 8b. 退让配额耗尽且直接跳 PUSH_WAIT_STOP（未调用 chassis_start_push）时：
+     *     绝不回读上一趟残留 push_metrics（valid=0、total=0），同时校验 deliver get/set CLI。 */
+    chassis_push_metrics_t prev_metrics;
+    chassis_get_push_metrics(&prev_metrics);
+    assert(prev_metrics.valid && prev_metrics.total_mm > 10.0f);
+
+    /* 保留上一趟底盘残留 push_metrics，通过 RAM 热调配置使 320 mm 可见隔板处 s_raw_trigger <= 5 mm。 */
+    char resp[256];
+    char set_stop[] = "deliver set x_stop 180";
+    char set_dbrk[] = "deliver set d_supply 150";
+    assert(deliver_commands_execute(set_stop, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK deliver cfg") != NULL);
+    assert(deliver_commands_execute(set_dbrk, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK deliver cfg") != NULL);
+
+    sim_x_mm = base_x - 320.0;
+    sim_y_mm = 155.0;
+    sim_yaw_rad = 0.0;
+    sim_heading.yaw_rad = 0.0f;
+    sim_servo.gimbal_pose = SERVO_GIMBAL_SEARCH;
+    sim_servo.gripper_state = SERVO_GRIPPER_CLOSED;
+    sim_ms += 600U;
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    bool saw_pushing = false;
+    for (unsigned step = 0U; step < 2400U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_PUSHING) { saw_pushing = true; }
+        /* 每次退让后拉回 320 mm，使全部 2 次退让用尽后触发 s_raw_trigger <= 5 mm 直跳停稳释放。 */
+        if (cur.state == DELIVER_ALIGN_DIVIDER && sim_x_mm < base_x - 340.0)
+        {
+            sim_x_mm = base_x - 320.0;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(!saw_pushing);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(!st.push_metrics.valid && st.push_metrics.total_mm == 0.0f);
+
+    char cmd_get[] = "deliver get";
+    assert(deliver_commands_execute(cmd_get, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "shift=2") != NULL);
+
+    char cmd_extra[] = "deliver set v_supply 300 extra";
+    assert(deliver_commands_execute(cmd_extra, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR deliver set") != NULL);
+}
+
 int main(void)
 {
     test_full_h1_to_h4_first_trip_supply_unlock();
@@ -1676,7 +1798,8 @@ int main(void)
     test_m2_m3_m4_end_to_end_deliver_auto();
     test_base_squaring_anchor_and_skew_orbit();
     test_anchor_anti_poison_shift_abs_yaw_and_unanchored_verify();
+    test_repush_bounce_bound_and_direct_stop_metrics();
     assert(critical == 0U);
-    puts("PASS: mission_deliver (H1-H4, square turn, skew orbit, anti-poison anchor, abs-yaw shift, unanchored verify, M2+M3+M4 auto)");
+    puts("PASS: mission_deliver (H1-H4, square turn, skew orbit, anti-poison anchor, abs-yaw shift, unanchored verify, repush bounce, direct stop metrics, M2+M3+M4 auto)");
     return 0;
 }

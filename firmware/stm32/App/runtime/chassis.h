@@ -15,6 +15,16 @@ typedef enum
     CHASSIS_PUSH
 } chassis_mode_t;
 
+/* 底盘单次运动结束原因（供任务层解码，替代魔法数字）。 */
+typedef enum
+{
+    CHASSIS_STOP_NONE = 0U,
+    CHASSIS_STOP_DONE = 1U,    /* 到距 / 到角 / 到期正常完成 */
+    CHASSIS_STOP_TIMEOUT = 2U, /* 转向或保护超时 */
+    CHASSIS_STOP_FAULT = 3U,   /* IMU/驱动/底盘故障 */
+    CHASSIS_STOP_ABORTED = 4U  /* 显式 stop / brake_stop 中止 */
+} chassis_stop_reason_t;
+
 typedef heading_control_config_t chassis_turn_config_t;
 typedef heading_control_config_t chassis_hold_config_t;
 

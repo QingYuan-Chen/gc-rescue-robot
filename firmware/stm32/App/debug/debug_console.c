@@ -3,22 +3,18 @@
 #include "capture_commands.h"
 #include "chassis_commands.h"
 #include "cli_guard.h"
+#include "cli_parse.h"
 #include "deliver_commands.h"
 #include "mission_commands.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
 #include "vision_commands.h"
 
+#include "bsp/board_outputs.h"
 #include "bsp/debug_uart.h"
 #include "bsp/imu.h"
 #include "bsp/qspi_flash.h"
 #include "bsp/servo.h"
-#include "bsp/board_outputs.h"
-#include "mission/approach_p0.h"
-#include "mission/capture_p1.h"
-#include "mission/mission_deliver.h"
-#include "mission/mission_match.h"
-#include "mission/mission_opening.h"
 #include "robot_app.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
@@ -30,7 +26,6 @@
 
 #include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define DEBUG_CONSOLE_LINE_CAPACITY 96U
@@ -54,17 +49,11 @@ static uint32_t clamp_age_ms(uint32_t now_ms, uint32_t ts_ms)
     return (dt < 0) ? 0U : (uint32_t)dt;
 }
 
-static bool any_mission_active(void)
-{
-    return mission_match_is_active() || mission_opening_is_active() || approach_p0_is_active() ||
-           capture_p1_is_active() || mission_deliver_is_active() ||
-           capture_commands_auto_active() || deliver_commands_auto_active();
-}
-
 static bool cli_is_busy_or_armed(void)
 {
     const robot_ui_state_t ui_state = mode_ui_get_ui_state();
-    return any_mission_active() || ui_state == ROBOT_UI_ARMED || ui_state == ROBOT_UI_RUNNING;
+    return mission_commands_any_active() || ui_state == ROBOT_UI_ARMED ||
+           ui_state == ROBOT_UI_RUNNING;
 }
 
 static void report_status(void)
@@ -106,7 +95,6 @@ static void report_status(void)
 
 static void report_parameter(void)
 {
-    char response[48];
     snprintf(response, sizeof(response), "OK report_ms=%lu\r\n", (unsigned long)report_ms);
     write_text(response);
 }
@@ -222,11 +210,6 @@ static void report_servo(void)
 
 static void execute_servo_command(const char *args)
 {
-    if (cli_is_busy_or_armed())
-    {
-        write_text("ERR servo busy (mission/armed)\r\n");
-        return;
-    }
     if (strncmp(args, "gimbal ", 7U) == 0)
     {
         const char *pose = args + 7U;
@@ -295,21 +278,9 @@ static void report_qspi(void)
 static bool parse_report_ms(const char *text, uint32_t *value)
 {
     uint32_t parsed = 0U;
-    if (*text == '\0')
+    if (!cli_parse_u32(text, 10, DEBUG_CONSOLE_REPORT_MAX_MS, &parsed))
     {
         return false;
-    }
-    for (; *text != '\0'; text++)
-    {
-        if (*text < '0' || *text > '9')
-        {
-            return false;
-        }
-        parsed = parsed * 10U + (uint32_t)(*text - '0');
-        if (parsed > DEBUG_CONSOLE_REPORT_MAX_MS)
-        {
-            return false;
-        }
     }
     if (parsed != 0U && parsed < DEBUG_CONSOLE_REPORT_MIN_MS)
     {
@@ -397,16 +368,15 @@ static void execute_line(char *line)
     }
     else if (strncmp(line, "imu rate ", 9U) == 0)
     {
-        char *end = NULL;
-        const unsigned long hz = strtoul(line + 9, &end, 10);
-        if (end == line + 9 || end == NULL || *end != '\0' || hz > 200UL ||
-            !imu_set_output_rate((uint16_t)hz))
+        uint32_t hz = 0U;
+        if (!cli_parse_u32(line + 9, 10, 200U, &hz) || !imu_set_output_rate((uint16_t)hz))
         {
             write_text("ERR imu rate; use 0,1,2,5,10,20,50,100,200\r\n");
         }
         else
         {
-            snprintf(response, sizeof(response), "OK imu rate=%lu saved; verify with imu get\r\n", hz);
+            snprintf(response, sizeof(response), "OK imu rate=%lu saved; verify with imu get\r\n",
+                     (unsigned long)hz);
             write_text(response);
         }
     }
@@ -463,7 +433,7 @@ void debug_console_run(void)
     {
         osDelay(500U);
     }
-    write_text("READY gc-rescue-robot tb67h450-basic usart1 115200 8N1; use help\r\n");
+    write_text("READY gc-rescue-robot usart1 115200 8N1; use help\r\n");
 
     for (;;)
     {

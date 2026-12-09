@@ -87,6 +87,15 @@ static uint32_t calc_opening_drive_timeout_ms(float v_mm_s, float dist_mm)
     return timeout_ms;
 }
 
+void opening_set_state(mission_opening_state_t state, uint32_t now_ms)
+{
+    taskENTER_CRITICAL();
+    opening_ctx.status.state = state;
+    opening_ctx.status.state_enter_ms = now_ms;
+    opening_ctx.wheel_wait.waiting = false;
+    taskEXIT_CRITICAL();
+}
+
 void opening_publish_finish(mission_opening_result_t res, uint32_t now_ms)
 {
     taskENTER_CRITICAL();
@@ -95,14 +104,14 @@ void opening_publish_finish(mission_opening_result_t res, uint32_t now_ms)
     opening_ctx.status.elapsed_ms = now_ms - opening_ctx.start_ms;
     opening_ctx.abort_requested = false;
     opening_ctx.wheel_wait.waiting = false;
+    mission_supervisor_set(MISSION_SUP_OPENING, false);
     taskEXIT_CRITICAL();
 }
 
 bool opening_require_wheels_released(uint32_t now_ms)
 {
     const mission_wheel_release_t rel =
-        mission_wait_wheels_released(&opening_ctx.wheel_wait, now_ms,
-                                     MISSION_DELIVER_WAIT_STOP_TIMEOUT_MS,
+        mission_wait_wheels_released(&opening_ctx.wheel_wait, now_ms, MISSION_WAIT_STOP_TIMEOUT_MS,
                                      &opening_work.chassis, &opening_work.wheel);
     if (rel == MISSION_WHEEL_READY)
     {
@@ -124,23 +133,26 @@ void opening_start_approach_first(uint32_t now_ms)
         opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    taskENTER_CRITICAL();
-    opening_ctx.status.state = OPENING_APPROACH;
-    opening_ctx.status.state_enter_ms = now_ms;
-    taskEXIT_CRITICAL();
+    opening_set_state(OPENING_APPROACH, now_ms);
+}
+
+static void start_deliver_first(uint32_t now_ms)
+{
+    if (!mission_deliver_start(DELIVER_PROFILE_SUPPLY, opening_ctx.status.team_is_red, true, false,
+                               true, now_ms))
+    {
+        opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
+        return;
+    }
+    opening_set_state(OPENING_DELIVER, now_ms);
 }
 
 static void enter_retry_back(bool to_deliver, bool close_after_back, uint32_t now_ms)
 {
-    opening_ctx.retry_back_started = false;
-    opening_ctx.retry_back_to_deliver = to_deliver;
-    opening_ctx.retry_need_close_after_back = close_after_back;
-    opening_ctx.wheel_wait.waiting = false;
+    mission_retry_back_init(&opening_ctx.retry_back, to_deliver, close_after_back,
+                            OPENING_RETRY_BACK_MM, OPENING_RETRY_DRIVE_TIMEOUT_MS);
     opening_ctx.scan_align_cycles = 0U;
-    taskENTER_CRITICAL();
-    opening_ctx.status.state = OPENING_RETRY_BACK;
-    opening_ctx.status.state_enter_ms = now_ms;
-    taskEXIT_CRITICAL();
+    opening_set_state(OPENING_RETRY_BACK, now_ms);
 }
 
 static void retry_or_fail_first_trip(bool need_backup, bool to_deliver, bool close_after_back,
@@ -186,10 +198,7 @@ static void step_approach(uint32_t now_ms)
             opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
             return;
         }
-        taskENTER_CRITICAL();
-        opening_ctx.status.state = OPENING_CAPTURE;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        opening_set_state(OPENING_CAPTURE, now_ms);
         return;
     }
     retry_or_fail_first_trip(false, false, false, now_ms);
@@ -217,16 +226,7 @@ static void step_capture(uint32_t now_ms)
         cp.load.blue_count == 0U;
     if (strict_single_green)
     {
-        if (!mission_deliver_start(DELIVER_PROFILE_SUPPLY, opening_ctx.status.team_is_red, true,
-                                   false, true, now_ms))
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        taskENTER_CRITICAL();
-        opening_ctx.status.state = OPENING_DELIVER;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        start_deliver_first(now_ms);
         return;
     }
     /* 若 capture_p1 未走完倒车拒收（如 PRE_SCAN/FINAL_DRIVE 遇蓝块时夹爪仍张开），先保持开爪倒车脱离，
@@ -275,61 +275,32 @@ static void step_deliver(uint32_t now_ms)
 
 static void step_retry_back(uint32_t now_ms)
 {
-    if (!opening_ctx.retry_back_started)
-    {
-        if (!opening_require_wheels_released(now_ms))
-        {
-            return;
-        }
-        if (!chassis_start_straight(-MISSION_V_REVERSE_MM_S, OPENING_RETRY_DRIVE_TIMEOUT_MS,
-                                    OPENING_RETRY_BACK_MM))
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        opening_ctx.retry_back_started = true;
-        opening_ctx.wheel_wait.waiting = false;
-        return;
-    }
-
-    chassis_get_status(&opening_work.chassis);
-    if (opening_work.chassis.mode != CHASSIS_IDLE)
+    const mission_step_status_t st =
+        mission_retry_back_step(&opening_ctx.retry_back, &opening_ctx.wheel_wait, now_ms,
+                                &opening_work.chassis, &opening_work.wheel);
+    if (st == MISSION_STEP_BUSY)
     {
         return;
     }
-    if (opening_work.chassis.stop_reason == 4U || opening_work.chassis.stop_reason == 0U)
+    if (st == MISSION_STEP_ABORTED)
     {
         opening_publish_finish(OPENING_RES_ABORTED, now_ms);
         return;
     }
-    /* 倒车退避超时（如轮子卡滞 stop_reason=2）或未达到安全脱离里程时严禁闭爪进扫描，立即报故障中止。 */
-    if (opening_work.chassis.stop_reason != 1U ||
-        fabsf(opening_work.chassis.distance_mm) < OPENING_RETRY_BACK_MM * 0.7f)
+    /* 首趟倒车退避受阻或未达 70% 安全脱离里程时严禁闭爪进扫描，立即报故障中止。 */
+    if (st != MISSION_STEP_DONE)
     {
         opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    if (!opening_require_wheels_released(now_ms))
-    {
-        return;
-    }
-    if (opening_ctx.retry_need_close_after_back)
+    if (opening_ctx.retry_back.close_after_back)
     {
         (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
-        opening_ctx.retry_need_close_after_back = false;
+        opening_ctx.retry_back.close_after_back = false;
     }
-    if (opening_ctx.retry_back_to_deliver)
+    if (opening_ctx.retry_back.to_deliver)
     {
-        if (!mission_deliver_start(DELIVER_PROFILE_SUPPLY, opening_ctx.status.team_is_red, true,
-                                   false, true, now_ms))
-        {
-            opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        taskENTER_CRITICAL();
-        opening_ctx.status.state = OPENING_DELIVER;
-        opening_ctx.status.state_enter_ms = now_ms;
-        taskEXIT_CRITICAL();
+        start_deliver_first(now_ms);
         return;
     }
     opening_enter_obs_scan(now_ms);
@@ -340,6 +311,7 @@ void mission_opening_init(void)
     taskENTER_CRITICAL();
     memset(&opening_ctx, 0, sizeof(opening_ctx));
     opening_ctx.cfg = default_config();
+    mission_supervisor_set(MISSION_SUP_OPENING, false);
     taskEXIT_CRITICAL();
 }
 
@@ -408,6 +380,7 @@ static bool start_internal(bool team_is_red, robot_start_corner_t corner, bool s
     opening_ctx.status.skip_bumps = skip_bumps;
     opening_ctx.status.state_enter_ms = now_ms;
     opening_ctx.start_ms = now_ms;
+    mission_supervisor_set(MISSION_SUP_OPENING, true);
     taskEXIT_CRITICAL();
 
     if (!skip_bumps)
@@ -428,25 +401,21 @@ static bool start_internal(bool team_is_red, robot_start_corner_t corner, bool s
     {
         /* 发车确认生效瞬间锁存标准地图 S1~S4 先验锚点（严禁上电锁存）；AUTO 模式清旧锚走冷启动视觉建锚。 */
         float offset_deg = 0.0f;
+        float anchor_deg = 0.0f;
         const robot_mode_t mode = team_is_red ? ROBOT_MODE_RED : ROBOT_MODE_BLUE;
-        if (mode_ui_corner_anchor_offset_deg(mode, corner, &offset_deg))
+        const bool has_off = mode_ui_corner_anchor_offset_deg(mode, corner, &offset_deg);
+        if (mission_apply_yaw_anchor(has_off, offset_deg, heading.yaw_rad, true, now_ms,
+                                     &anchor_deg))
         {
-            const float anchor_rad = mission_wrap_pi(heading.yaw_rad + offset_deg * MISSION_DEG_TO_RAD);
-            motion_history_set_base_yaw_anchor(anchor_rad, now_ms);
             taskENTER_CRITICAL();
             opening_ctx.status.anchor_locked_at_launch = true;
-            opening_ctx.status.launch_anchor_deg = anchor_rad * MISSION_RAD_TO_DEG;
+            opening_ctx.status.launch_anchor_deg = anchor_deg;
             taskEXIT_CRITICAL();
-        }
-        else
-        {
-            motion_history_clear_base_yaw_anchor();
         }
     }
 
     /* 并行切 P0 搜寻位并全程保持闭爪（仅在 M3 P1 抓取和 M4 基地释放时张爪）。 */
-    (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
-    (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
+    mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
 
     taskENTER_CRITICAL();
     opening_ctx.starting = false;
@@ -525,8 +494,7 @@ void mission_opening_step(uint32_t now_ms)
             return;
         }
         if (mission_wait_wheels_released(&opening_ctx.wheel_wait, now_ms,
-                                         MISSION_DELIVER_WAIT_STOP_TIMEOUT_MS,
-                                         &opening_work.chassis,
+                                         MISSION_WAIT_STOP_TIMEOUT_MS, &opening_work.chassis,
                                          &opening_work.wheel) != MISSION_WHEEL_WAITING)
         {
             opening_publish_finish(OPENING_RES_ABORTED, now_ms);

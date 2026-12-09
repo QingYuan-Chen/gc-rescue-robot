@@ -55,22 +55,14 @@ typedef struct
 
     mission_frame_tracker_t frame;
     mission_wheel_wait_t wheel_wait;
-    uint32_t last_vw_ms;
+    mission_spin_scan_t spin_scan;
+    mission_align_turn_t align_turn;
+    mission_retry_back_t retry_back;
 
-    /* 观察与扫描对准状态 */
+    /* 观察与扫描计数 */
     uint8_t confirm_hits;
     uint8_t confirm_misses;
-    bool confirm_after_align;
-    bool scan_spinning;
-    uint32_t scan_spin_start_ms;
-    float scan_start_yaw_rad;
     uint8_t scan_hits;
-    uint8_t scan_align_cycles;
-    float align_bearing_deg;
-    bool align_has_abs_yaw;
-    float align_target_yaw_rad;
-    bool align_turn_started;
-    bool align_then_scan;
 
     /* 当前趟选块与载荷状态 */
     uint8_t target_class_id;
@@ -82,17 +74,9 @@ typedef struct
     mission_deliver_profile_t pending_profile;
     uint8_t deliver_retries;
 
-    /* 重试倒车状态 */
-    bool retry_back_started;
-    bool retry_back_to_deliver;
-    bool retry_need_close_after_back;
-
     /* 安全换位与堵转脱困子状态 */
     match_sub_phase_t repos_phase;
     uint8_t repos_cycle;
-    bool repos_has_abs_yaw;
-    float repos_target_yaw_rad;
-    float repos_rel_turn_deg;
 
     match_sub_phase_t unstick_phase;
     bool unstick_holding_load;
@@ -116,19 +100,18 @@ extern mission_match_ctx_t match_ctx;
 extern mission_match_work_t match_work;
 
 /* 核心编排原语（定义于 mission_match.c） */
+void match_set_state(mission_match_state_t state, uint32_t now_ms);
 void match_enter_finish(mission_match_result_t res, uint32_t now_ms);
 bool match_require_wheels_released(uint32_t now_ms);
 void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *out_opts);
-void match_record_class_failure(uint8_t class_id);
 void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_mm, uint32_t now_ms);
 void match_start_approach_unlocked(uint32_t now_ms);
 void match_restart_opening_preserve_anchor(uint32_t now_ms);
 void match_start_deliver_pending(uint32_t now_ms);
 
 /* 扫描、换位与堵转脱困（定义于 mission_match_scan.c） */
-void match_enter_obs_confirm(bool after_align, uint32_t now_ms);
+void match_enter_obs_confirm(uint32_t now_ms);
 void match_enter_scan_field(uint32_t now_ms);
-void match_enter_avoid_turn(float turn_deg, uint32_t now_ms);
 void match_enter_reposition(uint32_t now_ms);
 void match_enter_unstick(bool holding_load, uint32_t now_ms);
 void match_step_obs_confirm(uint32_t now_ms);

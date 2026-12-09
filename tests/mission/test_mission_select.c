@@ -305,15 +305,21 @@ int main(void)
         assert(ures.kind == MISSION_PICK_GREEN_GREEN);
     }
 
-    /* 11. M6 失败阶梯降权（1.0->0.8->0.6->0.4）与 Endgame 残局最大耗时淘汰。 */
+    /* 11. M6 局部失败点降权（1 次乘 0.30 让位，>=2 次跳过）与 Endgame 残局最大耗时淘汰。 */
     {
         mission_select_unlocked_result_t ures;
         mission_select_unlocked_opts_t opts;
         memset(&opts, 0, sizeof(opts));
         opts.class_mask = VISION_MASK_SAFE_OBJECTS;
         opts.p_deliver_black = 0.80f;
-        /* 橙块连续失败 3 次（W=0.4，等效 6.0）后应让位于未失败的单黑锥（8.0）。 */
-        opts.class_fail_count[VISION_CLASS_ORANGE_CUBE] = 3U;
+        /* 局部失败 1 次的橙块（15 * 0.30 = 4.5）应让位于未失败的单黑锥（8.0）。 */
+        opts.fail_spot_count = 1U;
+        opts.fail_spots[0] = (mission_fail_spot_body_t){
+            .class_id = VISION_CLASS_ORANGE_CUBE,
+            .fail_count = 1U,
+            .x_mm = 600.0f,
+            .y_mm = 0.0f
+        };
         vision_target_t tgts[2] = {
             make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
             make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, 120.0f, 40.0f)

@@ -270,7 +270,6 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
     sample_count++;
 
     status.sample_count = sample_count;
-    status.last_sample_ms = hal_ms;
     status.v_meas_mm_s = v_meas;
     status.omega_meas_dps = omega_dps;
     status.cruise_steady = steady_cruise;
@@ -284,7 +283,6 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
         stall_monitoring = false;
         stall_low_active = false;
         status.stall_detected = false;
-        status.stall_duration_ms = 0U;
     }
     else if (!stall_monitoring)
     {
@@ -292,7 +290,6 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
         stall_drive_start_ms = hal_ms;
         stall_low_active = false;
         status.stall_detected = false;
-        status.stall_duration_ms = 0U;
     }
     else if ((uint32_t)(hal_ms - stall_drive_start_ms) >= MISSION_STALL_STARTUP_GRACE_MS)
     {
@@ -305,13 +302,12 @@ void motion_history_step(uint32_t hal_ms, const wheel_io_status_t *wheel,
                 stall_low_active = true;
                 stall_low_start_ms = hal_ms;
             }
-            status.stall_duration_ms = (uint32_t)(hal_ms - stall_low_start_ms);
-            status.stall_detected = (status.stall_duration_ms >= MISSION_STALL_TIME_MS);
+            status.stall_detected =
+                ((uint32_t)(hal_ms - stall_low_start_ms) >= MISSION_STALL_TIME_MS);
         }
         else
         {
             stall_low_active = false;
-            status.stall_duration_ms = 0U;
             status.stall_detected = false;
         }
     }
@@ -409,14 +405,6 @@ bool motion_history_compensate_bearing(uint32_t capture_ms, uint32_t now_ms,
     const float dyaw_deg = (p_now.yaw_rad - p_cap.yaw_rad) * MOTION_RAD_TO_DEG_F;
     *out_bearing_now_deg = wrap_deg_180(bearing_cap_deg - dyaw_deg);
     return isfinite(*out_bearing_now_deg);
-}
-
-bool motion_history_is_cruise_steady(void)
-{
-    taskENTER_CRITICAL();
-    const bool steady = status.cruise_steady;
-    taskEXIT_CRITICAL();
-    return steady;
 }
 
 bool motion_history_was_steady_at(uint32_t capture_ms)

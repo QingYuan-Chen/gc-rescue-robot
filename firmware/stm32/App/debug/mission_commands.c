@@ -17,14 +17,23 @@
 
 #define MISSION_CMD_RAD_TO_DEG 57.2957795f
 
-static long round_l(float v)
+bool mission_commands_any_active(void)
 {
-    return (v >= 0.0f) ? (long)(v + 0.5f) : (long)(v - 0.5f);
+    return mission_match_is_active() || mission_opening_is_active() || approach_p0_is_active() ||
+           capture_p1_is_active() || mission_deliver_is_active() ||
+           capture_commands_auto_active() || deliver_commands_auto_active();
 }
 
-static bool parse_float(const char *s, float *out)
+void mission_commands_abort_all(void)
 {
-    return cli_parse_float(s, out);
+    capture_commands_abort();
+    deliver_commands_abort();
+    mission_match_abort();
+    mission_opening_abort();
+    approach_p0_abort();
+    capture_p1_abort();
+    mission_deliver_abort();
+    chassis_brake_stop();
 }
 
 static bool parse_corner(const char *arg, robot_start_corner_t *out)
@@ -57,11 +66,11 @@ static void report_status(char *response, size_t capacity)
              mode_ui_corner_name(st.corner),
              st.skip_bumps ? 1U : 0U,
              anc_ok ? 1U : 0U,
-             round_l(anc_rad * MISSION_CMD_RAD_TO_DEG),
+             cli_round_l(anc_rad * MISSION_CMD_RAD_TO_DEG),
              st.anchor_locked_at_launch ? 1U : 0U,
              st.obs_early_stopped ? 1U : 0U,
-             round_l(st.obs_stop_dist_mm),
-             round_l(st.obs_trigger_x_mm),
+             cli_round_l(st.obs_stop_dist_mm),
+             cli_round_l(st.obs_trigger_x_mm),
              st.unlocked ? 1U : 0U,
              (unsigned)st.retries,
              (unsigned long)st.elapsed_ms);
@@ -74,7 +83,7 @@ static void report_match_stat(char *response, size_t capacity)
     const unsigned long rem_s = (unsigned long)((st.remaining_ms + 999U) / 1000U);
     snprintf(response, capacity,
              "OK match state=%s res=%s team=%s corner=%s unl=%u rem_s=%lu trips=%u score=%u "
-             "g=%u k=%u o=%u repos=%u unst=%u pick=%s fail=%u,%u,%u\r\n",
+             "g=%u k=%u o=%u repos=%u unst=%u pick=%s fspots=%u\r\n",
              mission_match_state_name(st.state),
              mission_match_result_name(st.result),
              st.team_is_red ? "RED" : "BLUE",
@@ -89,9 +98,7 @@ static void report_match_stat(char *response, size_t capacity)
              (unsigned)st.reposition_count,
              (unsigned)st.unstick_count,
              mission_pick_kind_name(st.last_pick_kind),
-             (unsigned)st.class_fail_count[VISION_CLASS_GREEN_CUBE],
-             (unsigned)st.class_fail_count[VISION_CLASS_ORANGE_CUBE],
-             (unsigned)st.class_fail_count[VISION_CLASS_BLACK_PYRAMID]);
+             (unsigned)st.active_fail_spots);
 }
 
 static void report_match_config(char *response, size_t capacity)
@@ -102,18 +109,18 @@ static void report_match_config(char *response, size_t capacity)
              "OK mission match cfg match_s=%lu scan_w=%ld repos_v=%ld repos_mm=%ld "
              "p_black=%ld%% stall=%u\r\n",
              (unsigned long)(c.match_duration_ms / 1000U),
-             round_l(c.scan_omega_dps),
-             round_l(c.repos_v_mm_s),
-             round_l(c.repos_dist_mm),
-             round_l(c.p_deliver_black * 100.0f),
+             cli_round_l(c.scan_omega_dps),
+             cli_round_l(c.repos_v_mm_s),
+             cli_round_l(c.repos_dist_mm),
+             cli_round_l(c.p_deliver_black * 100.0f),
              c.stall_enable ? 1U : 0U);
 }
 
-static bool execute_match_set(const char *param, const char *val_str, char *response,
-                              size_t capacity)
+static bool execute_match_set(const char *param, const char *val_str, const char *extra,
+                              char *response, size_t capacity)
 {
     float val = 0.0f;
-    if (param == NULL || val_str == NULL || !parse_float(val_str, &val))
+    if (param == NULL || val_str == NULL || extra != NULL || !cli_parse_float(val_str, &val))
     {
         snprintf(response, capacity,
                  "ERR mission match set; params: match_s|scan_w|repos_v|repos_mm|p_black|stall <val>\r\n");
@@ -157,14 +164,15 @@ static void report_config(char *response, size_t capacity)
     mission_opening_get_config(&c);
     snprintf(response, capacity,
              "OK mission cfg v_bump=%ld bump_clear=%ld obs_dist=%ld obs_stop=%ld obs_y=%ld\r\n",
-             round_l(c.v_bump_mm_s), round_l(c.bump_clear_mm), round_l(c.obs_dist_mm),
-             round_l(c.obs_stop_x_mm), round_l(c.obs_corridor_y_mm));
+             cli_round_l(c.v_bump_mm_s), cli_round_l(c.bump_clear_mm), cli_round_l(c.obs_dist_mm),
+             cli_round_l(c.obs_stop_x_mm), cli_round_l(c.obs_corridor_y_mm));
 }
 
-static bool execute_set(const char *param, const char *val_str, char *response, size_t capacity)
+static bool execute_set(const char *param, const char *val_str, const char *extra,
+                        char *response, size_t capacity)
 {
     float val = 0.0f;
-    if (param == NULL || val_str == NULL || !parse_float(val_str, &val))
+    if (param == NULL || val_str == NULL || extra != NULL || !cli_parse_float(val_str, &val))
     {
         snprintf(response, capacity,
                  "ERR mission set; params: v_bump|bump_clear|obs_dist|obs_stop|obs_y <val>\r\n");
@@ -232,9 +240,9 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
         return true;
     }
 
-    if (action != NULL && strcmp(action, "set") == 0 && arg3 == NULL)
+    if (action != NULL && strcmp(action, "set") == 0)
     {
-        return execute_set(arg1, arg2, response, capacity);
+        return execute_set(arg1, arg2, arg3, response, capacity);
     }
 
     if (action != NULL && strcmp(action, "match") == 0)
@@ -244,9 +252,9 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
             report_match_config(response, capacity);
             return true;
         }
-        if (arg1 != NULL && strcmp(arg1, "set") == 0 && arg4 == NULL)
+        if (arg1 != NULL && strcmp(arg1, "set") == 0)
         {
-            return execute_match_set(arg2, arg3, response, capacity);
+            return execute_match_set(arg2, arg3, arg4, response, capacity);
         }
         snprintf(response, capacity, "ERR mission match; use: mission match cfg|set <param> <val>\r\n");
         return true;
@@ -266,20 +274,13 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
         const bool has_off = mode_ui_corner_anchor_offset_deg(mode, corner, &off_deg);
         snprintf(response, capacity, "OK mission corner=%s team=%s off=%ld\r\n",
                  mode_ui_corner_name(corner), (mode == ROBOT_MODE_RED) ? "RED" : "BLUE",
-                 has_off ? round_l(off_deg) : 0L);
+                 has_off ? cli_round_l(off_deg) : 0L);
         return true;
     }
 
     if (action != NULL && strcmp(action, "stop") == 0 && arg1 == NULL)
     {
-        capture_commands_abort();
-        deliver_commands_abort();
-        mission_match_abort();
-        mission_opening_abort();
-        approach_p0_abort();
-        capture_p1_abort();
-        mission_deliver_abort();
-        chassis_brake_stop();
+        mission_commands_abort_all();
         mode_ui_set_running(false);
         snprintf(response, capacity, "OK mission stop\r\n");
         return true;
@@ -309,7 +310,7 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
             {
                 start_unlocked = true;
             }
-            else if (duration_ms == 0U && parse_float(args[i], &sec) &&
+            else if (duration_ms == 0U && cli_parse_float(args[i], &sec) &&
                      sec >= 20.0f && sec <= 300.0f)
             {
                 duration_ms = (uint32_t)(sec * 1000.0f + 0.5f);
@@ -322,8 +323,7 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
             }
         }
 
-        if (mission_match_is_active() || mission_opening_is_active() ||
-            capture_commands_auto_active() || deliver_commands_auto_active())
+        if (mission_commands_any_active())
         {
             snprintf(response, capacity, "ERR mission run rejected (busy)\r\n");
             return true;
@@ -375,8 +375,7 @@ bool mission_commands_execute(char *line, uint32_t now_ms, char *response, size_
             }
         }
 
-        if (mission_match_is_active() || mission_opening_is_active() ||
-            capture_commands_auto_active() || deliver_commands_auto_active())
+        if (mission_commands_any_active())
         {
             snprintf(response, capacity, "ERR mission first rejected (busy)\r\n");
             return true;

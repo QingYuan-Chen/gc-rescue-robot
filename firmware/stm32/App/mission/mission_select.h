@@ -45,10 +45,9 @@ typedef struct
 
 typedef struct
 {
-    uint8_t class_mask;          /* 允许参选的类别掩码，0 表示默认 VISION_MASK_SAFE_OBJECTS */
-    float p_deliver_black;       /* 黑锥推送难度折算系数（<=0 使用默认 0.80） */
-    float max_est_trip_s;        /* <=0 不限；Endgame 时传 T_rem - 2.5f 淘汰远距目标 */
-    uint8_t class_fail_count[4]; /* 兼容旧按类降权接口（主状态机改用 fail_spots 时传 0） */
+    uint8_t class_mask;     /* 允许参选的类别掩码，0 表示默认 VISION_MASK_SAFE_OBJECTS */
+    float p_deliver_black;  /* 黑锥推送难度折算系数（<=0 使用默认 0.80） */
+    float max_est_trip_s;   /* <=0 不限；Endgame 时传 T_rem - 2.5f 淘汰远距目标 */
     uint8_t fail_spot_count;
     mission_fail_spot_body_t fail_spots[MISSION_UNLOCKED_FAIL_SPOT_CAP];
 } mission_select_unlocked_opts_t;
@@ -70,7 +69,6 @@ typedef struct
     uint8_t total_candidates;
     uint8_t rejected_base_zone;
     uint8_t rejected_blue;
-    uint8_t rejected_orange_iso;
     uint8_t rejected_time;
     uint8_t rejected_fail_spot;
 } mission_select_unlocked_result_t;

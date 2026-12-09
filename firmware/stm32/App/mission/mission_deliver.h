@@ -29,8 +29,7 @@ typedef enum
     DELIVER_PUSHING,            /* H3：闭爪满速 chassis_start_push() 顶坡冲推 */
     DELIVER_PUSH_WAIT_STOP,     /* 等双高电制动停稳 + 锁存 push_metrics 遥测 */
     DELIVER_RELEASE_OPEN,       /* 停稳后松爪 (1750 us) 并等待 250 ms */
-    DELIVER_REVERSE_BACK,       /* H4：张爪 300 mm/s 锁航向倒车 350 mm */
-    DELIVER_WAIT_REV_STOP,      /* 等倒车电制动停稳 */
+    DELIVER_REVERSE_BACK,       /* H4：张爪 300 mm/s 锁航向倒车 350 mm 并等电制动停稳 */
     DELIVER_VERIFY_DROP,        /* P0 静止 3 帧复核门口残留与首趟入区 */
     DELIVER_REPUSH_CLOSE,       /* 门口残留闭爪等 350 ms 后回 ALIGN_DIVIDER 补推 1 次 */
     DELIVER_TURN_AWAY,          /* 可选 200°/s 盲转 180° 面向场地中心 */

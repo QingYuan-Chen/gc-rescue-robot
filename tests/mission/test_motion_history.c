@@ -208,12 +208,12 @@ static void test_cruise_steady_and_base_anchor(void)
     heading.valid = true;
     heading.fresh = true;
 
-    /* 静止且 wheel.stopped=true 时 cruise_steady 立即为 true。 */
+    /* 静止且 wheel.stopped=true 时 100 ms 时刻稳态立即为 true。 */
     wheel.stopped = true;
     motion_history_step(100U, &wheel, &heading, &chassis);
-    assert(motion_history_is_cruise_steady());
+    assert(motion_history_was_steady_at(100U));
 
-    /* 阶跃加速阶段（v_cmd=400, v_meas=100）：cruise_steady 必须为 false。 */
+    /* 阶跃加速阶段（v_cmd=400, v_meas=100）：曝光时刻稳态必须为 false。 */
     wheel.stopped = false;
     chassis.mode = CHASSIS_STRAIGHT;
     chassis.v_mm_s = 400.0f;
@@ -223,11 +223,12 @@ static void test_cruise_steady_and_base_anchor(void)
         total += (100.0 * 0.01) * cpm;
         wheel.encoder.total_left = (int64_t)llround(total);
         wheel.encoder.total_right = (int64_t)llround(total);
-        motion_history_step(100U + i * 10U, &wheel, &heading, &chassis);
-        assert(!motion_history_is_cruise_steady());
+        const uint32_t t = 100U + i * 10U;
+        motion_history_step(t, &wheel, &heading, &chassis);
+        assert(!motion_history_was_steady_at(t));
     }
 
-    /* 达到稳速 400 mm/s 且距阶跃满 150 ms 后，cruise_steady 转 true。 */
+    /* 达到稳速 400 mm/s 且距阶跃满 150 ms 后，稳态转 true。 */
     for (uint32_t i = 11U; i <= 25U; i++)
     {
         total += (400.0 * 0.01) * cpm;
@@ -235,19 +236,18 @@ static void test_cruise_steady_and_base_anchor(void)
         wheel.encoder.total_right = (int64_t)llround(total);
         motion_history_step(100U + i * 10U, &wheel, &heading, &chassis);
     }
-    assert(motion_history_is_cruise_steady());
+    assert(motion_history_was_steady_at(350U));
     /* 曝光时刻反俯仰查询：加速期 (150 ms) 为 false，稳态期 (325 ms) 为 true，越窗过旧时刻为 false。 */
     assert(!motion_history_was_steady_at(150U));
     assert(motion_history_was_steady_at(325U));
     assert(!motion_history_was_steady_at(10U));
 
-    /* 大角速度转弯（50°/s >= 35°/s）时 cruise_steady 立即回 false，但 325 ms 稳态历史仍为 true。 */
+    /* 大角速度转弯（50°/s >= 35°/s）时 360 ms 稳态回 false，但 325 ms 稳态历史仍为 true。 */
     heading.yaw_rate_rad_s = (float)(50.0 * TEST_DEG_TO_RAD);
     total += (400.0 * 0.01) * cpm;
     wheel.encoder.total_left = (int64_t)llround(total);
     wheel.encoder.total_right = (int64_t)llround(total);
     motion_history_step(360U, &wheel, &heading, &chassis);
-    assert(!motion_history_is_cruise_steady());
     assert(!motion_history_was_steady_at(360U));
     assert(motion_history_was_steady_at(325U));
 

@@ -23,6 +23,88 @@ static servo_status_t make_settled_servo(servo_gimbal_pose_t pose, uint32_t chan
     };
 }
 
+static bool shift_point_plus_x(void *ctx, float x_mm, float y_mm, float *out_x_mm, float *out_y_mm)
+{
+    const float dx = *(const float *)ctx;
+    *out_x_mm = x_mm + dx;
+    *out_y_mm = y_mm;
+    return true;
+}
+
+static void test_span_and_corridor_hazard_ex(void)
+{
+    servo_status_t servo_p0 = {.gimbal_pose = SERVO_GIMBAL_SEARCH, .gimbal_changed_ms = 0U};
+    vision_target_t blue_box = {
+        .class_id = VISION_CLASS_BLUE_CUBE,
+        .score_permille = 900U,
+        .cx = 320U,
+        .cy = 210U,
+        .w = 60U,
+        .h = 60U
+    };
+
+    /* 1) 三点跨度投影必须与单点投影完全一致，且左边缘 y > 右边缘 y、接地宽有效。 */
+    vision_geo_point_t pt;
+    vision_geo_span_t span;
+    assert(vision_geo_project_target(SERVO_GIMBAL_SEARCH, 640U, 480U, &blue_box, &pt) ==
+           VISION_GEO_OK_FINE);
+    assert(vision_geo_project_target_span(SERVO_GIMBAL_SEARCH, 640U, 480U, &blue_box, &span));
+    assert(fabsf(span.mid.x_mm - pt.x_mm) < 1e-4f);
+    assert(fabsf(span.mid.y_mm - pt.y_mm) < 1e-4f);
+    assert(span.has_edges && span.gw_valid && !span.bottom_clipped);
+    assert(span.left.y_mm > span.right.y_mm);
+
+    /* 2) 两段式阶梯走廊 + 旋转射线走廊 + 自定义坐标回调 + 下底边裁剪 260 mm 兜底校验。 */
+    vision_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.fresh = true;
+    snap.link_state = VISION_LINK_OK_TARGETS;
+    snap.detection.img_w = 640U;
+    snap.detection.img_h = 480U;
+    snap.detection.target_count = 1U;
+    snap.detection.targets[0] = blue_box;
+
+    /* 2a. 两段式阶梯走廊：蓝块在 X≈386 mm、Y≈-24 mm 处，落在窄爪段 [220, 500] × [-55, +55] 内。 */
+    vision_geo_corridor_query_t q = {
+        .hazard_class_mask = VISION_MASK_BLUE_ONLY,
+        .min_score_permille = VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+        .ray_angle_rad = 0.0f,
+        .body_max_x_mm = 220.0f,
+        .body_half_y_mm = 110.0f,
+        .claw_max_x_mm = 500.0f,
+        .claw_half_y_mm = 55.0f,
+        .bottom_clip_min_x_mm = 260.0f
+    };
+    vision_geo_point_t nearest;
+    assert(vision_geo_has_corridor_hazard_ex(&snap, &servo_p0, 1500U, &q, &nearest));
+    assert(nearest.x_mm > 300.0f && nearest.x_mm < 450.0f);
+
+    /* 2b. 旋转射线走廊转偏 +45° 后，正前蓝块离开走廊；转回 0° 但回调平移出走廊也清空告警。 */
+    q.ray_angle_rad = 0.785398f;
+    assert(!vision_geo_has_corridor_hazard_ex(&snap, &servo_p0, 1500U, &q, NULL));
+
+    float push_out_dx = 250.0f;
+    q.ray_angle_rad = 0.0f;
+    q.transform_fn = shift_point_plus_x;
+    q.transform_ctx = &push_out_dx;
+    assert(!vision_geo_has_corridor_hazard_ex(&snap, &servo_p0, 1500U, &q, NULL));
+
+    /* 2c. 下底边贴图像底沿裁剪（v_bot >= 477）：在 bottom_clip_min_x_mm=260 mm 走廊内仍须可靠告警。 */
+    snap.detection.targets[0] = (vision_target_t){
+        .class_id = VISION_CLASS_BLUE_CUBE,
+        .score_permille = 900U,
+        .cx = 320U,
+        .cy = 440U,
+        .w = 80U,
+        .h = 78U
+    };
+    q.transform_fn = NULL;
+    q.transform_ctx = NULL;
+    q.body_max_x_mm = 280.0f;
+    q.claw_max_x_mm = 0.0f;
+    assert(vision_geo_has_corridor_hazard_ex(&snap, &servo_p0, 1500U, &q, &nearest));
+}
+
 int main(void)
 {
     /* 1. 对照 vision/calib/extrinsics_p0_1300us.json 与 p1_1000us.json 的 12 个 OpenCV 参考点。 */
@@ -470,6 +552,8 @@ int main(void)
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);
     assert(!dv.divider_valid && dv.residual_count == 1U && dv.in_slot_count == 0U);
 
-    puts("PASS: vision_geo M1+M4 (OpenCV parity, settling, merged-box, mask/cost, base nav, hazard, drop verify)");
+    test_span_and_corridor_hazard_ex();
+
+    puts("PASS: vision_geo M1+M4 (OpenCV parity, settling, merged-box, mask/cost, base nav, hazard, drop verify, span/ex)");
     return 0;
 }

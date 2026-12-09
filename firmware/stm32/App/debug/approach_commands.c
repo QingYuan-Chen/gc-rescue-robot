@@ -1,68 +1,17 @@
 #include "approach_commands.h"
 
 #include "config/mission_config.h"
-#include "debug/cli_parse.h"
 #include "mission/approach_p0.h"
 #include "perception/vision_geo.h"
+#include "debug/cli_parse.h"
 #include "runtime/mode_ui.h"
 #include "runtime/motion_history.h"
 #include "runtime/wheel_io.h"
 
-#include <errno.h>
-#include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define APPROACH_CMD_RAD_TO_MDEG (180000.0f / 3.14159265358979323846f)
-
-static long round_l(float value)
-{
-    return (value >= 0.0f) ? (long)(value + 0.5f) : (long)(value - 0.5f);
-}
-
-static bool parse_float(const char *text, float *out)
-{
-    return cli_parse_float(text, out);
-}
-
-static bool parse_target_mask(const char *name, uint8_t *out_mask)
-{
-    if (name == NULL || out_mask == NULL)
-    {
-        return false;
-    }
-    if (strcmp(name, "safe") == 0)
-    {
-        *out_mask = VISION_MASK_SAFE_OBJECTS;
-        return true;
-    }
-    if (strcmp(name, "green") == 0)
-    {
-        *out_mask = VISION_MASK_GREEN_ONLY;
-        return true;
-    }
-    if (strcmp(name, "orange") == 0)
-    {
-        *out_mask = VISION_MASK_ORANGE_ONLY;
-        return true;
-    }
-    if (strcmp(name, "black") == 0)
-    {
-        *out_mask = VISION_MASK_PYRAMID_ONLY;
-        return true;
-    }
-    return false;
-}
-
-static void format_deg10(float deg, char *sign_out, long *int_out, long *frac_out)
-{
-    const long deg10 = round_l(deg * 10.0f);
-    *sign_out = (deg10 < 0L) ? '-' : '+';
-    const long abs_deg10 = (deg10 < 0L) ? -deg10 : deg10;
-    *int_out = abs_deg10 / 10L;
-    *frac_out = abs_deg10 % 10L;
-}
 
 static void report_approach(char *response, size_t capacity)
 {
@@ -71,7 +20,7 @@ static void report_approach(char *response, size_t capacity)
     char t_sign = '+';
     long t_int = 0L;
     long t_frac = 0L;
-    format_deg10(st.planned_turn_deg, &t_sign, &t_int, &t_frac);
+    cli_format_deg10(st.planned_turn_deg, &t_sign, &t_int, &t_frac);
 
     snprintf(response, capacity,
              "OK approach state=%s res=%s mask=0x%02X cls=%u team=%s lock=%u "
@@ -82,12 +31,12 @@ static void report_approach(char *response, size_t capacity)
              (unsigned)st.locked_class_id,
              st.team_is_red ? "RED" : "BLUE",
              (unsigned)st.lock_samples,
-             round_l(st.locked_x_mm),
-             round_l(st.locked_y_mm),
+             cli_round_l(st.locked_x_mm),
+             cli_round_l(st.locked_y_mm),
              t_sign, t_int, t_frac,
-             round_l(st.planned_drive_mm),
-             round_l(st.remaining_mm),
-             round_l(st.cruise_v_mm_s),
+             cli_round_l(st.planned_drive_mm),
+             cli_round_l(st.remaining_mm),
+             cli_round_l(st.cruise_v_mm_s),
              (unsigned)st.miss_frames,
              (unsigned)st.jump_frames,
              (unsigned long)st.elapsed_ms);
@@ -104,12 +53,12 @@ static void report_motion(char *response, size_t capacity)
              "base_yaw_v=%u base_yaw_mdeg=%ld corr_mdeg=%ld\r\n",
              stopped ? 1U : 0U,
              mh.cruise_steady ? 1U : 0U,
-             round_l(mh.v_meas_mm_s),
-             round_l(mh.omega_meas_dps),
+             cli_round_l(mh.v_meas_mm_s),
+             cli_round_l(mh.omega_meas_dps),
              (unsigned long)mh.sample_count,
              mh.base_yaw_valid ? 1U : 0U,
-             round_l(mh.base_yaw_rad * APPROACH_CMD_RAD_TO_MDEG),
-             round_l(mh.base_yaw_last_corr_deg * 1000.0f));
+             cli_round_l(mh.base_yaw_rad * APPROACH_CMD_RAD_TO_MDEG),
+             cli_round_l(mh.base_yaw_last_corr_deg * 1000.0f));
 }
 
 bool approach_commands_execute(char *line, uint32_t now_ms, char *response, size_t capacity)
@@ -164,13 +113,13 @@ bool approach_commands_execute(char *line, uint32_t now_ms, char *response, size
         float v_mm_s = MISSION_V_APPROACH_MM_S;
         if (arg1 != NULL)
         {
-            if (!parse_target_mask(arg1, &mask))
+            if (!cli_parse_target_mask(arg1, &mask))
             {
                 snprintf(response, capacity,
                          "ERR approach start; use: approach start [safe|green|orange|black] [v_mm_s]\r\n");
                 return true;
             }
-            if (arg2 != NULL && !parse_float(arg2, &v_mm_s))
+            if (arg2 != NULL && !cli_parse_float(arg2, &v_mm_s))
             {
                 snprintf(response, capacity,
                          "ERR approach start invalid speed; range %ld..%ld\r\n",
@@ -186,7 +135,7 @@ bool approach_commands_execute(char *line, uint32_t now_ms, char *response, size
         }
         snprintf(response, capacity,
                  "OK approach start mask=0x%02X v=%ld team=%s\r\n",
-                 (unsigned)mask, round_l(v_mm_s), team_is_red ? "RED" : "BLUE");
+                 (unsigned)mask, cli_round_l(v_mm_s), team_is_red ? "RED" : "BLUE");
         return true;
     }
 

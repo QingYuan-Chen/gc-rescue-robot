@@ -18,135 +18,21 @@
 static void enter_return_approach(uint32_t now_ms)
 {
     mission_frame_sync(&deliver_ctx.frame, now_ms, &deliver_work.snap);
-    taskENTER_CRITICAL();
-    deliver_ctx.status.state = DELIVER_RETURN_APPROACH;
-    deliver_ctx.status.state_enter_ms = now_ms;
     deliver_ctx.approach_last_v = MISSION_V_TRAVEL_MM_S;
     deliver_ctx.approach_last_omega = 0.0f;
     deliver_ctx.approach_lost_frames = 0U;
     deliver_ctx.last_vw_ms = now_ms - DELIVER_VW_REFRESH_MS;
-    deliver_ctx.wheel_wait.waiting = false;
-    taskEXIT_CRITICAL();
+    deliver_enter_state(DELIVER_RETURN_APPROACH, now_ms);
 }
 
 void deliver_enter_search_scan(uint32_t now_ms)
 {
     mission_frame_sync(&deliver_ctx.frame, now_ms, &deliver_work.snap);
-    taskENTER_CRITICAL();
-    deliver_ctx.status.state = DELIVER_SEARCH_SCAN;
-    deliver_ctx.status.state_enter_ms = now_ms;
     deliver_ctx.scan_spinning = false;
     deliver_ctx.scan_wait_release = true;
     deliver_ctx.scan_dwell_start_ms = now_ms;
     deliver_ctx.scan_hit_frames = 0U;
-    deliver_ctx.scan_bearing_deg = 0.0f;
-    deliver_ctx.scan_has_abs_yaw = false;
-    deliver_ctx.scan_target_yaw_rad = 0.0f;
-    deliver_ctx.wheel_wait.waiting = false;
-    taskEXIT_CRITICAL();
-}
-
-/* 两级门槛 + 锚点保护门控刷新 yaw_own_base 锚点：
- * 1) 已有有效锚点（如 S1..S4 出发角先验或已建基准）时：
- *    - RETURN_APPROACH 运动回巢期间绝不覆写锚点（实测斜视 25°~30° 时 r 仍可近 0.50、宽占比 <0.13）；
- *    - 仅在 ALIGN_DIVIDER 稳态且当前车身已贴近旧锚点（<=5°）、单次偏差 <=3°、且距上次刷新 >=1000 ms 时，
- *      按 0.25 权重低通微调，阻断多帧连续小步把法线拉偏；
- * 2) 无锚点冷启动（AUTO）：要求更严隔板窄度（<=0.11）、居中（±0.06）与方位（<=5°），减少斜视误锁。 */
-void deliver_try_update_base_yaw_anchor(const vision_base_nav_t *nav, uint32_t capture_ms,
-                                        uint32_t now_ms, bool is_approach_window)
-{
-    if (nav == NULL || nav->stage != VISION_BASE_STAGE_DIVIDER_GUIDED || !nav->divider_rel_valid)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    float prior_yaw = 0.0f;
-    uint32_t prior_updated_ms = 0U;
-    const bool has_anchor =
-        motion_history_get_base_yaw_anchor(&prior_yaw, NULL, &prior_updated_ms);
-
-    /* 已有有效基地法线锚点时，禁止在 RETURN_APPROACH 斜向回巢途中修改锚点。 */
-    if (has_anchor && is_approach_window)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    if (is_approach_window)
-    {
-        if (nav->divider_x_mm < MISSION_DELIVER_ANCHOR_WIN_MIN_X_MM ||
-            nav->divider_x_mm > MISSION_DELIVER_ANCHOR_WIN_MAX_X_MM)
-        {
-            deliver_ctx.anchor_confirm_frames = 0U;
-            return;
-        }
-        motion_history_status_t mh;
-        motion_history_get_status(&mh);
-        if (fabsf(mh.omega_meas_dps) > MISSION_DELIVER_ANCHOR_MAX_OMEGA_DPS ||
-            fabsf(deliver_ctx.approach_last_omega) > MISSION_DELIVER_ANCHOR_MAX_OMEGA_DPS)
-        {
-            deliver_ctx.anchor_confirm_frames = 0U;
-            return;
-        }
-    }
-
-    const float div_w_max = has_anchor ? MISSION_DELIVER_ANCHOR_DIV_W_RATIO_MAX
-                                       : MISSION_DELIVER_ANCHOR_COLD_DIV_W_RATIO_MAX;
-    if (!isfinite(nav->divider_width_ratio) || nav->divider_width_ratio <= 0.0f ||
-        nav->divider_width_ratio > div_w_max)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    const float rel_tol =
-        has_anchor ? MISSION_DELIVER_ANCHOR_REL_TOL : MISSION_DELIVER_ANCHOR_COLD_REL_TOL;
-    const float bearing_tol =
-        has_anchor ? MISSION_DELIVER_ANCHOR_BEARING_DEG : MISSION_DELIVER_ANCHOR_COLD_BEARING_DEG;
-
-    if (fabsf(nav->divider_rel_pos - 0.50f) > rel_tol ||
-        fabsf(nav->divider_bearing_deg) > bearing_tol)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    if (deliver_ctx.anchor_confirm_frames < MISSION_DELIVER_ANCHOR_CONFIRM_FRAMES)
-    {
-        deliver_ctx.anchor_confirm_frames++;
-    }
-    if (deliver_ctx.anchor_confirm_frames >= MISSION_DELIVER_ANCHOR_CONFIRM_FRAMES)
-    {
-        heading_get_status(&deliver_work.heading);
-        if (deliver_work.heading.valid)
-        {
-            float bearing_now_deg = nav->divider_bearing_deg;
-            (void)motion_history_compensate_bearing(capture_ms, now_ms, nav->divider_bearing_deg,
-                                                    &bearing_now_deg);
-            const float yaw_cand_rad =
-                deliver_work.heading.yaw_rad + bearing_now_deg * MISSION_DEG_TO_RAD;
-            if (!has_anchor)
-            {
-                motion_history_set_base_yaw_anchor(yaw_cand_rad, now_ms);
-            }
-            else
-            {
-                const float body_err_deg = fabsf(mission_wrap_deg_180(
-                    (deliver_work.heading.yaw_rad - prior_yaw) * MISSION_RAD_TO_DEG));
-                const float diff_rad = mission_wrap_pi(yaw_cand_rad - prior_yaw);
-                const float diff_deg = fabsf(diff_rad * MISSION_RAD_TO_DEG);
-                if (body_err_deg <= MISSION_DELIVER_SQUARE_RECHECK_DEG &&
-                    diff_deg <= MISSION_DELIVER_ANCHOR_TRIM_MAX_DEG &&
-                    (uint32_t)(now_ms - prior_updated_ms) >= MISSION_DELIVER_ANCHOR_TRIM_MIN_MS)
-                {
-                    const float trimmed =
-                        mission_wrap_pi(prior_yaw + MISSION_DELIVER_ANCHOR_TRIM_GAIN * diff_rad);
-                    motion_history_set_base_yaw_anchor(trimmed, now_ms);
-                }
-            }
-        }
-    }
+    deliver_enter_state(DELIVER_SEARCH_SCAN, now_ms);
 }
 
 void deliver_step_prepare(uint32_t now_ms)
@@ -163,44 +49,31 @@ void deliver_step_prepare(uint32_t now_ms)
 
     servo_status_t servo;
     servo_get_status(&servo);
-    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH ||
-        !mission_is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, now_ms, now_ms))
-    {
-        return;
-    }
-    if (servo.gripper_state != SERVO_GRIPPER_CLOSED ||
-        !mission_is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS, now_ms, now_ms))
+    if (!mission_servo_is_settled(&servo, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED,
+                                  MISSION_GRIPPER_CLOSE_MS, now_ms))
     {
         return;
     }
 
     if (deliver_ctx.status.skip_search)
     {
-        deliver_enter_align_or_square(false, false, now_ms);
+        deliver_enter_align_or_square(false, now_ms);
         return;
     }
 
     /* 持有有效 yaw_own_base 锚点时，优先 200°/s 快转直面本方基地。 */
-    float anchor_yaw = 0.0f;
-    heading_get_status(&deliver_work.heading);
-    if (deliver_work.heading.valid && motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL))
+    float delta_deg = 0.0f;
+    if (deliver_get_anchor_yaw_err_deg(NULL, &delta_deg) &&
+        fabsf(delta_deg) > DELIVER_ANCHOR_TURN_DEADBAND_DEG)
     {
-        const float delta_deg =
-            mission_wrap_deg_180((anchor_yaw - deliver_work.heading.yaw_rad) * MISSION_RAD_TO_DEG);
-        if (fabsf(delta_deg) > DELIVER_ANCHOR_TURN_DEADBAND_DEG)
+        if (!chassis_start_turn(delta_deg))
         {
-            if (!chassis_start_turn(delta_deg))
-            {
-                deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
-                return;
-            }
-            taskENTER_CRITICAL();
-            deliver_ctx.status.state = DELIVER_SEARCH_ANCHOR_TURN;
-            deliver_ctx.status.state_enter_ms = now_ms;
-            deliver_ctx.wheel_wait.waiting = false;
-            taskEXIT_CRITICAL();
+            deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
             return;
         }
+        deliver_turn_prepare(DELIVER_SEARCH_ANCHOR_TURN, false, false, 0.0f, delta_deg,
+                             DELIVER_ANCHOR_TURN_DEADBAND_DEG, true, now_ms);
+        return;
     }
 
     deliver_enter_search_scan(now_ms);
@@ -208,26 +81,10 @@ void deliver_step_prepare(uint32_t now_ms)
 
 void deliver_step_search_anchor_turn(uint32_t now_ms)
 {
-    chassis_get_status(&deliver_work.chassis);
-    if (deliver_work.chassis.mode != CHASSIS_IDLE)
+    if (deliver_step_turn_plan(now_ms))
     {
-        return;
+        deliver_enter_search_scan(now_ms);
     }
-    if (deliver_work.chassis.stop_reason == 4U || deliver_work.chassis.stop_reason == 0U)
-    {
-        deliver_publish_finish(DELIVER_RES_ABORTED, now_ms);
-        return;
-    }
-    if (deliver_work.chassis.stop_reason != 1U)
-    {
-        deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
-        return;
-    }
-    if (!deliver_require_wheels_released(now_ms))
-    {
-        return;
-    }
-    deliver_enter_search_scan(now_ms);
 }
 
 void deliver_step_search_scan(uint32_t now_ms)
@@ -253,8 +110,7 @@ void deliver_step_search_scan(uint32_t now_ms)
     if (deliver_ctx.scan_spinning)
     {
         chassis_get_status(&deliver_work.chassis);
-        if (deliver_work.chassis.mode == CHASSIS_IDLE &&
-            (deliver_work.chassis.stop_reason == 4U || deliver_work.chassis.stop_reason == 0U))
+        if (mission_chassis_check_done(&deliver_work.chassis) == MISSION_CHASSIS_ABORTED)
         {
             deliver_publish_finish(DELIVER_RES_ABORTED, now_ms);
             return;
@@ -312,7 +168,6 @@ void deliver_step_search_scan(uint32_t now_ms)
     float bearing_now = deliver_work.nav.own_base_bearing_deg;
     (void)motion_history_compensate_bearing(capture_ms, now_ms,
                                             deliver_work.nav.own_base_bearing_deg, &bearing_now);
-    deliver_ctx.scan_bearing_deg = bearing_now;
     deliver_ctx.scan_hit_frames++;
 
     if (deliver_ctx.scan_hit_frames < DELIVER_SCAN_HIT_FRAMES)
@@ -329,70 +184,16 @@ void deliver_step_search_scan(uint32_t now_ms)
     {
         chassis_brake_stop();
     }
-    taskENTER_CRITICAL();
-    deliver_ctx.status.state = DELIVER_SEARCH_ALIGN;
-    deliver_ctx.status.state_enter_ms = now_ms;
-    deliver_ctx.scan_has_abs_yaw = has_abs;
-    deliver_ctx.scan_target_yaw_rad = abs_target;
-    deliver_ctx.search_align_started = false;
-    deliver_ctx.wheel_wait.waiting = false;
-    taskEXIT_CRITICAL();
+    deliver_turn_prepare(DELIVER_SEARCH_ALIGN, has_abs, false, abs_target, bearing_now,
+                         DELIVER_ALIGN_DEADBAND_DEG, false, now_ms);
 }
 
 void deliver_step_search_align(uint32_t now_ms)
 {
-    if (!deliver_ctx.search_align_started)
+    if (deliver_step_turn_plan(now_ms))
     {
-        if (!deliver_require_wheels_released(now_ms))
-        {
-            return;
-        }
-        float turn_deg = deliver_ctx.scan_bearing_deg;
-        if (deliver_ctx.scan_has_abs_yaw)
-        {
-            heading_get_status(&deliver_work.heading);
-            if (deliver_work.heading.valid)
-            {
-                turn_deg = mission_wrap_deg_180(
-                    (deliver_ctx.scan_target_yaw_rad - deliver_work.heading.yaw_rad) *
-                    MISSION_RAD_TO_DEG);
-            }
-        }
-        if (fabsf(turn_deg) <= DELIVER_ALIGN_DEADBAND_DEG)
-        {
-            enter_return_approach(now_ms);
-            return;
-        }
-        if (!chassis_start_turn(turn_deg))
-        {
-            deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
-            return;
-        }
-        deliver_ctx.search_align_started = true;
-        deliver_ctx.wheel_wait.waiting = false;
-        return;
+        enter_return_approach(now_ms);
     }
-
-    chassis_get_status(&deliver_work.chassis);
-    if (deliver_work.chassis.mode != CHASSIS_IDLE)
-    {
-        return;
-    }
-    if (deliver_work.chassis.stop_reason == 4U || deliver_work.chassis.stop_reason == 0U)
-    {
-        deliver_publish_finish(DELIVER_RES_ABORTED, now_ms);
-        return;
-    }
-    if (deliver_work.chassis.stop_reason != 1U)
-    {
-        deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
-        return;
-    }
-    if (!deliver_require_wheels_released(now_ms))
-    {
-        return;
-    }
-    enter_return_approach(now_ms);
 }
 
 void deliver_step_return_approach(uint32_t now_ms)
@@ -405,16 +206,16 @@ void deliver_step_return_approach(uint32_t now_ms)
     }
 
     chassis_get_status(&deliver_work.chassis);
-    if (deliver_work.chassis.mode == CHASSIS_IDLE &&
-        (deliver_work.chassis.stop_reason == 4U || deliver_work.chassis.stop_reason == 0U) &&
+    if (mission_chassis_check_done(&deliver_work.chassis) == MISSION_CHASSIS_ABORTED &&
         (uint32_t)(now_ms - deliver_ctx.status.state_enter_ms) > 50U)
     {
         deliver_publish_finish(DELIVER_RES_ABORTED, now_ms);
         return;
     }
 
-    /* 视觉断流、设备故障或持续收到过期帧时严禁继续盲刷 600 mm/s，立刻电制动停车。 */
-    if (deliver_vision_link_lost_or_fault(now_ms))
+    /* 单次快照读取：视觉断流/故障立即急停，同时复用于下方续发 vw 与安全哨兵，避免同拍双拷贝。 */
+    vision_obs_get_snapshot(now_ms, &deliver_work.snap);
+    if (vision_obs_is_stale_or_fault(&deliver_work.snap, VISION_FRAME_TIMEOUT_MS))
     {
         deliver_trigger_abort_brake(DELIVER_RES_BASE_TIMEOUT, now_ms);
         return;
@@ -433,33 +234,11 @@ void deliver_step_return_approach(uint32_t now_ms)
         deliver_ctx.last_vw_ms = now_ms;
     }
 
-    servo_status_t servo;
-    servo_get_status(&servo);
     uint32_t capture_ms = 0U;
-    if (!mission_poll_settled_frame(&deliver_ctx.frame, now_ms, &servo, SERVO_GIMBAL_SEARCH,
-                                    MISSION_GRIPPER_CLOSE_MS, true, &deliver_work.snap,
-                                    &capture_ms))
+    if (!deliver_poll_frame_and_guard(now_ms, MISSION_DELIVER_BLUE_CORRIDOR_X_MM,
+                                      MISSION_DELIVER_BLUE_CORRIDOR_HALF_Y_MM, true, false, true,
+                                      &capture_ms))
     {
-        return;
-    }
-
-    /* 哨兵 1：蓝块走廊急停拦截。 */
-    if (vision_geo_has_corridor_hazard(&deliver_work.snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
-                                       VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                       MISSION_DELIVER_BLUE_CORRIDOR_X_MM,
-                                       MISSION_DELIVER_BLUE_CORRIDOR_HALF_Y_MM, NULL))
-    {
-        deliver_trigger_abort_brake(DELIVER_RES_BLUE_HAZARD, now_ms);
-        return;
-    }
-
-    vision_geo_eval_base_nav(&deliver_work.snap, &servo, now_ms, deliver_ctx.status.team_is_red,
-                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &deliver_work.nav);
-
-    /* 哨兵 2：对方基地禁区逼近急停。 */
-    if (mission_has_opp_base_hazard(&deliver_work.nav))
-    {
-        deliver_trigger_abort_brake(DELIVER_RES_OPP_BASE, now_ms);
         return;
     }
 

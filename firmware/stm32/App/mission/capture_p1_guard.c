@@ -35,49 +35,6 @@ static float object_max_width_mm(uint8_t class_id, bool first_trip)
     return first_trip ? VISION_GEO_CUBE_MAX_W_MM : MISSION_UNLOCKED_CUBE_MAX_W_MM;
 }
 
-typedef struct
-{
-    vision_geo_point_t mid;
-    vision_geo_point_t left;
-    vision_geo_point_t right;
-    bool has_edges;
-    bool gw_valid;
-    float gw_mm;
-} capture_p1_contact_span_t;
-
-static bool project_raw_contact_span(const vision_target_t *tgt, uint16_t img_w, uint16_t img_h,
-                                     servo_gimbal_pose_t pose, capture_p1_contact_span_t *out)
-{
-    if (tgt == NULL || out == NULL || img_w == 0U || img_h == 0U)
-    {
-        return false;
-    }
-    memset(out, 0, sizeof(*out));
-    const float u = (float)tgt->cx;
-    float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
-    if (v_bot > (float)(img_h - 1U))
-    {
-        v_bot = (float)(img_h - 1U);
-    }
-    const vision_geo_status_t st = vision_geo_project_pixel(pose, img_w, img_h, u, v_bot, &out->mid);
-    if (!vision_geo_is_valid(st))
-    {
-        return false;
-    }
-    float u_l = (float)tgt->cx - 0.5f * (float)tgt->w;
-    float u_r = (float)tgt->cx + 0.5f * (float)tgt->w;
-    if (u_l < 0.0f) { u_l = 0.0f; }
-    if (u_r > (float)(img_w - 1U)) { u_r = (float)(img_w - 1U); }
-    if (vision_geo_is_valid(vision_geo_project_pixel(pose, img_w, img_h, u_l, v_bot, &out->left)) &&
-        vision_geo_is_valid(vision_geo_project_pixel(pose, img_w, img_h, u_r, v_bot, &out->right)))
-    {
-        out->has_edges = true;
-        out->gw_mm = hypotf(out->right.x_mm - out->left.x_mm, out->right.y_mm - out->left.y_mm);
-        out->gw_valid = isfinite(out->gw_mm);
-    }
-    return true;
-}
-
 static bool intervals_overlap(float a_min, float a_max, float b_min, float b_max)
 {
     return a_min <= b_max && a_max >= b_min;
@@ -149,46 +106,6 @@ bool capture_p1_is_blue_ghost(const vision_snapshot_t *snap, uint8_t count,
     return false;
 }
 
-bool capture_p1_project_raw_contact(const vision_target_t *tgt, uint16_t img_w, uint16_t img_h,
-                                    servo_gimbal_pose_t pose, vision_geo_point_t *out_pt,
-                                    bool *out_gw_valid, float *out_gw_mm)
-{
-    if (tgt == NULL || out_pt == NULL || img_w == 0U || img_h == 0U)
-    {
-        return false;
-    }
-    const float u = (float)tgt->cx;
-    float v_bot = (float)tgt->cy + 0.5f * (float)tgt->h;
-    if (v_bot > (float)(img_h - 1U))
-    {
-        v_bot = (float)(img_h - 1U);
-    }
-    const vision_geo_status_t st = vision_geo_project_pixel(pose, img_w, img_h, u, v_bot, out_pt);
-    if (!vision_geo_is_valid(st))
-    {
-        return false;
-    }
-
-    if (out_gw_valid != NULL && out_gw_mm != NULL)
-    {
-        *out_gw_valid = false;
-        *out_gw_mm = 0.0f;
-        float u_l = (float)tgt->cx - 0.5f * (float)tgt->w;
-        float u_r = (float)tgt->cx + 0.5f * (float)tgt->w;
-        if (u_l < 0.0f) { u_l = 0.0f; }
-        if (u_r > (float)(img_w - 1U)) { u_r = (float)(img_w - 1U); }
-        vision_geo_point_t pt_l;
-        vision_geo_point_t pt_r;
-        if (vision_geo_is_valid(vision_geo_project_pixel(pose, img_w, img_h, u_l, v_bot, &pt_l)) &&
-            vision_geo_is_valid(vision_geo_project_pixel(pose, img_w, img_h, u_r, v_bot, &pt_r)))
-        {
-            *out_gw_mm = hypotf(pt_r.x_mm - pt_l.x_mm, pt_r.y_mm - pt_l.y_mm);
-            *out_gw_valid = isfinite(*out_gw_mm);
-        }
-    }
-    return true;
-}
-
 static capture_p1_ring_config_t resolve_ring_cfg(const capture_p1_ring_config_t *ring_cfg)
 {
     if (ring_cfg != NULL)
@@ -205,6 +122,46 @@ static capture_p1_ring_config_t resolve_ring_cfg(const capture_p1_ring_config_t 
     };
 }
 
+void capture_p1_build_policy(bool first_trip, const capture_p1_ring_config_t *ring_cfg,
+                             capture_p1_policy_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
+    if (first_trip)
+    {
+        *out = (capture_p1_policy_t){
+            .req_pre_frames = MISSION_CAPTURE_PRE_FRAMES,
+            .guard_hits = 1U,
+            .pre_blue_max_x_mm = cfg.ring_cx_mm + cfg.blue_rx_mm,
+            .sweep_blue_base_x_mm = cfg.ring_cx_mm + cfg.blue_rx_mm,
+            .drive_blue_extra_x_mm = 20.0f,
+            .drive_comp_extra_x_mm = 20.0f,
+            .blue_half_y_mm = cfg.blue_ry_mm + MISSION_CAPTURE_BLUE_MARGIN_MM,
+            .blue_x_margin_mm = MISSION_CAPTURE_BLUE_MARGIN_MM,
+            .comp_half_y_mm = MISSION_CAPTURE_COMPANION_HALF_Y_MM,
+            .comp_sweep_base_x_mm = cfg.ring_cx_mm + cfg.ring_rx_mm + MISSION_CAPTURE_BLUE_MARGIN_MM
+        };
+    }
+    else
+    {
+        *out = (capture_p1_policy_t){
+            .req_pre_frames = MISSION_CAPTURE_PRE_FRAMES_UNLOCKED,
+            .guard_hits = MISSION_CAPTURE_UNLOCKED_GUARD_HITS,
+            .pre_blue_max_x_mm = MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM,
+            .sweep_blue_base_x_mm = MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM,
+            .drive_blue_extra_x_mm = 0.0f,
+            .drive_comp_extra_x_mm = 0.0f,
+            .blue_half_y_mm = MISSION_CAPTURE_UNLOCKED_BLUE_HALF_Y_MM,
+            .blue_x_margin_mm = 0.0f,
+            .comp_half_y_mm = MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM,
+            .comp_sweep_base_x_mm = MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM
+        };
+    }
+}
+
 static bool point_in_ellipse(float x_mm, float y_mm, float cx_mm, float cy_mm,
                              float rx_mm, float ry_mm)
 {
@@ -217,7 +174,7 @@ static bool point_in_ellipse(float x_mm, float y_mm, float cx_mm, float cy_mm,
     return (dx * dx + dy * dy) <= 1.0f;
 }
 
-static bool span_hits_ellipse(const capture_p1_contact_span_t *span,
+static bool span_hits_ellipse(const vision_geo_span_t *span,
                               float cx_mm, float cy_mm, float rx_mm, float ry_mm)
 {
     if (point_in_ellipse(span->mid.x_mm, span->mid.y_mm, cx_mm, cy_mm, rx_mm, ry_mm))
@@ -242,10 +199,10 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
         return false;
     }
     const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
-    const float max_abs_y = first_trip
-                                ? (cfg.blue_ry_mm + MISSION_CAPTURE_BLUE_MARGIN_MM)
-                                : MISSION_CAPTURE_UNLOCKED_BLUE_HALF_Y_MM;
-    const float x_upper = first_trip ? (max_x_mm + MISSION_CAPTURE_BLUE_MARGIN_MM) : max_x_mm;
+    capture_p1_policy_t pol;
+    capture_p1_build_policy(first_trip, &cfg, &pol);
+    const float x_upper = max_x_mm + pol.blue_x_margin_mm;
+    const float y_center = first_trip ? 0.0f : cfg.ring_cy_mm;
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
@@ -263,29 +220,18 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
         {
             continue;
         }
-        vision_geo_point_t pt;
-        bool gw_valid = false;
-        float gw_mm = 0.0f;
-        if (!capture_p1_project_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
-                                            servo->gimbal_pose, &pt, &gw_valid, &gw_mm))
+        vision_geo_span_t span;
+        if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
+                                            snap->detection.img_h, tgt, &span) ||
+            !span.gw_valid || span.gw_mm < VISION_GEO_CUBE_MIN_W_MM)
         {
             continue;
         }
-        if (!gw_valid || gw_mm < VISION_GEO_CUBE_MIN_W_MM)
+        if (span.mid.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM && span.mid.x_mm <= x_upper &&
+            (fabsf(span.mid.y_mm - y_center) <= pol.blue_half_y_mm ||
+             fabsf(span.mid.y_mm - ref_y_mm) <= pol.blue_half_y_mm))
         {
-            continue;
-        }
-        if (pt.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM && pt.x_mm <= x_upper)
-        {
-            const bool y_hit = first_trip
-                                   ? (fabsf(pt.y_mm) <= max_abs_y ||
-                                      fabsf(pt.y_mm - ref_y_mm) <= max_abs_y)
-                                   : (fabsf(pt.y_mm - cfg.ring_cy_mm) <= max_abs_y ||
-                                      fabsf(pt.y_mm - ref_y_mm) <= max_abs_y);
-            if (y_hit)
-            {
-                return true;
-            }
+            return true;
         }
     }
     return false;
@@ -303,16 +249,15 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         return false;
     }
     const capture_p1_ring_config_t cfg = resolve_ring_cfg(ring_cfg);
+    capture_p1_policy_t pol;
+    capture_p1_build_policy(first_trip, &cfg, &pol);
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
     float s_plan = s_plan_mm;
     if (s_plan < 0.0f) { s_plan = 0.0f; }
     if (s_plan > MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f) { s_plan = MISSION_CAPTURE_DRIVE_MAX_MM + 20.0f; }
-    const float sweep_max_x = first_trip
-                                  ? (s_plan + cfg.ring_cx_mm + cfg.ring_rx_mm +
-                                     MISSION_CAPTURE_BLUE_MARGIN_MM)
-                                  : (s_plan + MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM);
+    const float sweep_max_x = s_plan + pol.comp_sweep_base_x_mm;
 
     /* 最多排除 1 个符合单块宽度且最接近主目标预期位置的同类框作为主目标自身。 */
     int16_t self_idx = -1;
@@ -325,21 +270,20 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         {
             continue;
         }
-        vision_geo_point_t pt;
-        bool gw_valid = false;
-        float gw_mm = 0.0f;
-        if (!capture_p1_project_raw_contact(tgt, snap->detection.img_w, snap->detection.img_h,
-                                            servo->gimbal_pose, &pt, &gw_valid, &gw_mm) ||
-            !gw_valid || gw_mm < object_min_width_mm(tgt->class_id, first_trip) ||
-            gw_mm > object_max_width_mm(tgt->class_id, first_trip))
+        vision_geo_span_t span;
+        if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
+                                            snap->detection.img_h, tgt, &span) ||
+            !span.gw_valid || span.gw_mm < object_min_width_mm(tgt->class_id, first_trip) ||
+            span.gw_mm > object_max_width_mm(tgt->class_id, first_trip))
         {
             continue;
         }
-        float px = pt.x_mm;
-        float py = pt.y_mm;
+        float px = span.mid.x_mm;
+        float py = span.mid.y_mm;
         if (compensate)
         {
-            (void)motion_history_compensate_point(capture_ms, now_ms, pt.x_mm, pt.y_mm, &px, &py);
+            (void)motion_history_compensate_point(capture_ms, now_ms, span.mid.x_mm, span.mid.y_mm,
+                                                  &px, &py);
         }
         const float dist = hypotf(px - target_x_mm, py - target_y_mm);
         if (dist <= best_self_dist)
@@ -349,9 +293,7 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         }
     }
 
-    const float half_y = first_trip
-                             ? MISSION_CAPTURE_COMPANION_HALF_Y_MM
-                             : MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM;
+    const float half_y = pol.comp_half_y_mm;
 
     for (uint8_t i = 0U; i < count; i++)
     {
@@ -378,9 +320,9 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
                 continue;
             }
         }
-        capture_p1_contact_span_t span;
-        if (!project_raw_contact_span(tgt, snap->detection.img_w, snap->detection.img_h,
-                                      servo->gimbal_pose, &span))
+        vision_geo_span_t span;
+        if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
+                                            snap->detection.img_h, tgt, &span))
         {
             continue;
         }
@@ -470,9 +412,9 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
         {
             continue;
         }
-        capture_p1_contact_span_t span;
-        if (!project_raw_contact_span(tgt, snap->detection.img_w, snap->detection.img_h,
-                                      servo->gimbal_pose, &span))
+        vision_geo_span_t span;
+        if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
+                                            snap->detection.img_h, tgt, &span))
         {
             continue;
         }
@@ -546,9 +488,9 @@ void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_stat
                 continue;
             }
         }
-        capture_p1_contact_span_t span;
-        if (!project_raw_contact_span(tgt, snap->detection.img_w, snap->detection.img_h,
-                                      servo->gimbal_pose, &span))
+        vision_geo_span_t span;
+        if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
+                                            snap->detection.img_h, tgt, &span))
         {
             continue;
         }

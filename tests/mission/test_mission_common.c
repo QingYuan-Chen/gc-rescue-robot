@@ -16,15 +16,64 @@
 static unsigned critical_depth;
 static chassis_status_t sim_chassis;
 static wheel_io_status_t sim_wheel;
+static servo_status_t sim_servo;
+static heading_status_t sim_heading;
 static unsigned chassis_stop_calls;
+static unsigned chassis_brake_calls;
+static unsigned chassis_vw_calls;
+static unsigned chassis_turn_calls;
+static unsigned chassis_straight_calls;
+static float last_turn_deg;
+static unsigned servo_gimbal_set_calls;
+static unsigned servo_gripper_set_calls;
 
 void test_enter(void) { critical_depth++; }
 void test_exit(void) { assert(critical_depth != 0U); critical_depth--; }
 
 void chassis_get_status(chassis_status_t *status) { *status = sim_chassis; }
 void chassis_stop(void) { chassis_stop_calls++; }
+void chassis_brake_stop(void) { chassis_brake_calls++; }
+bool chassis_start_vw(float linear_mm_s, float angular_deg_s, uint32_t duration_ms)
+{
+    (void)linear_mm_s;
+    (void)angular_deg_s;
+    (void)duration_ms;
+    chassis_vw_calls++;
+    sim_chassis.mode = CHASSIS_VW;
+    return true;
+}
+bool chassis_start_turn(float angle_deg)
+{
+    chassis_turn_calls++;
+    last_turn_deg = angle_deg;
+    sim_chassis.mode = CHASSIS_TURN;
+    return true;
+}
+bool chassis_start_straight(float speed_mm_s, uint32_t duration_ms, float distance_mm)
+{
+    (void)speed_mm_s;
+    (void)duration_ms;
+    (void)distance_mm;
+    chassis_straight_calls++;
+    sim_chassis.mode = CHASSIS_STRAIGHT;
+    return true;
+}
+void heading_get_status(heading_status_t *status) { *status = sim_heading; }
 void wheel_io_get_status(wheel_io_status_t *status) { *status = sim_wheel; }
 bool wheel_io_is_stopped(void) { return sim_wheel.stopped; }
+void servo_get_status(servo_status_t *status) { *status = sim_servo; }
+bool servo_set_gimbal(servo_gimbal_pose_t pose)
+{
+    servo_gimbal_set_calls++;
+    sim_servo.gimbal_pose = pose;
+    return true;
+}
+bool servo_set_gripper(servo_gripper_state_t state)
+{
+    servo_gripper_set_calls++;
+    sim_servo.gripper_state = state;
+    return true;
+}
 
 static void test_math_and_settle_helpers(void)
 {
@@ -114,6 +163,46 @@ static void test_wheel_release_three_state(void)
     sim_wheel.motor.phase_right = MOTOR_OFF;
     assert(mission_wait_wheels_released(&wait, 600U, 300U, &scratch_ch, &scratch_wh) ==
            MISSION_WHEEL_READY);
+
+    /* 新增公共原语校验：chassis_check_done、servo_prepare/is_settled、compute_turn_deg、apply_yaw_anchor。 */
+    sim_chassis.mode = CHASSIS_STRAIGHT;
+    assert(mission_chassis_check_done(&sim_chassis) == MISSION_CHASSIS_RUNNING);
+    sim_chassis.mode = CHASSIS_IDLE;
+    sim_chassis.stop_reason = CHASSIS_STOP_DONE;
+    assert(mission_chassis_check_done(&sim_chassis) == MISSION_CHASSIS_DONE);
+    sim_chassis.stop_reason = CHASSIS_STOP_TIMEOUT;
+    assert(mission_chassis_check_done(&sim_chassis) == MISSION_CHASSIS_TIMEOUT);
+    sim_chassis.stop_reason = CHASSIS_STOP_ABORTED;
+    assert(mission_chassis_check_done(&sim_chassis) == MISSION_CHASSIS_ABORTED);
+    sim_chassis.stop_reason = CHASSIS_STOP_FAULT;
+    assert(mission_chassis_check_done(&sim_chassis) == MISSION_CHASSIS_FAULT);
+
+    memset(&sim_servo, 0, sizeof(sim_servo));
+    servo_gimbal_set_calls = 0U;
+    servo_gripper_set_calls = 0U;
+    mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(servo_gimbal_set_calls == 1U && servo_gripper_set_calls == 1U);
+    mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(servo_gimbal_set_calls == 1U && servo_gripper_set_calls == 1U);
+    sim_servo.gimbal_changed_ms = 1000U;
+    sim_servo.gripper_changed_ms = 1200U;
+    assert(!mission_servo_is_settled(&sim_servo, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED,
+                                     MISSION_GRIPPER_CLOSE_MS, 1500U));
+    assert(mission_servo_is_settled(&sim_servo, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED,
+                                    MISSION_GRIPPER_CLOSE_MS, 1550U));
+
+    assert(fabsf(mission_compute_turn_deg(true, MISSION_PI, 45.0f, true, 0.5f * MISSION_PI) -
+                 90.0f) < 0.05f);
+    assert(fabsf(mission_compute_turn_deg(true, MISSION_PI, 45.0f, false, 0.0f) - 45.0f) < 1e-5f);
+
+    float anchor_deg = 0.0f;
+    assert(mission_apply_yaw_anchor(true, 135.0f, 0.0f, true, 100U, &anchor_deg));
+    assert(fabsf(anchor_deg - 135.0f) < 0.05f);
+    assert(motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
+    assert(!mission_apply_yaw_anchor(false, 0.0f, 0.0f, false, 200U, NULL));
+    assert(motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
+    assert(!mission_apply_yaw_anchor(false, 0.0f, 0.0f, true, 300U, NULL));
+    assert(!motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
 }
 
 static void test_frame_dedup_and_opp_base(void)
@@ -195,6 +284,77 @@ static void test_capture_p1_guard_iou_and_ghost(void)
     assert(!capture_p1_is_blue_ghost(&snap, 2U, 1U));
 }
 
+static void test_shared_micro_executors(void)
+{
+    mission_wheel_wait_t wait;
+    mission_frame_tracker_t frame;
+    chassis_status_t ch;
+    wheel_io_status_t wh;
+    heading_status_t hd;
+    vision_snapshot_t snap;
+    memset(&wait, 0, sizeof(wait));
+    memset(&frame, 0, sizeof(frame));
+    memset(&sim_chassis, 0, sizeof(sim_chassis));
+    memset(&sim_wheel, 0, sizeof(sim_wheel));
+    memset(&sim_servo, 0, sizeof(sim_servo));
+    memset(&sim_heading, 0, sizeof(sim_heading));
+
+    sim_chassis.mode = CHASSIS_IDLE;
+    sim_wheel.stopped = true;
+    sim_servo.gimbal_pose = SERVO_GIMBAL_SEARCH;
+    sim_servo.gripper_state = SERVO_GRIPPER_CLOSED;
+    sim_servo.gimbal_changed_ms = 0U;
+    sim_servo.gripper_changed_ms = 0U;
+    sim_heading.valid = true;
+    sim_heading.yaw_rad = 0.0f;
+    chassis_brake_calls = 0U;
+    chassis_vw_calls = 0U;
+    chassis_turn_calls = 0U;
+    chassis_straight_calls = 0U;
+    last_turn_deg = 0.0f;
+
+    /* 1) 旋转扫描：稳态后起转 -> 100 ms 续发 -> 转满 2*pi 主动电制动返 COMPLETE。 */
+    mission_spin_scan_t spin;
+    mission_spin_scan_reset(&spin, 1000U);
+    assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 45.0f, 2000U, 10000U, 1000U,
+                                  &ch, &wh, &hd, &snap) == MISSION_SPIN_WAIT_START);
+    assert(spin.spinning && chassis_vw_calls == 1U);
+    assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 45.0f, 2000U, 10000U, 1100U,
+                                  &ch, &wh, &hd, &snap) == MISSION_SPIN_RUNNING);
+    assert(chassis_vw_calls == 2U);
+    sim_heading.yaw_rad = 2.0f * MISSION_PI + 0.05f;
+    assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 45.0f, 2000U, 10000U, 1200U,
+                                  &ch, &wh, &hd, &snap) == MISSION_SPIN_COMPLETE);
+    assert(chassis_brake_calls == 1U);
+
+    /* 2) 对准转向：死区直通 + 绝对航向换算启转与收尾释轮。 */
+    sim_chassis.mode = CHASSIS_IDLE;
+    sim_heading.yaw_rad = 0.0f;
+    mission_align_turn_t turn;
+    mission_align_turn_init(&turn, true, 0.02f, 30.0f, 5.0f);
+    assert(mission_align_turn_step(&turn, &wait, 2000U, &ch, &wh, &hd) == MISSION_STEP_DONE);
+    assert(chassis_turn_calls == 0U);
+
+    mission_align_turn_init(&turn, true, 0.5f * MISSION_PI, 10.0f, 5.0f);
+    assert(mission_align_turn_step(&turn, &wait, 2010U, &ch, &wh, &hd) == MISSION_STEP_BUSY);
+    assert(chassis_turn_calls == 1U && fabsf(last_turn_deg - 90.0f) < 1e-2f);
+    sim_chassis.mode = CHASSIS_IDLE;
+    sim_chassis.stop_reason = CHASSIS_STOP_DONE;
+    assert(mission_align_turn_step(&turn, &wait, 2200U, &ch, &wh, &hd) == MISSION_STEP_DONE);
+
+    /* 3) 退让倒车：足距返 DONE，欠距 (<70%) 返 SHORT_OR_TIMEOUT。 */
+    mission_retry_back_t rb;
+    mission_retry_back_init(&rb, false, true, 180.0f, 2500U);
+    assert(mission_retry_back_step(&rb, &wait, 3000U, &ch, &wh) == MISSION_STEP_BUSY);
+    assert(chassis_straight_calls == 1U);
+    sim_chassis.mode = CHASSIS_IDLE;
+    sim_chassis.stop_reason = CHASSIS_STOP_DONE;
+    sim_chassis.distance_mm = -80.0f;
+    assert(mission_retry_back_step(&rb, &wait, 3200U, &ch, &wh) == MISSION_STEP_SHORT_OR_TIMEOUT);
+    sim_chassis.distance_mm = -175.0f;
+    assert(mission_retry_back_step(&rb, &wait, 3210U, &ch, &wh) == MISSION_STEP_DONE);
+}
+
 int main(void)
 {
     vision_obs_init();
@@ -205,6 +365,7 @@ int main(void)
     test_wheel_release_three_state();
     test_frame_dedup_and_opp_base();
     test_capture_p1_guard_iou_and_ghost();
+    test_shared_micro_executors();
 
     assert(critical_depth == 0U);
     printf("mission_common_check PASS\n");

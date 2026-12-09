@@ -65,11 +65,11 @@ typedef struct
     const char *state_name;
 } mode_ui_run_info_t;
 
-/* 初始化 OLED 显示状态并尝试首屏绘制；now_ms 使用 HAL_GetTick() 时基。 */
-void mode_ui_init(uint32_t now_ms, bool pc1_pressed);
-
 /* 初始化 PC1/PC2 双键消抖状态（由 robot_task 100 Hz 唯一采样，防止跨任务抢占）。 */
 void mode_ui_keys_init(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed);
+
+/* 初始化 OLED 显示器并执行首屏绘制（由 oled_task 启动时调用；now_ms 为 HAL_GetTick() 时基）。 */
+void mode_ui_display_init(uint32_t now_ms);
 
 /* 在 100 Hz 控制循环中轮询 PC1/PC2 双键消抖、长短按及待发/发车/急停状态转移：
  * - RUNNING 或 motion_active 为真（含 CLI 启动底盘/任务）：PC1/PC2 任一键按下沿立即触发 MODE_UI_EVT_ESTOP；
@@ -77,19 +77,14 @@ void mode_ui_keys_init(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed);
  * - ARMED（静止）：PC1 按下撤防回 CONFIG；PC2 按下沿 25 ms 消抖即触发 MODE_UI_EVT_LAUNCH。 */
 mode_ui_event_t mode_ui_poll_keys_ex(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
                                      bool self_check_ok, bool motion_active);
-mode_ui_event_t mode_ui_poll_keys(uint32_t now_ms, bool pc1_pressed, bool pc2_pressed,
-                                  bool self_check_ok);
 
 /* OLED 纯刷屏刷新（由 oled_task 周期调用，只读共享状态不写执行器）。 */
 void mode_ui_render_step(uint32_t now_ms);
 
-/* 兼容单键主机调用：按 PC1 消抖并刷新一次 OLED。 */
-void mode_ui_step(uint32_t now_ms, bool pc1_pressed);
-
 /* FreeRTOS oled_task 入口：初始化 I2C 与 OLED 并按固定周期刷屏。 */
 void mode_ui_task_run(void);
 
-/* 推送控制层运行遥测供 OLED 渲染（由 robot_task 调用，解耦显示与任务模块依赖）。 */
+/* 推送控制层运行遥测供 OLED 渲染（由 robot_task 调用，解耦显示与任务/视觉模块依赖）。 */
 void mode_ui_update_run_info(const mode_ui_run_info_t *info);
 void mode_ui_set_corner(robot_start_corner_t corner);
 void mode_ui_set_running(bool running);
@@ -103,7 +98,6 @@ robot_ui_state_t mode_ui_get_ui_state(void);
 bool mode_ui_corner_anchor_offset_deg(robot_mode_t mode, robot_start_corner_t corner,
                                       float *out_deg);
 
-const char *mode_ui_mode_text(robot_mode_t mode);
 const char *mode_ui_corner_name(robot_start_corner_t corner);
 const char *mode_ui_state_name(robot_ui_state_t state);
 void mode_ui_get_status(mode_ui_status_t *status);

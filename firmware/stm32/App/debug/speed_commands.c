@@ -1,52 +1,22 @@
 #include "speed_commands.h"
 
-#include "runtime/chassis.h"
-#include "runtime/heading.h"
-#include "runtime/wheel_io.h"
 #include "bsp/debug_uart.h"
 #include "config/chassis_config.h"
 #include "config/wheel_config.h"
+#include "debug/cli_parse.h"
+#include "runtime/chassis.h"
+#include "runtime/heading.h"
+#include "runtime/wheel_io.h"
 #include "cmsis_os2.h"
 
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static uint8_t view;
 static uint32_t period_ms = 20U;
 static uint32_t last_wave_ms;
 static uint32_t dropped_waves;
-
-static bool decimal(const char *s, float *value)
-{
-    bool negative = false;
-    if (*s == '-' || *s == '+') { negative = *s++ == '-'; }
-    bool digit = false;
-    float whole = 0.0f;
-    while (*s >= '0' && *s <= '9')
-    {
-        digit = true;
-        whole = whole * 10.0f + (float)(*s++ - '0');
-        if (whole > 1000000.0f) { return false; }
-    }
-    if (*s == '.')
-    {
-        s++;
-        float place = 0.1f;
-        unsigned count = 0U;
-        while (*s >= '0' && *s <= '9')
-        {
-            if (++count > 6U) { return false; }
-            digit = true;
-            whole += (float)(*s++ - '0') * place;
-            place *= 0.1f;
-        }
-    }
-    if (!digit || *s != '\0') { return false; }
-    *value = negative ? -whole : whole;
-    return true;
-}
 
 static uint8_t wheels(const char *text)
 {
@@ -56,51 +26,13 @@ static uint8_t wheels(const char *text)
     return 0U;
 }
 
-static void format_u64(char *out, size_t capacity, uint64_t value)
-{
-    char digits[24];
-    size_t n = 0U;
-    do
-    {
-        digits[n++] = (char)('0' + (value % 10ULL));
-        value /= 10ULL;
-    } while (value != 0ULL && n < sizeof(digits));
-    size_t pos = 0U;
-    while (n > 0U && pos + 1U < capacity)
-    {
-        out[pos++] = digits[--n];
-    }
-    if (capacity > 0U)
-    {
-        out[pos] = '\0';
-    }
-}
-
-static void format_i64(char *out, size_t capacity, int64_t value)
-{
-    if (value < 0)
-    {
-        if (capacity > 1U)
-        {
-            out[0] = '-';
-            format_u64(out + 1, capacity - 1U, (uint64_t)(-(value + 1)) + 1ULL);
-        }
-        else if (capacity == 1U)
-        {
-            out[0] = '\0';
-        }
-        return;
-    }
-    format_u64(out, capacity, (uint64_t)value);
-}
-
 static void fixed(char *text, size_t capacity, float value)
 {
     /* 保留滑块发送的六位小数，不依赖嵌入式 printf 的浮点或 64 位整数格式。 */
     const bool negative = value < 0.0f;
     const uint64_t micro = (uint64_t)(fabs((double)value) * 1000000.0 + 0.5);
     char whole_str[15];
-    format_u64(whole_str, sizeof(whole_str), micro / 1000000ULL);
+    cli_format_u64(whole_str, sizeof(whole_str), micro / 1000000ULL);
     snprintf(text, capacity, "%s%s.%06lu", negative ? "-" : "",
              whole_str, (unsigned long)(micro % 1000000ULL));
 }
@@ -116,8 +48,8 @@ static void status_text(char *response, size_t capacity)
     fixed(kp, sizeof(kp), WHEEL_SPEED_KP);
     fixed(ki, sizeof(ki), WHEEL_SPEED_KI);
     fixed(ramp, sizeof(ramp), WHEEL_SPEED_RAMP_RPM_S);
-    format_i64(total_str[0], sizeof(total_str[0]), s.encoder.total_left);
-    format_i64(total_str[1], sizeof(total_str[1]), s.encoder.total_right);
+    cli_format_i64(total_str[0], sizeof(total_str[0]), s.encoder.total_left);
+    cli_format_i64(total_str[1], sizeof(total_str[1]), s.encoder.total_right);
     for (unsigned i = 0; i < 2U; i++)
     {
         fixed(target[i], sizeof(target[i]), s.target_rpm[i]);
@@ -204,7 +136,7 @@ bool speed_commands_execute(char *line, char *response, size_t capacity)
         else if (count == 3U && strcmp(tokens[1], "period") == 0 &&
                  (!strcmp(tokens[2], "20") || !strcmp(tokens[2], "50") || !strcmp(tokens[2], "100")))
         {
-            period_ms = (uint32_t)atoi(tokens[2]);
+            (void)cli_parse_u32(tokens[2], 10, 100U, &period_ms);
             last_wave_ms = osKernelGetTickCount();
         }
         else { snprintf(response, capacity, "ERR vofa on left/right/both/chassis/turn | off | period 20/50/100\r\n"); return true; }
@@ -227,9 +159,9 @@ bool speed_commands_execute(char *line, char *response, size_t capacity)
         float left = current.target_rpm[0];
         float right = current.target_rpm[1];
         bool valid;
-        if (which == 1U) { valid = decimal(tokens[3], &left); }
-        else if (which == 2U) { valid = decimal(tokens[3], &right); }
-        else { valid = decimal(tokens[2], &left) && decimal(tokens[3], &right); }
+        if (which == 1U) { valid = cli_parse_float(tokens[3], &left); }
+        else if (which == 2U) { valid = cli_parse_float(tokens[3], &right); }
+        else { valid = cli_parse_float(tokens[2], &left) && cli_parse_float(tokens[3], &right); }
         if (valid && wheel_io_speed_target(left, right))
         {
             snprintf(response, capacity, "OK speed target left_mrpm=%ld right_mrpm=%ld\r\n",

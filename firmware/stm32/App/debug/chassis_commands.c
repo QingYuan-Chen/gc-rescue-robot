@@ -3,30 +3,9 @@
 #include "debug/cli_parse.h"
 #include "runtime/chassis.h"
 
-#include <errno.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-
-static bool parse_number(const char *text, float *value)
-{
-    return cli_parse_float(text, value);
-}
-
-static bool parse_duration(const char *text, uint32_t *value)
-{
-    if (text[0] < '0' || text[0] > '9') { return false; }
-    char *end = NULL;
-    errno = 0;
-    const unsigned long number = strtoul(text, &end, 10);
-    if (errno != 0 || *end != '\0' || number > UINT32_MAX)
-    {
-        return false;
-    }
-    *value = (uint32_t)number;
-    return true;
-}
 
 static void report(char *response, size_t capacity)
 {
@@ -56,12 +35,12 @@ static bool set_heading_parameter(const char *name, const char *text,
     if (strcmp(name, "settle") == 0)
     {
         float count;
-        if (!parse_number(text, &count) || truncf(count) != count || count < 10.0f ||
+        if (!cli_parse_float(text, &count) || truncf(count) != count || count < 10.0f ||
             count > 1000.0f) { return false; }
         config->settle_ms = (uint32_t)count;
         return true;
     }
-    if (!parse_number(text, &value)) { return false; }
+    if (!cli_parse_float(text, &value)) { return false; }
     if (strcmp(name, "kp") == 0) { config->kp = value; }
     else if (strcmp(name, "kd") == 0) { config->kd = value; }
     else if (strcmp(name, "filter") == 0) { config->filter_ms = value; }
@@ -183,8 +162,8 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
     {
         float v_mm_s, omega_deg_s;
         uint32_t duration_ms;
-        if (!parse_number(first, &v_mm_s) || !parse_number(second, &omega_deg_s) ||
-            !parse_duration(third, &duration_ms) ||
+        if (!cli_parse_float(first, &v_mm_s) || !cli_parse_float(second, &omega_deg_s) ||
+            !cli_parse_u32(third, 10, UINT32_MAX, &duration_ms) ||
             !chassis_start_vw(v_mm_s, omega_deg_s, duration_ms))
         {
             snprintf(response, capacity, "ERR chassis vw arguments or state\r\n");
@@ -202,7 +181,7 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
     if (strcmp(action, "turn") == 0 && first != NULL && second == NULL && third == NULL)
     {
         float degrees;
-        if (!parse_number(first, &degrees) || !chassis_start_turn(degrees))
+        if (!cli_parse_float(first, &degrees) || !chassis_start_turn(degrees))
         {
             snprintf(response, capacity, "ERR chassis turn arguments or state\r\n");
             return true;
@@ -221,8 +200,8 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
     {
         float v_mm_s, trigger_mm;
         uint32_t duration_ms;
-        if (!parse_number(first, &v_mm_s) || !parse_duration(second, &duration_ms) ||
-            !parse_number(third, &trigger_mm) ||
+        if (!cli_parse_float(first, &v_mm_s) || !cli_parse_u32(second, 10, UINT32_MAX, &duration_ms) ||
+            !cli_parse_float(third, &trigger_mm) ||
             !chassis_start_push(v_mm_s, duration_ms, trigger_mm))
         {
             snprintf(response, capacity, "ERR chassis push arguments or state\r\n");
@@ -235,8 +214,8 @@ bool chassis_commands_execute(char *line, char *response, size_t capacity)
     {
         float v_mm_s, distance_mm = 0.0f;
         uint32_t duration_ms;
-        if (!parse_number(first, &v_mm_s) || !parse_duration(second, &duration_ms) ||
-            (third != NULL && !parse_number(third, &distance_mm)) ||
+        if (!cli_parse_float(first, &v_mm_s) || !cli_parse_u32(second, 10, UINT32_MAX, &duration_ms) ||
+            (third != NULL && !cli_parse_float(third, &distance_mm)) ||
             !chassis_start_straight(v_mm_s, duration_ms, distance_mm))
         {
             snprintf(response, capacity, "ERR chassis straight arguments or state\r\n");

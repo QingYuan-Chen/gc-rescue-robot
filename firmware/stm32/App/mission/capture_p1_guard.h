@@ -18,17 +18,31 @@ typedef struct
     uint8_t blue;
 } capture_p1_ring_counts_t;
 
+/* P1 首趟 / 解锁态双轨检查门限表（集中收口原散落于多处的 first_trip 条件分支）。 */
+typedef struct
+{
+    uint8_t req_pre_frames;
+    uint8_t guard_hits;
+    float pre_blue_max_x_mm;
+    float sweep_blue_base_x_mm;
+    float drive_blue_extra_x_mm;
+    float drive_comp_extra_x_mm;
+    float blue_half_y_mm;
+    float blue_x_margin_mm;
+    float comp_half_y_mm;
+    float comp_sweep_base_x_mm;
+} capture_p1_policy_t;
+
+/* 生成当前模式（首趟单绿 vs 解锁常规）与环参数对应的 P1 门限表。 */
+void capture_p1_build_policy(bool first_trip, const capture_p1_ring_config_t *ring_cfg,
+                             capture_p1_policy_t *out);
+
 /* 计算两个检测框的像素交并比（IoU）。 */
 float capture_p1_bbox_iou(const vision_target_t *a, const vision_target_t *b);
 
 /* 抑制 YOLO 按类 NMS 在同一绿/橙/黑物块阴影上叠加的低分蓝块鬼影框。 */
 bool capture_p1_is_blue_ghost(const vision_snapshot_t *snap, uint8_t count,
                               uint8_t blue_idx);
-
-/* 将 P1 目标框底边中点直接投影至地面（跳过合并框剔除并钳位贴底边，防漏检危险块/多块）。 */
-bool capture_p1_project_raw_contact(const vision_target_t *tgt, uint16_t img_w, uint16_t img_h,
-                                    servo_gimbal_pose_t pose, vision_geo_point_t *out_pt,
-                                    bool *out_gw_valid, float *out_gw_mm);
 
 /* 检查 P1 捕获扫掠区内是否存在蓝块：首趟保留宽安全裕量，解锁态收窄至张开爪尖与 50 mm 半宽。 */
 bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,

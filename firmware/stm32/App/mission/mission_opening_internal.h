@@ -29,26 +29,17 @@ typedef struct
     uint32_t bump_clear_ms;
     mission_frame_tracker_t frame;
     mission_wheel_wait_t wheel_wait;
-    uint32_t last_vw_ms;
+    mission_spin_scan_t spin_scan;
+    mission_align_turn_t align_turn;
+    mission_retry_back_t retry_back;
     bool starting;
     bool abort_requested;
 
     uint8_t confirm_hits;
     uint8_t confirm_misses;
     bool confirm_after_align;
-    bool scan_spinning;
-    uint32_t scan_spin_start_ms;
-    float scan_start_yaw_rad;
     uint8_t scan_align_cycles;
     uint8_t scan_hits;
-    float align_bearing_deg;
-    bool align_has_abs_yaw;
-    float align_target_yaw_rad;
-    bool align_turn_started;
-
-    bool retry_back_started;
-    bool retry_back_to_deliver;
-    bool retry_need_close_after_back;
 } mission_opening_ctx_t;
 
 /* 仅由 robot_task 单线程读写，静态复用以避免栈帧膨胀。 */
@@ -66,6 +57,7 @@ extern mission_opening_ctx_t opening_ctx;
 extern mission_opening_work_t opening_work;
 
 /* 核心编排原语（定义于 mission_opening.c） */
+void opening_set_state(mission_opening_state_t state, uint32_t now_ms);
 void opening_publish_finish(mission_opening_result_t res, uint32_t now_ms);
 bool opening_require_wheels_released(uint32_t now_ms);
 void opening_start_approach_first(uint32_t now_ms);

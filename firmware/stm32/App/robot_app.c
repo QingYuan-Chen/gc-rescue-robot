@@ -9,6 +9,7 @@
 #include "config/wheel_config.h"
 #include "debug/capture_commands.h"
 #include "debug/deliver_commands.h"
+#include "debug/mission_commands.h"
 #include "main.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
@@ -92,13 +93,6 @@ static void toggle_debug_gimbal(void)
         pc2_gimbal_switches++;
         taskEXIT_CRITICAL();
     }
-}
-
-static bool any_mission_active(void)
-{
-    return mission_match_is_active() || mission_opening_is_active() || approach_p0_is_active() ||
-           capture_p1_is_active() || mission_deliver_is_active() ||
-           capture_commands_auto_active() || deliver_commands_auto_active();
 }
 
 static const char *active_mission_state_name(void)
@@ -197,7 +191,7 @@ void robot_app_run(void)
             wheel_snap.speed_running || wheel_snap.motor.phase_left != MOTOR_OFF ||
             wheel_snap.motor.phase_right != MOTOR_OFF;
         const bool motion_active =
-            any_mission_active() || chassis_snap.mode != CHASSIS_IDLE || wheel_active;
+            mission_commands_any_active() || chassis_snap.mode != CHASSIS_IDLE || wheel_active;
         const mode_ui_event_t ui_evt =
             mode_ui_poll_keys_ex(hal_ms, mode_key_pressed(), gimbal_key_pressed(),
                                  self_check_ok, motion_active);
@@ -206,7 +200,7 @@ void robot_app_run(void)
         {
             const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
             const robot_start_corner_t corner = mode_ui_get_corner();
-            if (any_mission_active() ||
+            if (mission_commands_any_active() ||
                 !mission_match_start(team_is_red, corner, false, false, 0U, hal_ms))
             {
                 mode_ui_set_running(false);
@@ -214,14 +208,7 @@ void robot_app_run(void)
         }
         else if (ui_evt == MODE_UI_EVT_ESTOP)
         {
-            capture_commands_abort();
-            deliver_commands_abort();
-            mission_match_abort();
-            mission_opening_abort();
-            approach_p0_abort();
-            capture_p1_abort();
-            mission_deliver_abort();
-            chassis_brake_stop();
+            mission_commands_abort_all();
         }
         else if (ui_evt == MODE_UI_EVT_GIMBAL_TOGGLE && !motion_active)
         {
@@ -237,7 +224,7 @@ void robot_app_run(void)
         deliver_commands_step(hal_ms);
         chassis_step(tick);
 
-        const bool busy = any_mission_active();
+        const bool busy = mission_commands_any_active();
         const robot_ui_state_t ui_state = mode_ui_get_ui_state();
         if (busy && ui_state != ROBOT_UI_RUNNING)
         {

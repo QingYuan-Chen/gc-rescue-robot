@@ -114,7 +114,8 @@ static inline bool cli_guard_allows_when_busy(const char *line)
     {
         if (n == 2U)
         {
-            return strcmp(t1, "get") == 0 || strcmp(t1, "stat") == 0 || strcmp(t1, "base") == 0;
+            return strcmp(t1, "get") == 0 || strcmp(t1, "stat") == 0 ||
+                   strcmp(t1, "base") == 0 || strcmp(t1, "stream") == 0;
         }
         if (n == 3U && strcmp(t1, "base") == 0)
         {

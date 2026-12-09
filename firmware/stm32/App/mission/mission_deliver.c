@@ -111,6 +111,40 @@ uint8_t deliver_profile_verify_mask(mission_deliver_profile_t profile, bool firs
     return (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY);
 }
 
+static bool deliver_state_is_moving(mission_deliver_state_t state, bool include_wait_states)
+{
+    switch (state)
+    {
+    case DELIVER_SEARCH_ANCHOR_TURN:
+    case DELIVER_SEARCH_SCAN:
+    case DELIVER_SEARCH_ALIGN:
+    case DELIVER_RETURN_APPROACH:
+    case DELIVER_SQUARE_TURN:
+    case DELIVER_ALIGN_DIVIDER:
+    case DELIVER_SHIFT_TURN:
+    case DELIVER_SHIFT_DRIVE:
+    case DELIVER_SHIFT_RESTORE:
+    case DELIVER_PUSHING:
+    case DELIVER_REVERSE_BACK:
+    case DELIVER_TURN_AWAY:
+        return true;
+    case DELIVER_PUSH_WAIT_STOP:
+    case DELIVER_WAIT_ABORT_STOP:
+        return include_wait_states;
+    default:
+        return false;
+    }
+}
+
+void deliver_enter_state(mission_deliver_state_t state, uint32_t now_ms)
+{
+    taskENTER_CRITICAL();
+    deliver_ctx.status.state = state;
+    deliver_ctx.status.state_enter_ms = now_ms;
+    deliver_ctx.wheel_wait.waiting = false;
+    taskEXIT_CRITICAL();
+}
+
 void deliver_publish_finish(mission_deliver_result_t result, uint32_t now_ms)
 {
     taskENTER_CRITICAL();
@@ -128,7 +162,7 @@ bool deliver_require_wheels_released(uint32_t now_ms)
 {
     const mission_wheel_release_t rel =
         mission_wait_wheels_released(&deliver_ctx.wheel_wait, now_ms,
-                                     MISSION_DELIVER_WAIT_STOP_TIMEOUT_MS,
+                                     MISSION_WAIT_STOP_TIMEOUT_MS,
                                      &deliver_work.chassis, &deliver_work.wheel);
     if (rel == MISSION_WHEEL_READY)
     {
@@ -139,6 +173,27 @@ bool deliver_require_wheels_released(uint32_t now_ms)
         deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
     }
     return false;
+}
+
+bool deliver_poll_motion_done(bool allow_timeout, uint32_t now_ms)
+{
+    chassis_get_status(&deliver_work.chassis);
+    const mission_chassis_outcome_t outcome = mission_chassis_check_done(&deliver_work.chassis);
+    if (outcome == MISSION_CHASSIS_RUNNING)
+    {
+        return false;
+    }
+    if (outcome == MISSION_CHASSIS_ABORTED)
+    {
+        deliver_publish_finish(DELIVER_RES_ABORTED, now_ms);
+        return false;
+    }
+    if (outcome != MISSION_CHASSIS_DONE && !(allow_timeout && outcome == MISSION_CHASSIS_TIMEOUT))
+    {
+        deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+        return false;
+    }
+    return deliver_require_wheels_released(now_ms);
 }
 
 void deliver_trigger_abort_brake(mission_deliver_result_t result, uint32_t now_ms)
@@ -153,10 +208,208 @@ void deliver_trigger_abort_brake(mission_deliver_result_t result, uint32_t now_m
     taskEXIT_CRITICAL();
 }
 
-bool deliver_vision_link_lost_or_fault(uint32_t now_ms)
+bool deliver_wait_gripper_settled(servo_gripper_state_t req_state, uint32_t wait_ms,
+                                  uint32_t timeout_ms, bool fail_on_timeout, uint32_t now_ms)
 {
-    vision_obs_get_snapshot(now_ms, &deliver_work.snap);
-    return vision_obs_is_stale_or_fault(&deliver_work.snap, VISION_FRAME_TIMEOUT_MS);
+    servo_status_t servo;
+    servo_get_status(&servo);
+    if (servo.gripper_state == req_state &&
+        mission_is_settled_at(servo.gripper_changed_ms, wait_ms, now_ms, now_ms))
+    {
+        return true;
+    }
+    if ((uint32_t)(now_ms - deliver_ctx.status.state_enter_ms) >= timeout_ms)
+    {
+        if (fail_on_timeout)
+        {
+            deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool deliver_get_anchor_yaw_err_deg(float *out_anchor_yaw, float *out_delta_deg)
+{
+    float anchor_yaw = 0.0f;
+    heading_get_status(&deliver_work.heading);
+    if (!deliver_work.heading.valid ||
+        !motion_history_get_base_yaw_anchor(&anchor_yaw, NULL, NULL))
+    {
+        return false;
+    }
+    if (out_anchor_yaw != NULL)
+    {
+        *out_anchor_yaw = anchor_yaw;
+    }
+    if (out_delta_deg != NULL)
+    {
+        *out_delta_deg =
+            mission_wrap_deg_180((anchor_yaw - deliver_work.heading.yaw_rad) * MISSION_RAD_TO_DEG);
+    }
+    return true;
+}
+
+void deliver_turn_prepare(mission_deliver_state_t state, bool has_abs_yaw, bool require_heading,
+                          float target_yaw_rad, float fallback_deg, float deadband_deg,
+                          bool already_started, uint32_t now_ms)
+{
+    deliver_ctx.turn_plan = (deliver_turn_plan_t){
+        .started = already_started,
+        .has_abs_yaw = has_abs_yaw,
+        .require_heading = require_heading,
+        .target_yaw_rad = target_yaw_rad,
+        .fallback_deg = fallback_deg,
+        .deadband_deg = deadband_deg
+    };
+    deliver_enter_state(state, now_ms);
+}
+
+bool deliver_step_turn_plan(uint32_t now_ms)
+{
+    deliver_turn_plan_t *plan = &deliver_ctx.turn_plan;
+    if (!plan->started)
+    {
+        if (!deliver_require_wheels_released(now_ms))
+        {
+            return false;
+        }
+        float turn_deg = plan->fallback_deg;
+        if (plan->has_abs_yaw)
+        {
+            heading_get_status(&deliver_work.heading);
+            if (!deliver_work.heading.valid)
+            {
+                if (plan->require_heading)
+                {
+                    deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+                    return false;
+                }
+            }
+            else
+            {
+                turn_deg = mission_compute_turn_deg(true, plan->target_yaw_rad, plan->fallback_deg,
+                                                    true, deliver_work.heading.yaw_rad);
+            }
+        }
+        if (fabsf(turn_deg) <= plan->deadband_deg)
+        {
+            return true;
+        }
+        if (!chassis_start_turn(turn_deg))
+        {
+            deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+            return false;
+        }
+        plan->started = true;
+        return false;
+    }
+    return deliver_poll_motion_done(false, now_ms);
+}
+
+/* 复用单次快照完成新帧校验、蓝块走廊、可选反俯仰门控与对方基地拦截（消除同拍双拷贝与 3 处哨兵复制）。 */
+bool deliver_poll_frame_and_guard(uint32_t now_ms, float blue_max_x_mm, float blue_half_y_mm,
+                                  bool allow_empty, bool check_steady, bool eval_base,
+                                  uint32_t *out_capture_ms)
+{
+    servo_status_t servo;
+    servo_get_status(&servo);
+    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH || !deliver_work.snap.fresh)
+    {
+        return false;
+    }
+    if (deliver_work.snap.link_state != VISION_LINK_OK_TARGETS &&
+        !(allow_empty && deliver_work.snap.link_state == VISION_LINK_OK_EMPTY))
+    {
+        return false;
+    }
+    const uint32_t capture_ms = motion_history_estimate_capture_ms(now_ms, &deliver_work.snap);
+    if (!mission_is_settled_at(servo.gimbal_changed_ms, VISION_GIMBAL_SETTLE_MS, capture_ms,
+                               now_ms) ||
+        !mission_is_settled_at(servo.gripper_changed_ms, MISSION_GRIPPER_CLOSE_MS, capture_ms,
+                               now_ms))
+    {
+        return false;
+    }
+    if (!mission_frame_accept_new(&deliver_ctx.frame, &deliver_work.snap))
+    {
+        return false;
+    }
+    if (blue_max_x_mm > 0.0f && blue_half_y_mm > 0.0f &&
+        vision_geo_has_corridor_hazard(&deliver_work.snap, &servo, now_ms, VISION_MASK_BLUE_ONLY,
+                                       VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, blue_max_x_mm,
+                                       blue_half_y_mm, NULL))
+    {
+        deliver_trigger_abort_brake(DELIVER_RES_BLUE_HAZARD, now_ms);
+        return false;
+    }
+    if (check_steady && !motion_history_was_steady_at(capture_ms))
+    {
+        return false;
+    }
+    if (eval_base)
+    {
+        vision_geo_eval_base_nav(&deliver_work.snap, &servo, now_ms, deliver_ctx.status.team_is_red,
+                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &deliver_work.nav);
+        if (mission_has_opp_base_hazard(&deliver_work.nav))
+        {
+            deliver_trigger_abort_brake(DELIVER_RES_OPP_BASE, now_ms);
+            return false;
+        }
+    }
+    if (out_capture_ms != NULL)
+    {
+        *out_capture_ms = capture_ms;
+    }
+    return true;
+}
+
+void deliver_repush_bound_init(float upper_mm)
+{
+    deliver_ctx.repush_bound_active = true;
+    deliver_ctx.repush_x_upper_mm = upper_mm;
+}
+
+void deliver_repush_bound_advance(float moved_mm)
+{
+    if (deliver_ctx.repush_bound_active && isfinite(moved_mm) && moved_mm > 0.0f)
+    {
+        deliver_ctx.repush_x_upper_mm =
+            mission_clampf(deliver_ctx.repush_x_upper_mm - moved_mm, 180.0f, 900.0f);
+    }
+}
+
+void deliver_repush_bound_retreat(float backed_mm)
+{
+    if (deliver_ctx.repush_bound_active && isfinite(backed_mm) && backed_mm > 0.0f)
+    {
+        deliver_ctx.repush_x_upper_mm =
+            mission_clampf(deliver_ctx.repush_x_upper_mm + backed_mm, 180.0f, 1100.0f);
+    }
+}
+
+float deliver_repush_bound_clamp(float x_div_mm, float s_moved_mm, float *inout_x_ref_mm)
+{
+    if (!deliver_ctx.repush_bound_active)
+    {
+        return x_div_mm;
+    }
+    const float x_upper_now = deliver_ctx.repush_x_upper_mm - s_moved_mm;
+    if (x_div_mm > x_upper_now)
+    {
+        if (inout_x_ref_mm != NULL)
+        {
+            *inout_x_ref_mm = deliver_ctx.repush_x_upper_mm;
+        }
+        return x_upper_now;
+    }
+    return x_div_mm;
+}
+
+void deliver_repush_bound_clear(void)
+{
+    deliver_ctx.repush_bound_active = false;
 }
 
 void mission_deliver_init(void)
@@ -213,16 +466,7 @@ bool mission_deliver_start(mission_deliver_profile_t profile, bool team_is_red, 
     taskEXIT_CRITICAL();
 
     /* 切 P0 搜寻位并保持闭爪，等待稳态后进入 H1 搜索或 H2 对齐。 */
-    servo_status_t servo;
-    servo_get_status(&servo);
-    if (servo.gimbal_pose != SERVO_GIMBAL_SEARCH)
-    {
-        (void)servo_set_gimbal(SERVO_GIMBAL_SEARCH);
-    }
-    if (servo.gripper_state != SERVO_GRIPPER_CLOSED)
-    {
-        (void)servo_set_gripper(SERVO_GRIPPER_CLOSED);
-    }
+    mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     return true;
 }
 
@@ -234,18 +478,7 @@ void mission_deliver_abort(void)
     {
         deliver_ctx.pending_result = DELIVER_RES_ABORTED;
         deliver_ctx.abort_requested = true;
-        need_brake = (deliver_ctx.status.state == DELIVER_SEARCH_ANCHOR_TURN ||
-                      deliver_ctx.status.state == DELIVER_SEARCH_SCAN ||
-                      deliver_ctx.status.state == DELIVER_SEARCH_ALIGN ||
-                      deliver_ctx.status.state == DELIVER_RETURN_APPROACH ||
-                      deliver_ctx.status.state == DELIVER_SQUARE_TURN ||
-                      deliver_ctx.status.state == DELIVER_ALIGN_DIVIDER ||
-                      deliver_ctx.status.state == DELIVER_SHIFT_TURN ||
-                      deliver_ctx.status.state == DELIVER_SHIFT_DRIVE ||
-                      deliver_ctx.status.state == DELIVER_SHIFT_RESTORE ||
-                      deliver_ctx.status.state == DELIVER_PUSHING ||
-                      deliver_ctx.status.state == DELIVER_REVERSE_BACK ||
-                      deliver_ctx.status.state == DELIVER_TURN_AWAY);
+        need_brake = deliver_state_is_moving(deliver_ctx.status.state, false);
     }
     taskEXIT_CRITICAL();
 
@@ -273,31 +506,9 @@ void mission_deliver_step(uint32_t now_ms)
 
     if (abort_req)
     {
-        const bool moving = (state == DELIVER_SEARCH_ANCHOR_TURN ||
-                             state == DELIVER_SEARCH_SCAN ||
-                             state == DELIVER_SEARCH_ALIGN ||
-                             state == DELIVER_RETURN_APPROACH ||
-                             state == DELIVER_SQUARE_TURN ||
-                             state == DELIVER_ALIGN_DIVIDER ||
-                             state == DELIVER_SHIFT_TURN ||
-                             state == DELIVER_SHIFT_DRIVE ||
-                             state == DELIVER_SHIFT_RESTORE ||
-                             state == DELIVER_PUSHING ||
-                             state == DELIVER_PUSH_WAIT_STOP ||
-                             state == DELIVER_REVERSE_BACK ||
-                             state == DELIVER_WAIT_REV_STOP ||
-                             state == DELIVER_TURN_AWAY ||
-                             state == DELIVER_WAIT_ABORT_STOP);
-        if (moving)
+        if (deliver_state_is_moving(state, true))
         {
-            chassis_brake_stop();
-            taskENTER_CRITICAL();
-            deliver_ctx.status.state = DELIVER_WAIT_ABORT_STOP;
-            deliver_ctx.status.state_enter_ms = now_ms;
-            deliver_ctx.pending_result = DELIVER_RES_ABORTED;
-            deliver_ctx.abort_requested = false;
-            deliver_ctx.wheel_wait.waiting = false;
-            taskEXIT_CRITICAL();
+            deliver_trigger_abort_brake(DELIVER_RES_ABORTED, now_ms);
         }
         else
         {
@@ -349,9 +560,6 @@ void mission_deliver_step(uint32_t now_ms)
         break;
     case DELIVER_REVERSE_BACK:
         deliver_step_reverse_back(now_ms);
-        break;
-    case DELIVER_WAIT_REV_STOP:
-        deliver_step_wait_rev_stop(now_ms);
         break;
     case DELIVER_VERIFY_DROP:
         deliver_step_verify_drop(now_ms);
@@ -461,8 +669,6 @@ const char *mission_deliver_state_name(mission_deliver_state_t state)
         return "REL_OPEN";
     case DELIVER_REVERSE_BACK:
         return "REV_BACK";
-    case DELIVER_WAIT_REV_STOP:
-        return "REV_STOP";
     case DELIVER_VERIFY_DROP:
         return "VERIFY_DROP";
     case DELIVER_REPUSH_CLOSE:

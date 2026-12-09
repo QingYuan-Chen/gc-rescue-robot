@@ -2,50 +2,20 @@
 
 #include "config/mission_config.h"
 #include "debug/capture_commands.h"
-#include "debug/cli_parse.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
+#include "mission/mission_common.h"
 #include "mission/mission_deliver.h"
 #include "perception/vision_geo.h"
+#include "debug/cli_parse.h"
 #include "runtime/heading.h"
 #include "runtime/mode_ui.h"
 #include "runtime/motion_history.h"
 
-#include "FreeRTOS.h"
-#include "task.h"
-
-#include <errno.h>
-#include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define DELIVER_CMD_RAD_TO_DEG 57.2957795f
-
-typedef enum
-{
-    DELIVER_AUTO_IDLE = 0U,
-    DELIVER_AUTO_STARTING,
-    DELIVER_AUTO_APPROACHING,
-    DELIVER_AUTO_CAPTURING,
-    DELIVER_AUTO_DELIVERING
-} deliver_auto_state_t;
-
-static deliver_auto_state_t auto_state;
-static uint8_t auto_mask;
-static bool auto_first_trip;
-static bool auto_team_is_red;
-static bool auto_turn_away;
-
-static long round_l(float value)
-{
-    return (value >= 0.0f) ? (long)(value + 0.5f) : (long)(value - 0.5f);
-}
-
-static bool parse_float(const char *text, float *out)
-{
-    return cli_parse_float(text, out);
-}
 
 static bool parse_profile(const char *name, mission_deliver_profile_t *out)
 {
@@ -71,54 +41,6 @@ static bool parse_profile(const char *name, mission_deliver_profile_t *out)
     return false;
 }
 
-static bool parse_target_mask(const char *name, uint8_t *out_mask)
-{
-    if (name == NULL || out_mask == NULL)
-    {
-        return false;
-    }
-    if (strcmp(name, "safe") == 0)
-    {
-        *out_mask = VISION_MASK_SAFE_OBJECTS;
-        return true;
-    }
-    if (strcmp(name, "green") == 0)
-    {
-        *out_mask = VISION_MASK_GREEN_ONLY;
-        return true;
-    }
-    if (strcmp(name, "orange") == 0)
-    {
-        *out_mask = VISION_MASK_ORANGE_ONLY;
-        return true;
-    }
-    if (strcmp(name, "black") == 0)
-    {
-        *out_mask = VISION_MASK_PYRAMID_ONLY;
-        return true;
-    }
-    return false;
-}
-
-static bool parse_trip_flag(const char *text, bool *out_first)
-{
-    if (text == NULL || out_first == NULL)
-    {
-        return false;
-    }
-    if (strcmp(text, "first") == 0)
-    {
-        *out_first = true;
-        return true;
-    }
-    if (strcmp(text, "unlock") == 0)
-    {
-        *out_first = false;
-        return true;
-    }
-    return false;
-}
-
 static bool parse_turn_flag(const char *text, bool *out_turn)
 {
     if (text == NULL || out_turn == NULL)
@@ -138,56 +60,38 @@ static bool parse_turn_flag(const char *text, bool *out_turn)
     return false;
 }
 
-static const char *auto_state_name(deliver_auto_state_t st)
-{
-    switch (st)
-    {
-    case DELIVER_AUTO_STARTING:
-    case DELIVER_AUTO_APPROACHING:
-        return "APPROACH";
-    case DELIVER_AUTO_CAPTURING:
-        return "CAPTURE";
-    case DELIVER_AUTO_DELIVERING:
-        return "DELIVER";
-    default:
-        return "IDLE";
-    }
-}
-
 static void report_deliver(char *response, size_t capacity)
 {
     mission_deliver_status_t st;
     mission_deliver_get_status(&st);
     float anchor_rad = 0.0f;
     const bool anchor_ok = motion_history_get_base_yaw_anchor(&anchor_rad, NULL, NULL);
-    taskENTER_CRITICAL();
-    const deliver_auto_state_t a_st = auto_state;
-    taskEXIT_CRITICAL();
 
     snprintf(response, capacity,
-             "OK deliver state=%s res=%s auto=%s prof=%s first=%u unl=%u repush=%u skew=%u "
+             "OK deliver state=%s res=%s auto=%s prof=%s first=%u unl=%u repush=%u shift=%u skew=%u "
              "div=%ld,%ld ey=%ld r=%ld trig=%ld act=%ld slide=%ld tot=%ld "
              "in=%u resid=%u anc=%u:%ld ms=%lu\r\n",
              mission_deliver_state_name(st.state),
              mission_deliver_result_name(st.result),
-             auto_state_name(a_st),
+             capture_commands_chain_state_name(true),
              mission_deliver_profile_name(st.profile),
              st.first_trip ? 1U : 0U,
              st.first_trip_unlocked ? 1U : 0U,
              (unsigned)st.repush_count,
+             (unsigned)st.shift_retries,
              (unsigned)st.skew_retries,
-             round_l(st.divider_x_mm),
-             round_l(st.divider_y_mm),
-             round_l(st.lateral_err_mm),
-             round_l(st.divider_rel_pos * 100.0f),
-             round_l(st.planned_trigger_mm),
-             round_l(st.push_metrics.trigger_actual_mm),
-             round_l(st.push_metrics.slide_mm),
-             round_l(st.push_metrics.total_mm),
+             cli_round_l(st.divider_x_mm),
+             cli_round_l(st.divider_y_mm),
+             cli_round_l(st.lateral_err_mm),
+             cli_round_l(st.divider_rel_pos * 100.0f),
+             cli_round_l(st.planned_trigger_mm),
+             cli_round_l(st.push_metrics.trigger_actual_mm),
+             cli_round_l(st.push_metrics.slide_mm),
+             cli_round_l(st.push_metrics.total_mm),
              (unsigned)st.verify_in_slot_hits,
              (unsigned)st.verify_residual_hits,
              anchor_ok ? 1U : 0U,
-             round_l(anchor_rad * DELIVER_CMD_RAD_TO_DEG),
+             cli_round_l(anchor_rad * DELIVER_CMD_RAD_TO_DEG),
              (unsigned long)st.elapsed_ms);
 }
 
@@ -198,123 +102,33 @@ static void report_config(char *response, size_t capacity)
     snprintf(response, capacity,
              "OK deliver cfg v=%ld/%ld/%ld d=%ld/%ld/%ld y_sup=%ld y_cas=%ld "
              "x_start=%ld x_stop=%ld repush_extra=%ld resid_x=%ld wheel_safe=%ld\r\n",
-             round_l(c.v_push_mm_s[0]), round_l(c.v_push_mm_s[1]), round_l(c.v_push_mm_s[2]),
-             round_l(c.d_brake_mm[0]), round_l(c.d_brake_mm[1]), round_l(c.d_brake_mm[2]),
-             round_l(c.y_supply_mm), round_l(c.y_casualty_mm),
-             round_l(c.x_push_start_mm), round_l(c.x_stop_offset_mm),
-             round_l(c.repush_extra_mm), round_l(c.residual_extra_x_mm),
-             round_l(c.wheel_safe_mm));
+             cli_round_l(c.v_push_mm_s[0]), cli_round_l(c.v_push_mm_s[1]),
+             cli_round_l(c.v_push_mm_s[2]), cli_round_l(c.d_brake_mm[0]),
+             cli_round_l(c.d_brake_mm[1]), cli_round_l(c.d_brake_mm[2]),
+             cli_round_l(c.y_supply_mm), cli_round_l(c.y_casualty_mm),
+             cli_round_l(c.x_push_start_mm), cli_round_l(c.x_stop_offset_mm),
+             cli_round_l(c.repush_extra_mm), cli_round_l(c.residual_extra_x_mm),
+             cli_round_l(c.wheel_safe_mm));
 }
 
 void deliver_commands_init(void)
 {
-    taskENTER_CRITICAL();
-    auto_state = DELIVER_AUTO_IDLE;
-    auto_mask = 0U;
-    auto_first_trip = false;
-    auto_team_is_red = true;
-    auto_turn_away = false;
-    taskEXIT_CRITICAL();
+    capture_commands_init();
 }
 
 void deliver_commands_abort(void)
 {
-    taskENTER_CRITICAL();
-    auto_state = DELIVER_AUTO_IDLE;
-    taskEXIT_CRITICAL();
+    capture_commands_abort();
 }
 
 bool deliver_commands_auto_active(void)
 {
-    taskENTER_CRITICAL();
-    const bool active = (auto_state != DELIVER_AUTO_IDLE);
-    taskEXIT_CRITICAL();
-    return active;
+    return capture_commands_deliver_auto_active();
 }
 
 void deliver_commands_step(uint32_t now_ms)
 {
-    taskENTER_CRITICAL();
-    const deliver_auto_state_t st = auto_state;
-    const uint8_t mask = auto_mask;
-    const bool first_trip = auto_first_trip;
-    const bool team_is_red = auto_team_is_red;
-    const bool turn_away = auto_turn_away;
-    taskEXIT_CRITICAL();
-
-    if (st == DELIVER_AUTO_IDLE || st == DELIVER_AUTO_STARTING)
-    {
-        return;
-    }
-
-    if (st == DELIVER_AUTO_APPROACHING)
-    {
-        if (approach_p0_is_active())
-        {
-            return;
-        }
-        approach_p0_status_t app;
-        approach_p0_get_status(&app);
-        if (app.result == APPROACH_P0_RES_OK && capture_p1_start(mask, first_trip, now_ms))
-        {
-            taskENTER_CRITICAL();
-            if (auto_state == DELIVER_AUTO_APPROACHING)
-            {
-                auto_state = DELIVER_AUTO_CAPTURING;
-            }
-            taskEXIT_CRITICAL();
-        }
-        else
-        {
-            taskENTER_CRITICAL();
-            auto_state = DELIVER_AUTO_IDLE;
-            taskEXIT_CRITICAL();
-        }
-        return;
-    }
-
-    if (st == DELIVER_AUTO_CAPTURING)
-    {
-        if (capture_p1_is_active())
-        {
-            return;
-        }
-        capture_p1_status_t cap;
-        capture_p1_get_status(&cap);
-        if (cap.result == CAPTURE_P1_RES_OK && cap.load.type != CAPTURE_LOAD_NONE)
-        {
-            mission_deliver_profile_t prof = DELIVER_PROFILE_SUPPLY;
-            if (cap.load.type == CAPTURE_LOAD_CASUALTY)
-            {
-                prof = DELIVER_PROFILE_CASUALTY;
-            }
-            else if (cap.load.black_count > 0U)
-            {
-                prof = DELIVER_PROFILE_PYRAMID;
-            }
-            if (mission_deliver_start(prof, team_is_red, first_trip, false, turn_away, now_ms))
-            {
-                taskENTER_CRITICAL();
-                if (auto_state == DELIVER_AUTO_CAPTURING)
-                {
-                    auto_state = DELIVER_AUTO_DELIVERING;
-                }
-                taskEXIT_CRITICAL();
-                return;
-            }
-        }
-        taskENTER_CRITICAL();
-        auto_state = DELIVER_AUTO_IDLE;
-        taskEXIT_CRITICAL();
-        return;
-    }
-
-    if (st == DELIVER_AUTO_DELIVERING && !mission_deliver_is_active())
-    {
-        taskENTER_CRITICAL();
-        auto_state = DELIVER_AUTO_IDLE;
-        taskEXIT_CRITICAL();
-    }
+    capture_commands_step_deliver(now_ms);
 }
 
 static bool execute_start_or_push(bool skip_search, char *arg1, char *arg2, char *arg3,
@@ -342,7 +156,7 @@ static bool execute_start_or_push(bool skip_search, char *arg1, char *arg2, char
         {
             has_prof = true;
         }
-        else if (!has_trip && parse_trip_flag(args[i], &first_trip))
+        else if (!has_trip && cli_parse_trip_flag(args[i], &first_trip))
         {
             has_trip = true;
         }
@@ -364,7 +178,8 @@ static bool execute_start_or_push(bool skip_search, char *arg1, char *arg2, char
         snprintf(response, capacity, "ERR deliver first trip requires supply profile\r\n");
         return true;
     }
-    if (deliver_commands_auto_active() || capture_commands_auto_active())
+    if (mission_supervisor_is_active() || deliver_commands_auto_active() ||
+        capture_commands_auto_active())
     {
         snprintf(response, capacity, "ERR deliver rejected (auto busy)\r\n");
         return true;
@@ -385,10 +200,11 @@ static bool execute_start_or_push(bool skip_search, char *arg1, char *arg2, char
     return true;
 }
 
-static bool execute_set(const char *param, const char *val_str, char *response, size_t capacity)
+static bool execute_set(const char *param, const char *val_str, const char *extra,
+                        char *response, size_t capacity)
 {
     float val = 0.0f;
-    if (param == NULL || val_str == NULL || !parse_float(val_str, &val))
+    if (param == NULL || val_str == NULL || extra != NULL || !cli_parse_float(val_str, &val))
     {
         snprintf(response, capacity,
                  "ERR deliver set; params: v_supply|v_pyramid|v_casualty|d_supply|d_pyramid|"
@@ -459,9 +275,9 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
         return true;
     }
 
-    if (action != NULL && strcmp(action, "set") == 0 && arg3 == NULL)
+    if (action != NULL && strcmp(action, "set") == 0)
     {
-        return execute_set(arg1, arg2, response, capacity);
+        return execute_set(arg1, arg2, arg3, response, capacity);
     }
 
     if (action != NULL && strcmp(action, "anchor") == 0 && arg2 == NULL)
@@ -477,7 +293,7 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
             }
             motion_history_set_base_yaw_anchor(h.yaw_rad, now_ms);
             snprintf(response, capacity, "OK deliver anchor set yaw=%ld\r\n",
-                     round_l(h.yaw_rad * DELIVER_CMD_RAD_TO_DEG));
+                     cli_round_l(h.yaw_rad * DELIVER_CMD_RAD_TO_DEG));
             return true;
         }
         if (strcmp(arg1, "clear") == 0)
@@ -524,15 +340,15 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
 
         for (unsigned i = 0U; i < 4U && args[i] != NULL; i++)
         {
-            if (!has_mask && parse_target_mask(args[i], &mask))
+            if (!has_mask && cli_parse_target_mask(args[i], &mask))
             {
                 has_mask = true;
             }
-            else if (!has_v && parse_float(args[i], &v_mm_s))
+            else if (!has_v && cli_parse_float(args[i], &v_mm_s))
             {
                 has_v = true;
             }
-            else if (!has_trip && parse_trip_flag(args[i], &first_trip))
+            else if (!has_trip && cli_parse_trip_flag(args[i], &first_trip))
             {
                 has_trip = true;
             }
@@ -556,56 +372,29 @@ bool deliver_commands_execute(char *line, uint32_t now_ms, char *response, size_
             snprintf(response, capacity, "ERR deliver auto first trip requires green mask\r\n");
             return true;
         }
-        if (capture_commands_auto_active() || capture_p1_is_active() || mission_deliver_is_active())
-        {
-            snprintf(response, capacity, "ERR deliver auto rejected (busy)\r\n");
-            return true;
-        }
 
         const bool team_is_red = (mode_ui_get_mode() == ROBOT_MODE_RED);
-        /* 先以 STARTING 占位再启动 approach_p0，避免跨任务抢占期间读到旧结果或漏急停。 */
-        taskENTER_CRITICAL();
-        if (auto_state != DELIVER_AUTO_IDLE)
+        const capture_chain_start_res_t res = capture_commands_start_chain(
+            mask, v_mm_s, first_trip, true, team_is_red, turn_away, now_ms);
+        if (res == CAPTURE_CHAIN_START_BUSY)
         {
-            taskEXIT_CRITICAL();
             snprintf(response, capacity, "ERR deliver auto rejected (busy)\r\n");
             return true;
         }
-        auto_mask = mask;
-        auto_first_trip = first_trip;
-        auto_team_is_red = team_is_red;
-        auto_turn_away = turn_away;
-        auto_state = DELIVER_AUTO_STARTING;
-        taskEXIT_CRITICAL();
-
-        if (!approach_p0_start(mask, v_mm_s, team_is_red, now_ms))
+        if (res == CAPTURE_CHAIN_START_REJECTED)
         {
-            deliver_commands_abort();
             snprintf(response, capacity, "ERR deliver auto rejected (busy/imu/range)\r\n");
             return true;
         }
-
-        bool aborted = false;
-        taskENTER_CRITICAL();
-        if (auto_state == DELIVER_AUTO_STARTING)
+        if (res == CAPTURE_CHAIN_START_ABORTED)
         {
-            auto_state = DELIVER_AUTO_APPROACHING;
-        }
-        else
-        {
-            aborted = true;
-        }
-        taskEXIT_CRITICAL();
-        if (aborted)
-        {
-            approach_p0_abort();
             snprintf(response, capacity, "ERR deliver auto aborted\r\n");
             return true;
         }
 
         snprintf(response, capacity,
                  "OK deliver auto mask=0x%02X v=%ld first=%u turn=%u team=%s\r\n",
-                 (unsigned)mask, round_l(v_mm_s), first_trip ? 1U : 0U,
+                 (unsigned)mask, cli_round_l(v_mm_s), first_trip ? 1U : 0U,
                  turn_away ? 1U : 0U, team_is_red ? "RED" : "BLUE");
         return true;
     }

@@ -3,6 +3,7 @@
 #include "bsp/servo.h"
 #include "bsp/vision_uart.h"
 #include "config/vision_calib_config.h"
+#include "debug/cli_parse.h"
 #include "mission/approach_p0.h"
 #include "perception/vision_geo.h"
 #include "perception/vision_obs.h"
@@ -10,9 +11,7 @@
 #include "runtime/mode_ui.h"
 #include "runtime/motion_history.h"
 
-#include <errno.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define VISION_STREAM_DEFAULT_PERIOD_MS 100U
@@ -33,37 +32,6 @@ static const char *pose_short_name(servo_gimbal_pose_t pose)
     if (pose == SERVO_GIMBAL_SEARCH) { return "P0"; }
     if (pose == SERVO_GIMBAL_OVERLOOK) { return "P1"; }
     return "OFF";
-}
-
-static bool parse_u32(const char *text, int base, uint32_t max_value, uint32_t *out)
-{
-    if (text == NULL || *text == '\0' || text[0] == '-' || text[0] == '+')
-    {
-        return false;
-    }
-    char *end = NULL;
-    errno = 0;
-    const unsigned long val = strtoul(text, &end, base);
-    if (errno != 0 || end == text || *end != '\0' || val > max_value)
-    {
-        return false;
-    }
-    *out = (uint32_t)val;
-    return true;
-}
-
-static long round_mm(float value)
-{
-    return (value >= 0.0f) ? (long)(value + 0.5f) : (long)(value - 0.5f);
-}
-
-static void format_deg10(float deg, char *sign_out, long *int_out, long *frac_out)
-{
-    const long deg10 = (deg >= 0.0f) ? (long)(deg * 10.0f + 0.5f) : (long)(deg * 10.0f - 0.5f);
-    *sign_out = (deg10 < 0L) ? '-' : '+';
-    const long abs_deg10 = (deg10 < 0L) ? -deg10 : deg10;
-    *int_out = abs_deg10 / 10L;
-    *frac_out = abs_deg10 % 10L;
 }
 
 static void emit_vision_get(uint32_t now_ms, vision_commands_emit_t emit)
@@ -116,7 +84,7 @@ static void emit_vision_get(uint32_t now_ms, vision_commands_emit_t emit)
         {
             char sign = '+';
             long d_int = 0L, d_frac = 0L;
-            format_deg10(geo.bearing_deg, &sign, &d_int, &d_frac);
+            cli_format_deg10(geo.bearing_deg, &sign, &d_int, &d_frac);
             snprintf(line_buf, sizeof(line_buf),
                      "OK vision tgt[%u] cls=%u(%s) score=%u cx=%u cy=%u w=%u h=%u tid=%u "
                      "geo=%s x_mm=%ld y_mm=%ld ang=%c%ld.%ld gw_mm=%ld\r\n",
@@ -130,12 +98,12 @@ static void emit_vision_get(uint32_t now_ms, vision_commands_emit_t emit)
                      (unsigned)t->h,
                      (unsigned)t->track_id,
                      vision_geo_status_name(geo_st),
-                     round_mm(geo.x_mm),
-                     round_mm(geo.y_mm),
+                     cli_round_l(geo.x_mm),
+                     cli_round_l(geo.y_mm),
                      sign,
                      d_int,
                      d_frac,
-                     round_mm(geo.ground_width_mm));
+                     cli_round_l(geo.ground_width_mm));
         }
         else if (geo_st == VISION_GEO_ERR_MERGED_BOX)
         {
@@ -152,7 +120,7 @@ static void emit_vision_get(uint32_t now_ms, vision_commands_emit_t emit)
                      (unsigned)t->h,
                      (unsigned)t->track_id,
                      vision_geo_status_name(geo_st),
-                     round_mm(geo.ground_width_mm));
+                     cli_round_l(geo.ground_width_mm));
         }
         else
         {
@@ -185,9 +153,9 @@ static void emit_vision_base(uint32_t now_ms, bool team_is_red, vision_commands_
 
     char o_sign = '+', p_sign = '+', d_sign = '+';
     long o_int = 0L, o_frac = 0L, p_int = 0L, p_frac = 0L, d_int = 0L, d_frac = 0L;
-    format_deg10(cmd_base_nav.own_base_bearing_deg, &o_sign, &o_int, &o_frac);
-    format_deg10(cmd_base_nav.opp_base_bearing_deg, &p_sign, &p_int, &p_frac);
-    format_deg10(cmd_base_nav.divider_bearing_deg, &d_sign, &d_int, &d_frac);
+    cli_format_deg10(cmd_base_nav.own_base_bearing_deg, &o_sign, &o_int, &o_frac);
+    cli_format_deg10(cmd_base_nav.opp_base_bearing_deg, &p_sign, &p_int, &p_frac);
+    cli_format_deg10(cmd_base_nav.divider_bearing_deg, &d_sign, &d_int, &d_frac);
 
     const long r_milli = (long)(cmd_base_nav.divider_rel_pos * 1000.0f + 0.5f);
     char line_buf[256];
@@ -204,12 +172,12 @@ static void emit_vision_base(uint32_t now_ms, bool team_is_red, vision_commands_
              cmd_base_nav.opp_base_seen ? 1U : 0U,
              p_sign, p_int, p_frac,
              cmd_base_nav.opp_base_dist_valid ? 1U : 0U,
-             round_mm(cmd_base_nav.opp_base_bottom_x_mm),
+             cli_round_l(cmd_base_nav.opp_base_bottom_x_mm),
              cmd_base_nav.opp_base_bottom_clipped ? 1U : 0U,
              cmd_base_nav.divider_seen ? 1U : 0U,
              vision_geo_status_name(cmd_base_nav.divider_geo_status),
-             round_mm(cmd_base_nav.divider_x_mm),
-             round_mm(cmd_base_nav.divider_y_mm),
+             cli_round_l(cmd_base_nav.divider_x_mm),
+             cli_round_l(cmd_base_nav.divider_y_mm),
              d_sign, d_int, d_frac,
              cmd_base_nav.divider_rel_valid ? 1U : 0U,
              r_milli / 1000L,
@@ -230,7 +198,7 @@ static void emit_vision_base(uint32_t now_ms, bool team_is_red, vision_commands_
         {
             snprintf(line_buf, sizeof(line_buf),
                      "OK vision base slot supply=(%ld,%ld) casualty=(%ld,%ld)\r\n",
-                     round_mm(sx), round_mm(sy), round_mm(cx), round_mm(cy));
+                     cli_round_l(sx), cli_round_l(sy), cli_round_l(cx), cli_round_l(cy));
             emit(line_buf);
         }
     }
@@ -378,7 +346,7 @@ bool vision_commands_execute(char *line, uint32_t now_ms, vision_commands_emit_t
         {
             uint32_t period = VISION_STREAM_DEFAULT_PERIOD_MS;
             if (arg2 != NULL &&
-                (!parse_u32(arg2, 10, VISION_STREAM_MAX_PERIOD_MS, &period) ||
+                (!cli_parse_u32(arg2, 10, VISION_STREAM_MAX_PERIOD_MS, &period) ||
                  period < VISION_STREAM_MIN_PERIOD_MS))
             {
                 emit("ERR vision stream; use: vision stream on [40..2000] | off\r\n");
@@ -410,10 +378,10 @@ bool vision_commands_execute(char *line, uint32_t now_ms, vision_commands_emit_t
         uint32_t class_mask = 0U;
         uint32_t conf_permille = 0U;
         uint32_t hud_enable = 0U;
-        if (!parse_u32(arg1, 10, VISION_POSE_CLOSEUP, &pose_id) ||
-            !parse_u32(arg2, 16, VISION_ALL_CLASSES_MASK, &class_mask) ||
-            !parse_u32(arg3, 10, 999U, &conf_permille) ||
-            (arg4 != NULL && !parse_u32(arg4, 10, 1U, &hud_enable)))
+        if (!cli_parse_u32(arg1, 10, VISION_POSE_CLOSEUP, &pose_id) ||
+            !cli_parse_u32(arg2, 16, VISION_ALL_CLASSES_MASK, &class_mask) ||
+            !cli_parse_u32(arg3, 10, 999U, &conf_permille) ||
+            (arg4 != NULL && !cli_parse_u32(arg4, 10, 1U, &hud_enable)))
         {
             emit("ERR vision cfg; use: vision cfg <pose 0..2> <mask_hex 0..7F> <conf 0..999> [hud 0|1]\r\n");
             return true;
@@ -489,7 +457,7 @@ bool vision_commands_stream_due(uint32_t now_ms, char *out, size_t capacity)
     {
         char a_sign = '+';
         long a_int = 0L, a_frac = 0L;
-        format_deg10(cmd_primary.geo.bearing_deg, &a_sign, &a_int, &a_frac);
+        cli_format_deg10(cmd_primary.geo.bearing_deg, &a_sign, &a_int, &a_frac);
         const unsigned pct = (unsigned)((cmd_primary.target.score_permille + 5U) / 10U);
         const uint32_t t_cap = motion_history_estimate_capture_ms(now_ms, &cmd_snap);
         float cx = 0.0f, cy = 0.0f;
@@ -502,10 +470,10 @@ bool vision_commands_stream_due(uint32_t now_ms, char *out, size_t capacity)
                      (unsigned long)now_ms, (unsigned)cmd_snap.seq, pose,
                      vision_geo_class_short_name(cmd_primary.target.class_id), pct,
                      vision_geo_status_name(cmd_primary.geo.status),
-                     round_mm(cmd_primary.geo.x_mm), round_mm(cmd_primary.geo.y_mm),
-                     round_mm(cmd_primary.geo.range_mm), a_sign, a_int, a_frac,
-                     round_mm(cmd_primary.geo.ground_width_mm),
-                     round_mm(cx), round_mm(cy), app_st, round_mm(app.remaining_mm));
+                     cli_round_l(cmd_primary.geo.x_mm), cli_round_l(cmd_primary.geo.y_mm),
+                     cli_round_l(cmd_primary.geo.range_mm), a_sign, a_int, a_frac,
+                     cli_round_l(cmd_primary.geo.ground_width_mm),
+                     cli_round_l(cx), cli_round_l(cy), app_st, cli_round_l(app.remaining_mm));
         }
         else
         {
@@ -515,10 +483,10 @@ bool vision_commands_stream_due(uint32_t now_ms, char *out, size_t capacity)
                      (unsigned long)now_ms, (unsigned)cmd_snap.seq, pose,
                      vision_geo_class_short_name(cmd_primary.target.class_id), pct,
                      vision_geo_status_name(cmd_primary.geo.status),
-                     round_mm(cmd_primary.geo.x_mm), round_mm(cmd_primary.geo.y_mm),
-                     round_mm(cmd_primary.geo.range_mm), a_sign, a_int, a_frac,
-                     round_mm(cmd_primary.geo.ground_width_mm),
-                     app_st, round_mm(app.remaining_mm));
+                     cli_round_l(cmd_primary.geo.x_mm), cli_round_l(cmd_primary.geo.y_mm),
+                     cli_round_l(cmd_primary.geo.range_mm), a_sign, a_int, a_frac,
+                     cli_round_l(cmd_primary.geo.ground_width_mm),
+                     app_st, cli_round_l(app.remaining_mm));
         }
         return true;
     }
@@ -531,7 +499,7 @@ bool vision_commands_stream_due(uint32_t now_ms, char *out, size_t capacity)
                  (unsigned long)now_ms, (unsigned)cmd_snap.seq, pose,
                  vision_geo_class_short_name(cmd_primary.target.class_id), pct,
                  vision_geo_status_name(cmd_primary.geo.status),
-                 round_mm(cmd_primary.geo.ground_width_mm), app_st, round_mm(app.remaining_mm));
+                 cli_round_l(cmd_primary.geo.ground_width_mm), app_st, cli_round_l(app.remaining_mm));
         return true;
     }
 
@@ -542,15 +510,15 @@ bool vision_commands_stream_due(uint32_t now_ms, char *out, size_t capacity)
     {
         char o_sign = '+';
         long o_int = 0L, o_frac = 0L;
-        format_deg10(cmd_base_nav.own_base_bearing_deg, &o_sign, &o_int, &o_frac);
+        cli_format_deg10(cmd_base_nav.own_base_bearing_deg, &o_sign, &o_int, &o_frac);
         if (cmd_base_nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED)
         {
-            const long r_pct = round_mm(cmd_base_nav.divider_rel_pos * 100.0f);
+            const long r_pct = cli_round_l(cmd_base_nav.divider_rel_pos * 100.0f);
             snprintf(out, capacity,
                      "VIS t=%lu s=%u %s DIV %s x=%ld y=%ld r=%ld.%02ld own_a=%c%ld.%ld app=%s\r\n",
                      (unsigned long)now_ms, (unsigned)cmd_snap.seq, pose,
                      vision_geo_status_name(cmd_base_nav.divider_geo_status),
-                     round_mm(cmd_base_nav.divider_x_mm), round_mm(cmd_base_nav.divider_y_mm),
+                     cli_round_l(cmd_base_nav.divider_x_mm), cli_round_l(cmd_base_nav.divider_y_mm),
                      r_pct / 100L, (r_pct < 0L ? -r_pct : r_pct) % 100L,
                      o_sign, o_int, o_frac, app_st);
         }
@@ -560,7 +528,7 @@ bool vision_commands_stream_due(uint32_t now_ms, char *out, size_t capacity)
                      "VIS t=%lu s=%u %s OWN_BASE own_a=%c%ld.%ld opp=%u opp_x=%ld app=%s\r\n",
                      (unsigned long)now_ms, (unsigned)cmd_snap.seq, pose,
                      o_sign, o_int, o_frac, cmd_base_nav.opp_base_seen ? 1U : 0U,
-                     round_mm(cmd_base_nav.opp_base_bottom_x_mm), app_st);
+                     cli_round_l(cmd_base_nav.opp_base_bottom_x_mm), app_st);
         }
         return true;
     }

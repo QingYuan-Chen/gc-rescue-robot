@@ -139,6 +139,7 @@ int main(void)
     assert(cli_guard_allows_when_busy("vision base"));
     assert(cli_guard_allows_when_busy("vision base red"));
     assert(cli_guard_allows_when_busy("vision base blue"));
+    assert(cli_guard_allows_when_busy("vision stream"));
     assert(cli_guard_allows_when_busy("vision stream off"));
     assert(cli_guard_allows_when_busy("vision stream on"));
     assert(cli_guard_allows_when_busy("vision stream on 100"));
