@@ -10,6 +10,7 @@
 #include "debug/capture_commands.h"
 #include "debug/deliver_commands.h"
 #include "debug/mission_commands.h"
+#include "debug/mission_log.h"
 #include "main.h"
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
@@ -147,6 +148,7 @@ void robot_app_run(void)
     mission_match_init();
     capture_commands_init();
     deliver_commands_init();
+    mission_log_init();
     servo_init();
     mode_key_init();
     gimbal_key_init();
@@ -195,6 +197,11 @@ void robot_app_run(void)
         const mode_ui_event_t ui_evt =
             mode_ui_poll_keys_ex(hal_ms, mode_key_pressed(), gimbal_key_pressed(),
                                  self_check_ok, motion_active);
+        const float yaw_deg = heading_snap.yaw_rad * ROBOT_APP_RAD_TO_DEG;
+        if (ui_evt != MODE_UI_EVT_NONE)
+        {
+            mission_log_record_ui_event(hal_ms, ui_evt, heading_snap.valid, vis_ok, yaw_deg);
+        }
 
         if (ui_evt == MODE_UI_EVT_LAUNCH)
         {
@@ -234,6 +241,8 @@ void robot_app_run(void)
         {
             mode_ui_set_running(false);
         }
+
+        mission_log_poll(hal_ms, heading_snap.valid, vis_ok, yaw_deg);
 
         float anc_rad = 0.0f;
         const bool anc_ok = motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL);

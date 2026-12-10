@@ -6,6 +6,7 @@
 #include "cli_parse.h"
 #include "deliver_commands.h"
 #include "mission_commands.h"
+#include "mission_log.h"
 #include "motor_commands.h"
 #include "speed_commands.h"
 #include "vision_commands.h"
@@ -327,6 +328,9 @@ static void execute_line(char *line)
     else if (vision_commands_execute(line, HAL_GetTick(), write_text))
     {
     }
+    else if (mission_log_commands_execute(line, write_text))
+    {
+    }
     else if (mission_commands_execute(line, HAL_GetTick(), response, sizeof(response)))
     {
         write_text(response);
@@ -356,7 +360,8 @@ static void execute_line(char *line)
                    "vision get/base/stream/stat/cfg | motion get\r\n");
         write_text("OK help[4/4]: approach start/stop/get | capture start/auto/stop/get/cfg/set | "
                    "deliver start/push/auto/stop/get/cfg/set/anchor | "
-                   "mission run/first/stat/corner/stop/get/cfg/set/match\r\n");
+                   "mission run/first/stat/corner/stop/get/cfg/set/match | "
+                   "log get/dump/stream/mask/clear\r\n");
     }
     else if (strcmp(line, "ping") == 0)
     {
@@ -501,6 +506,18 @@ void debug_console_run(void)
             if (length == 0U)
             {
                 (void)debug_uart_try_sample(response, (uint16_t)strlen(response));
+            }
+        }
+        /* 任务状态实时流：VOFA 波形激活期间自动暂停让路；发送忙时不确认游标，待下拍补发零丢行。 */
+        if (length == 0U && !speed_commands_wave_active())
+        {
+            uint32_t log_seq = 0U;
+            if (mission_log_stream_peek(response, MISSION_LOG_LINE_MAX, &log_seq))
+            {
+                if (debug_uart_try_sample(response, (uint16_t)strlen(response)))
+                {
+                    mission_log_stream_commit(log_seq);
+                }
             }
         }
         if (report_ms != 0U && tick - last_report_tick >= report_ms)

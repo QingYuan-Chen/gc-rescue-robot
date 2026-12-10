@@ -128,6 +128,23 @@ static inline bool cli_guard_allows_when_busy(const char *line)
         }
         return false;
     }
+    if (strcmp(t0, "log") == 0)
+    {
+        if (n == 2U)
+        {
+            return strcmp(t1, "get") == 0 || strcmp(t1, "stat") == 0 ||
+                   strcmp(t1, "dump") == 0 || strcmp(t1, "stream") == 0;
+        }
+        if (strcmp(t1, "stream") == 0)
+        {
+            return n == 3U && (strcmp(t2, "on") == 0 || strcmp(t2, "off") == 0);
+        }
+        if (strcmp(t1, "dump") == 0)
+        {
+            return n == 3U || n == 4U;
+        }
+        return false;
+    }
 
     return false;
 }

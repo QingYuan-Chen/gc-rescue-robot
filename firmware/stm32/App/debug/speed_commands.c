@@ -255,4 +255,6 @@ bool speed_commands_wave_due(uint32_t tick, char *response, size_t capacity)
     return true;
 }
 
+bool speed_commands_wave_active(void) { return view != 0U; }
+
 void speed_commands_wave_dropped(void) { dropped_waves++; }

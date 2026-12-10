@@ -153,6 +153,14 @@ int main(void)
     assert(cli_guard_allows_when_busy("mission get"));
     assert(cli_guard_allows_when_busy("mission cfg"));
     assert(cli_guard_allows_when_busy("mission stop"));
+    assert(cli_guard_allows_when_busy("log get"));
+    assert(cli_guard_allows_when_busy("log stat"));
+    assert(cli_guard_allows_when_busy("log dump"));
+    assert(cli_guard_allows_when_busy("log dump 30"));
+    assert(cli_guard_allows_when_busy("log dump 30 del"));
+    assert(cli_guard_allows_when_busy("log stream"));
+    assert(cli_guard_allows_when_busy("log stream on"));
+    assert(cli_guard_allows_when_busy("log stream off"));
 
     assert(!cli_guard_allows_when_busy("vision cfg 1 0x01 350"));
     assert(!cli_guard_allows_when_busy("vision cfg 0 0x7F 350 0"));
@@ -183,6 +191,9 @@ int main(void)
     assert(!cli_guard_allows_when_busy("mission first s1"));
     assert(!cli_guard_allows_when_busy("approach start green"));
     assert(!cli_guard_allows_when_busy("capture start green"));
+    assert(!cli_guard_allows_when_busy("log clear"));
+    assert(!cli_guard_allows_when_busy("log mask 0x01"));
+    assert(!cli_guard_allows_when_busy("log mask all"));
     assert(!cli_guard_allows_when_busy("unknown cmd"));
 
     assert(critical == 0U);

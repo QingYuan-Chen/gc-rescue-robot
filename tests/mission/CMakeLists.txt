@@ -173,3 +173,13 @@ target_compile_definitions(mission_match_check PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(mission_match_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
 target_link_libraries(mission_match_check PRIVATE m)
 add_test(NAME mission_match_check COMMAND mission_match_check)
+
+add_executable(mission_log_check
+    test_mission_log.c
+    ${app_dir}/debug/mission_log.c)
+target_include_directories(mission_log_check PRIVATE ${stubs_dir} ${app_dir})
+target_compile_features(mission_log_check PRIVATE c_std_11)
+target_compile_definitions(mission_log_check PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_options(mission_log_check PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-fast-math)
+target_link_libraries(mission_log_check PRIVATE m)
+add_test(NAME mission_log_check COMMAND mission_log_check)

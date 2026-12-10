@@ -21,6 +21,7 @@ set(app_sources
     debug/chassis_commands.c
     debug/deliver_commands.c
     debug/mission_commands.c
+    debug/mission_log.c
     debug/motor_commands.c
     debug/speed_commands.c
     debug/vision_commands.c
@@ -69,7 +70,7 @@ set_property(SOURCE
     mission/mission_opening.c mission/mission_opening_scan.c mission/mission_select.c
     runtime/chassis.c runtime/heading.c runtime/mode_ui.c runtime/wheel_io.c runtime/motion_history.c runtime/runtime_monitor.c
     debug/approach_commands.c debug/capture_commands.c debug/chassis_commands.c debug/deliver_commands.c
-    debug/mission_commands.c debug/motor_commands.c debug/speed_commands.c debug/vision_commands.c debug/debug_console.c
+    debug/mission_commands.c debug/mission_log.c debug/motor_commands.c debug/speed_commands.c debug/vision_commands.c debug/debug_console.c
     TARGET_DIRECTORY rescue.elf APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>")
 
 # 有限数校验必须在 Release 中保留 IEEE 浮点语义。
