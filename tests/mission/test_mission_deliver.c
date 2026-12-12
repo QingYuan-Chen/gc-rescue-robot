@@ -291,7 +291,7 @@ static bool make_box_world(servo_gimbal_pose_t pose, uint8_t class_id, double wx
 {
     float xb = 0.0f, yb = 0.0f;
     world_to_body(wx, wy, &xb, &yb);
-    const float min_x = (pose == SERVO_GIMBAL_OVERLOOK) ? 95.0f : 205.0f;
+    const float min_x = (pose == SERVO_GIMBAL_OVERLOOK) ? 80.0f : 205.0f;
     if (xb < min_x || xb > 2200.0f) { return false; }
 
     float u_c = 0.0f, v_c = 0.0f, u_l = 0.0f, v_l = 0.0f, u_r = 0.0f, v_r = 0.0f;
@@ -303,7 +303,7 @@ static bool make_box_world(servo_gimbal_pose_t pose, uint8_t class_id, double wx
     }
     const float w_f = fabsf(u_r - u_l);
     if (w_f < 8.0f || u_c - 0.5f * w_f < 2.0f || u_c + 0.5f * w_f > 637.0f ||
-        v_c < 18.0f || v_c > 477.0f)
+        v_c < 18.0f || v_c > 479.0f)
     {
         return false;
     }
@@ -517,7 +517,7 @@ static void step_10ms(void)
     chassis_step(sim_ms);
 }
 
-/* ======================== 1. 无锚点 H1 扫描回巢 + 锚点刷新 + 三步平移 + 冲推 + 首趟解锁 ======================== */
+/* ======================== 1. 无锚点 H1 扫描回半区 + 冲推 + 首趟解锁 ======================== */
 static void test_full_h1_to_h4_first_trip_supply_unlock(void)
 {
     /* 车在 (0, 0) 背对位于 (1450, 0) 的红方基地，刚闭爪持首趟单绿块。 */
@@ -567,16 +567,13 @@ static void test_full_h1_to_h4_first_trip_supply_unlock(void)
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(st.first_trip_unlocked);
     assert(st.repush_count == 0U);
-    assert(st.shift_retries >= 1U);
     assert(st.push_metrics.valid && st.push_metrics.brake_triggered && st.push_metrics.settled);
     /* 驱动轮严禁越过紫色外坡脚（base_x - 30 = 1420 mm），必须留足安全余量。 */
     assert(max_robot_x < base_x - 30.0 - 40.0);
     /* 绿块落入物资左半区（+Y，约 +155 mm）且越过紫色围栏（> base_x + 15）。 */
     assert(drop_wx > base_x + 15.0 && fabs(drop_wy - 155.0) < 45.0);
-    /* 正对隔板阶段已刷新 yaw_own_base 锚点（模 2*PI 等价于 0 rad）。 */
-    float anc_rad = 0.0f;
-    assert(motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL));
-    assert(fabsf(atan2f(sinf(anc_rad), cosf(anc_rad))) < 0.15f);
+    /* 投递模块只读出发区先验锚点，无锚点冷启动时绝不凭视觉私自写锚。 */
+    assert(!motion_history_get_base_yaw_anchor(NULL, NULL, NULL));
 
     char cmd_get[] = "deliver get";
     assert(deliver_commands_execute(cmd_get, sim_ms, resp, sizeof(resp)));
@@ -594,10 +591,14 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
     const double base_x = 1450.0;
     bool block_released = false;
     double drop_wx = 0.0, drop_wy = 0.0;
+    bool saw_search_align = false;
     assert(mission_deliver_start(DELIVER_PROFILE_CASUALTY, true, false, false, true, sim_ms));
 
     for (unsigned step = 0U; step < 2000U && mission_deliver_is_active(); step++)
     {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_SEARCH_ALIGN) { saw_search_align = true; }
         if (!block_released && sim_servo.gripper_state == SERVO_GRIPPER_OPEN)
         {
             block_released = true;
@@ -622,6 +623,8 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
     mission_deliver_status_t st;
     mission_deliver_get_status(&st);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(!saw_search_align);
+    assert(st.shift_retries == 0U);
     assert(drop_wx > base_x + 15.0 && fabs(drop_wy - (-155.0)) < 45.0);
     /* turn_away=true -> 最终车头应盲转 180° 面向场地中心（模 2*PI 等价于 ±PI）。 */
     assert(fabs(fabs(atan2(sin(sim_yaw_rad), cos(sim_yaw_rad))) - SIM_PI) < 0.15);
@@ -635,7 +638,10 @@ static void test_anchor_casualty_and_pyramid_push_config(void)
 
     char ok_set[] = "deliver set v_pyramid 440";
     assert(deliver_commands_execute(ok_set, sim_ms, resp, sizeof(resp)));
-    assert(strstr(resp, "OK deliver cfg v=380/440/360") != NULL);
+    char exp_cfg[64];
+    snprintf(exp_cfg, sizeof(exp_cfg), "OK deliver cfg v=%d/440/%d",
+             (int)MISSION_V_PUSH_SUPPLY_MM_S, (int)MISSION_V_PUSH_CASUALTY_MM_S);
+    assert(strstr(resp, exp_cfg) != NULL);
 
     /* 故意把 x_stop 压小至 65 mm，校验 S_wheel_guard（wheel_safe=100 -> offset=130）仍强制兜底。 */
     char low_stop[] = "deliver set x_stop 65";
@@ -791,7 +797,11 @@ static void test_repush_on_residual_and_first_trip_verify_fail(void)
     mission_deliver_get_status(&st);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(st.repush_count == 1U && release_count == 2U);
-    assert(x_repush_release < base_x - (double)MISSION_DELIVER_X_STOP_OFFSET_MM);
+    /* 先验上界钳位必须拦截 +120 mm 遮挡虚大，使停稳点保持在 x_stop ± 先验裕度内且严守驱动轮护栏。 */
+    assert(x_repush_release < base_x - (double)MISSION_DELIVER_X_STOP_OFFSET_MM +
+                                  (double)MISSION_DELIVER_REPUSH_X_MARGIN_MM);
+    assert(x_repush_release < base_x - (double)MISSION_DELIVER_RAMP_WIDTH_MM -
+                                  (double)MISSION_DELIVER_WHEEL_SAFE_MM);
 
     /* 3d. 实车 20 mm 紫墙遮挡几何回归（RAMP_HEIGHT=0, resid_x=-10）：
      *     极端坡顶残留（base_x - 13 <= base_x - 10）绝不得直接解锁首趟，必须触发闭爪补推；
@@ -923,6 +933,7 @@ static void test_m2_m3_m4_end_to_end_deliver_auto(void)
      * 为复用 append_base_and_divider(开口朝 -X)，让车在 (0, 0) 朝 -X (yaw=PI) 抓 (-760, 0) 绿块，
      * 抓完后自动转回 +X 奔向 (+900, 0) 红方基地完成完整首趟投递并 180° 回转！ */
     reset_sim(0.0, 0.0, SIM_PI, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_OPEN);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
     char resp[256];
     char cmd[] = "deliver auto green 500 first turn";
     assert(deliver_commands_execute(cmd, sim_ms, resp, sizeof(resp)));
@@ -990,8 +1001,8 @@ static void test_m2_m3_m4_end_to_end_deliver_auto(void)
     assert(fabs(fabs(atan2(sin(sim_yaw_rad), cos(sim_yaw_rad))) - SIM_PI) < 0.15);
 }
 
-/* ======================== 6. 正对基地：锚点法线转正 + 无锚点 r 值绕正 ======================== */
-static void test_base_squaring_anchor_and_skew_orbit(void)
+/* ======================== 6. 正对基地、前置点零横移导引、并行抬头与全链路边界 ======================== */
+static void test_base_squaring_and_slot_guidance(void)
 {
     const double base_x = 1450.0;
 
@@ -1025,22 +1036,22 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
     assert(fabs(atan2(sin(yaw_at_push_start), cos(yaw_at_push_start))) < 0.06);
 
-    /* 6b. 从侧前方 (300, +380) 斜向切入 RETURN_APPROACH（持 yaw_own_base=0），
-     *     抵达 X_div <= 950 mm 时先经 SQUARE_TURN 摆正垂直基地后再平移/冲推。 */
+    /* 6b. 从侧前方 (300, +380) 持锚点 yaw=0 回物资半区 (+155)：
+     *     前置点连续 vw 导引在行进中消偏并自动回正，零横移、正对基地完成冲推。 */
     reset_sim(300.0, 380.0, -0.35, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     motion_history_set_base_yaw_anchor(0.0f, sim_ms);
     assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
 
-    saw_square = false;
     yaw_at_push_start = 999.0;
+    double y_at_push_start = 999.0;
     for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
     {
         mission_deliver_status_t cur;
         mission_deliver_get_status(&cur);
-        if (cur.state == DELIVER_SQUARE_TURN) { saw_square = true; }
         if (cur.state == DELIVER_PUSHING && yaw_at_push_start > 100.0)
         {
             yaw_at_push_start = sim_yaw_rad;
+            y_at_push_start = sim_y_mm;
         }
         if (step % 4U == 0U)
         {
@@ -1051,34 +1062,44 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
         step_10ms();
     }
     mission_deliver_get_status(&st);
-    assert(saw_square);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(st.shift_retries == 0U);
+    assert(fabs(y_at_push_start - 155.0) < 42.0);
     assert(fabs(atan2(sin(yaw_at_push_start), cos(yaw_at_push_start))) < 0.06);
 
-    /* 6c. 无锚点时若基地框斜视导致 r > 0.70（例如在左侧 +Y 且未对正），触发 skew 绕正纠偏后再对齐。 */
-    reset_sim(760.0, 260.0, -0.35, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
-    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, true, false, sim_ms));
+    /* 6c. 并行抬头 + 跳过小角 SEARCH_ALIGN：
+     *     从 P1 低头闭爪 + 背对基地 180° 持锚点启动，PREPARE 无需干等 400 ms 云台抬头即在 <= 50 ms 内启转，
+     *     且停稳确认基地后直接进 RETURN_APPROACH，零横移完成投递。 */
+    reset_sim(200.0, 40.0, SIM_PI, SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    const uint32_t start_6c_ms = sim_ms;
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    uint32_t anchor_turn_enter_ms = 0U;
+    bool saw_search_align_6c = false;
     for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
     {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (anchor_turn_enter_ms == 0U && cur.state == DELIVER_SEARCH_ANCHOR_TURN)
+        {
+            anchor_turn_enter_ms = sim_ms;
+        }
+        if (cur.state == DELIVER_SEARCH_ALIGN)
+        {
+            saw_search_align_6c = true;
+        }
         if (step % 4U == 0U)
         {
             vision_target_t tgts[4];
             uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
-            /* 当车仍在 +Y>190 且偏向明显时模拟 3D 侧墙透视偏移（r≈0.76），纠偏近法线后恢复真实框。 */
-            if (n >= 2U && sim_y_mm > 190.0 && sim_yaw_rad < -0.18)
-            {
-                const int32_t div_cx = (int32_t)tgts[1].cx;
-                const int32_t bw = (int32_t)tgts[0].w;
-                int32_t skewed_cx = div_cx - (bw * 26) / 100;
-                if (skewed_cx < bw / 2 + 4) { skewed_cx = bw / 2 + 4; }
-                tgts[0].cx = (uint16_t)skewed_cx;
-            }
             inject_frame(tgts, n);
         }
         step_10ms();
     }
     mission_deliver_get_status(&st);
-    assert(st.skew_retries >= 1U);
+    assert(anchor_turn_enter_ms > 0U && (anchor_turn_enter_ms - start_6c_ms) <= 50U);
+    assert(!saw_search_align_6c);
+    assert(st.shift_retries == 0U);
     assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
 
     /* 6d. 现场单测 CLI：deliver anchor 写入当前航向 -> 半区近距（lr_clip=1）deliver push 100% 触发转正；
@@ -1132,21 +1153,51 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
     assert(deliver_commands_execute(cmd_anc_bad, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "ERR deliver anchor") != NULL);
 
-    /* 6e. 无锚点冷启动：在 RETURN_APPROACH 黄金窗口（700~1250 mm）放宽门槛（|bearing|<=6°）提前建锚，
-     *     进入 ALIGN_DIVIDER 之前就已建立准确的 yaw_own_base（≈0 rad）。 */
-    reset_sim(200.0, 0.0, -0.07, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    /* 6e. 跨隔板直返零横移（(150, -60) -> 物资左半区 +155，x_perp=1300 mm 跨中线横偏 +215 mm，FOV 钳位全程不丢隔板）
+     *     与近距跑道不足时无缝回退 SHIFT 兜底（(760, -140) -> +155）。 */
+    reset_sim(150.0, -60.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
     assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
-    bool learned_in_approach = false;
-    for (unsigned step = 0U; step < 1200U && mission_deliver_is_active(); step++)
+    bool saw_search_align_6e = false;
+    bool seen_div_in_app_6e = false;
+    bool lost_div_in_app_6e = false;
+    double y_push_6e = 999.0;
+    for (unsigned step = 0U; step < 1800U && mission_deliver_is_active(); step++)
     {
         mission_deliver_status_t cur;
         mission_deliver_get_status(&cur);
-        if (cur.state == DELIVER_RETURN_APPROACH &&
-            motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL))
+        if (cur.state == DELIVER_SEARCH_ALIGN) { saw_search_align_6e = true; }
+        if (cur.state == DELIVER_PUSHING && y_push_6e > 100.0) { y_push_6e = sim_y_mm; }
+        if (step % 4U == 0U)
         {
-            learned_in_approach = true;
-            break;
+            vision_target_t tgts[4];
+            uint8_t n = append_base_and_divider(base_x, 0.0, VISION_CLASS_RED_BASE, true, tgts, 0U);
+            if (cur.state == DELIVER_RETURN_APPROACH)
+            {
+                if (n >= 2U) { seen_div_in_app_6e = true; }
+                else if (seen_div_in_app_6e) { lost_div_in_app_6e = true; }
+            }
+            inject_frame(tgts, n);
         }
+        step_10ms();
+    }
+    mission_deliver_get_status(&st);
+    assert(!saw_search_align_6e && seen_div_in_app_6e && !lost_div_in_app_6e);
+    assert(st.shift_retries == 0U);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabs(y_push_6e - 155.0) < 42.0);
+    assert(motion_history_get_base_yaw_anchor(&anc_rad, NULL, NULL) && fabsf(anc_rad) < 0.001f);
+
+    /* 近距错半区起步（x_perp=690 mm，剩余跑道不足 50 mm）：前置导引后无缝切 ALIGN_DIV -> SHIFT 兜底。 */
+    reset_sim(760.0, -140.0, 0.0, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    motion_history_set_base_yaw_anchor(0.0f, sim_ms);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    double y_push_6e_near = 999.0;
+    for (unsigned step = 0U; step < 2200U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        if (cur.state == DELIVER_PUSHING && y_push_6e_near > 100.0) { y_push_6e_near = sim_y_mm; }
         if (step % 4U == 0U)
         {
             vision_target_t tgts[4];
@@ -1155,11 +1206,12 @@ static void test_base_squaring_anchor_and_skew_orbit(void)
         }
         step_10ms();
     }
-    assert(learned_in_approach);
-    assert(fabsf(atan2f(sinf(anc_rad), cosf(anc_rad))) < 0.08f);
+    mission_deliver_get_status(&st);
+    assert(st.shift_retries >= 1U);
+    assert(st.state == DELIVER_IDLE && st.result == DELIVER_RES_OK);
+    assert(fabs(y_push_6e_near - 155.0) < 42.0);
 
-    /* 6f. 侧翼斜瞄防误锁：无锚点时从 (300, +380) 以 -20° 斜向正瞄隔板逼近基地，
-     *     隔板投影宽度超窄度门槛，RETURN_APPROACH 期间绝不得把 -20° 误锁为基地法线。 */
+    /* 6f. 无锚点回巢绝不私自建锚，且仍能正常完成投递。 */
     reset_sim(300.0, 380.0, -0.35, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
     for (unsigned step = 0U; step < 300U && mission_deliver_is_active(); step++)
@@ -1836,10 +1888,10 @@ int main(void)
     test_repush_on_residual_and_first_trip_verify_fail();
     test_safety_sentinels_and_external_stop();
     test_m2_m3_m4_end_to_end_deliver_auto();
-    test_base_squaring_anchor_and_skew_orbit();
+    test_base_squaring_and_slot_guidance();
     test_anchor_anti_poison_shift_abs_yaw_and_unanchored_verify();
     test_repush_bounce_bound_and_direct_stop_metrics();
     assert(critical == 0U);
-    puts("PASS: mission_deliver (H1-H4, square turn, skew orbit, anti-poison anchor, abs-yaw shift, unanchored verify, repush bounce, direct stop metrics, M2+M3+M4 auto)");
+    puts("PASS: mission_deliver (H1-H4, parallel prepare, slot guidance zero-shift, flank/shift fallback, square turn, read-only anchor, abs-yaw shift, unanchored verify, repush bounce, direct stop metrics, M2+M3+M4 auto)");
     return 0;
 }

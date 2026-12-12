@@ -16,13 +16,13 @@ typedef enum
 typedef enum
 {
     DELIVER_IDLE = 0U,
-    DELIVER_PREPARE,            /* 等停稳 + 云台 P0 稳定 (400ms) + 闭爪到位 (350ms) */
+    DELIVER_PREPARE,            /* 等停稳 + 闭爪到位（大角锚点转身并行抬头，否则等 P0 云台稳定） */
     DELIVER_SEARCH_ANCHOR_TURN, /* 持有效 yaw_own_base 时 200°/s 快转指向本方基地 */
-    DELIVER_SEARCH_SCAN,        /* 静止快检 + 高速扫描本方 *_base 框（连见 2 帧早停） */
-    DELIVER_SEARCH_ALIGN,       /* 扫描早停后对正本方基地中心方位角 */
-    DELIVER_RETURN_APPROACH,    /* 600 mm/s 比例方位纠偏回基地 + 对方基地/蓝块双哨兵 */
+    DELIVER_SEARCH_SCAN,        /* 静止快检 + 高速扫描本方 *_base 框（小角直入半区回巢） */
+    DELIVER_SEARCH_ALIGN,       /* 仅大偏角或旋扫早停后转向目标半区入场方向 */
+    DELIVER_RETURN_APPROACH,    /* 600 mm/s 起推前置点连续 vw 导引回半区 + 对方基地/蓝块双哨兵 */
     DELIVER_SQUARE_TURN,        /* H2 入口正对基地：按 yaw_own_base 200°/s 原地转正 */
-    DELIVER_ALIGN_DIVIDER,      /* H2：220 mm/s 匀速/静止 3 帧中值读取贴地隔板 + 锚点刷新 */
+    DELIVER_ALIGN_DIVIDER,      /* H2：220 mm/s 匀速/静止 3 帧中值读取贴地隔板并校核横偏 */
     DELIVER_SHIFT_TURN,         /* 闭爪三步平移 1：原地转向 ±θ */
     DELIVER_SHIFT_DRIVE,        /* 闭爪三步平移 2：300 mm/s 定距平移（或过近先倒车） */
     DELIVER_SHIFT_RESTORE,      /* 闭爪三步平移 3：原地回正 ∓θ */
@@ -75,7 +75,6 @@ typedef struct
     bool turn_away;
     bool first_trip_unlocked;
     uint8_t shift_retries;
-    uint8_t skew_retries;
     uint8_t repush_count;
     uint8_t verify_in_slot_hits;
     uint8_t verify_residual_hits;

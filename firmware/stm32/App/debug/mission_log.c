@@ -360,8 +360,7 @@ static void record_deliver_transition(uint32_t now_ms, uint32_t dwell_ms, uint8_
                         (s->anchor_valid ? LOG_DEL_FLAG_ANC_OK : 0U) |
                         (push_phase ? LOG_DEL_FLAG_PUSH_PHASE : 0U) |
                         prof_bits);
-    e.u8[0] = (uint8_t)((clamp_u4(s->deliver.shift_retries) << 4) |
-                        clamp_u4(s->deliver.skew_retries));
+    e.u8[0] = (uint8_t)(clamp_u4(s->deliver.shift_retries) << 4);
     e.u8[1] = s->deliver.repush_count;
     e.u8[2] = (uint8_t)((clamp_u4(s->deliver.verify_in_slot_hits) << 4) |
                         clamp_u4(s->deliver.verify_residual_hits));
@@ -692,20 +691,19 @@ void mission_log_format_entry(const mission_log_entry_t *e, char *out, size_t ca
         const mission_deliver_profile_t prof =
             (mission_deliver_profile_t)((e->flags >> 4) & 0x03U);
         const unsigned shift = (unsigned)((e->u8[0] >> 4) & 0x0FU);
-        const unsigned skew = (unsigned)(e->u8[0] & 0x0FU);
         const unsigned in_hits = (unsigned)((e->u8[2] >> 4) & 0x0FU);
         const unsigned resid_hits = (unsigned)(e->u8[2] & 0x0FU);
         if ((mission_deliver_state_t)e->new_state == DELIVER_IDLE)
         {
             snprintf(out, capacity,
                      "LOG #%04lu t=%lu +%lums DEL %s->IDLE res=%s prof=%s unl=%u rep=%u "
-                     "sh=%u sk=%u act=%d sld=%d tot=%d in=%u rsd=%u\r\n",
+                     "sh=%u act=%d sld=%d tot=%d in=%u rsd=%u\r\n",
                      (unsigned long)e->seq, (unsigned long)e->ts_ms, (unsigned long)e->dwell_ms,
                      mission_deliver_state_name((mission_deliver_state_t)e->old_state),
                      mission_deliver_result_name((mission_deliver_result_t)e->result),
                      mission_deliver_profile_name(prof),
                      (e->flags & LOG_DEL_FLAG_UNLOCKED) != 0U ? 1U : 0U,
-                     (unsigned)e->u8[1], shift, skew,
+                     (unsigned)e->u8[1], shift,
                      (int)e->v[1], (int)e->v[2], (int)e->v[3], in_hits, resid_hits);
         }
         else if ((e->flags & LOG_DEL_FLAG_PUSH_PHASE) != 0U)
@@ -724,13 +722,13 @@ void mission_log_format_entry(const mission_log_entry_t *e, char *out, size_t ca
         {
             snprintf(out, capacity,
                      "LOG #%04lu t=%lu +%lums DEL %s->%s prof=%s div=%d,%d ey=%d r=%d "
-                     "sh=%u sk=%u yaw=%+dd anc=%u:%+dd\r\n",
+                     "sh=%u yaw=%+dd anc=%u:%+dd\r\n",
                      (unsigned long)e->seq, (unsigned long)e->ts_ms, (unsigned long)e->dwell_ms,
                      mission_deliver_state_name((mission_deliver_state_t)e->old_state),
                      mission_deliver_state_name((mission_deliver_state_t)e->new_state),
                      mission_deliver_profile_name(prof),
                      (int)e->v[0], (int)e->v[1], (int)e->v[2], (int)e->v[3],
-                     shift, skew, (int)e->v[4],
+                     shift, (int)e->v[4],
                      (e->flags & LOG_DEL_FLAG_ANC_OK) != 0U ? 1U : 0U, (int)e->v[5]);
         }
         break;

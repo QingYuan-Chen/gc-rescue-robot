@@ -26,8 +26,6 @@ static void enter_align_divider(bool wait_brake_release, uint32_t now_ms)
     deliver_ctx.align_samples = 0U;
     deliver_ctx.align_write_idx = 0U;
     deliver_ctx.align_miss_frames = 0U;
-    deliver_ctx.anchor_confirm_frames = 0U;
-    memset(deliver_ctx.align_r_valid_buf, 0, sizeof(deliver_ctx.align_r_valid_buf));
     deliver_enter_state(DELIVER_ALIGN_DIVIDER, now_ms);
 }
 
@@ -60,7 +58,7 @@ static void start_near_backup(uint32_t now_ms)
     start_backup_drive(DELIVER_BACKUP_SHIFT_MM, false, now_ms);
 }
 
-/* 统一调度三步平移 / 斜视绕正 / 侧翼横移（所有入口统一走 deliver_step_turn_plan 释轮启转）。 */
+/* 统一调度三步平移 / 侧翼横移（所有入口统一走 deliver_step_turn_plan 释轮启转）。 */
 static void start_shift_sequence(bool has_abs_yaw, float target_yaw_rad, float restore_yaw_rad,
                                  float turn_deg, float drive_mm, float restore_deg,
                                  bool currently_moving, uint32_t now_ms)
@@ -78,18 +76,6 @@ static void start_shift_sequence(bool has_abs_yaw, float target_yaw_rad, float r
     deliver_ctx.shift_restore_deg = restore_deg;
     deliver_turn_prepare(DELIVER_SHIFT_TURN, has_abs_yaw, false, target_yaw_rad, turn_deg,
                          DELIVER_SHIFT_TURN_DEADBAND_DEG, false, now_ms);
-}
-
-static void start_skew_orbit_sequence(float x_div_now_mm, float rel_pos, uint32_t now_ms)
-{
-    deliver_ctx.status.skew_retries++;
-    /* 无锚点时 r 严重偏离 0.50（r>0.70 在 +Y 侧看偏右，需向 -Y 绕正；r<0.30 反之）。 */
-    const float sign_to_normal = (rel_pos > 0.50f) ? -1.0f : 1.0f;
-    const float out_deg = (x_div_now_mm < 560.0f) ? 90.0f : 70.0f;
-    const float back_deg = out_deg + 15.0f;
-    const float drive_mm = mission_clampf(x_div_now_mm * 0.35f, 160.0f, 240.0f);
-    start_shift_sequence(false, 0.0f, 0.0f, sign_to_normal * out_deg, drive_mm,
-                         -sign_to_normal * back_deg, false, now_ms);
 }
 
 /* 极端侧翼先横移再转正：转至平行基地墙 (yaw_own_base ± 90°) 横移到半区正前方再转正。 */
@@ -159,10 +145,6 @@ static void dispatch_align_action(deliver_align_brake_action_t action, uint32_t 
     case ALIGN_BRAKE_TO_SQUARE:
         deliver_enter_align_or_square(false, now_ms);
         break;
-    case ALIGN_BRAKE_TO_SKEW:
-        start_skew_orbit_sequence(deliver_ctx.status.divider_x_mm,
-                                  deliver_ctx.status.divider_rel_pos, now_ms);
-        break;
     case ALIGN_BRAKE_TO_BACKUP:
         start_near_backup(now_ms);
         break;
@@ -200,102 +182,7 @@ static void recover_alignment(uint32_t now_ms)
     align_stop_and_then(ALIGN_BRAKE_TO_RECOVER, now_ms);
 }
 
-/* 两级门槛 + 锚点保护门控刷新 yaw_own_base 锚点：
- * 1) 已有有效锚点（如 S1..S4 出发角先验或已建基准）时：
- *    - RETURN_APPROACH 运动回巢期间绝不覆写锚点；
- *    - 仅在 ALIGN_DIVIDER 稳态且当前车身已贴近旧锚点（<=5°）、单次偏差 <=3°、且距上次刷新 >=1000 ms 时，
- *      按 0.25 权重低通微调，阻断多帧连续小步把法线拉偏；
- * 2) 无锚点冷启动（AUTO）：以更严隔板窄度（<=0.11）配居中（±0.06）与方位（<=5°）建锚，防斜视误锁。 */
-void deliver_try_update_base_yaw_anchor(const vision_base_nav_t *nav, uint32_t capture_ms,
-                                        uint32_t now_ms, bool is_approach_window)
-{
-    if (nav == NULL || nav->stage != VISION_BASE_STAGE_DIVIDER_GUIDED || !nav->divider_rel_valid)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    float prior_yaw = 0.0f;
-    uint32_t prior_updated_ms = 0U;
-    const bool has_anchor =
-        motion_history_get_base_yaw_anchor(&prior_yaw, NULL, &prior_updated_ms);
-    if (has_anchor && is_approach_window)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    if (is_approach_window)
-    {
-        if (nav->divider_x_mm < MISSION_DELIVER_ANCHOR_WIN_MIN_X_MM ||
-            nav->divider_x_mm > MISSION_DELIVER_ANCHOR_WIN_MAX_X_MM)
-        {
-            deliver_ctx.anchor_confirm_frames = 0U;
-            return;
-        }
-        motion_history_status_t mh;
-        motion_history_get_status(&mh);
-        if (fabsf(mh.omega_meas_dps) > MISSION_DELIVER_ANCHOR_MAX_OMEGA_DPS ||
-            fabsf(deliver_ctx.approach_last_omega) > MISSION_DELIVER_ANCHOR_MAX_OMEGA_DPS)
-        {
-            deliver_ctx.anchor_confirm_frames = 0U;
-            return;
-        }
-    }
-
-    const float div_w_max = has_anchor ? MISSION_DELIVER_ANCHOR_DIV_W_RATIO_MAX
-                                       : MISSION_DELIVER_ANCHOR_COLD_DIV_W_RATIO_MAX;
-    const float rel_tol =
-        has_anchor ? MISSION_DELIVER_ANCHOR_REL_TOL : MISSION_DELIVER_ANCHOR_COLD_REL_TOL;
-    const float bearing_tol =
-        has_anchor ? MISSION_DELIVER_ANCHOR_BEARING_DEG : MISSION_DELIVER_ANCHOR_COLD_BEARING_DEG;
-    if (!isfinite(nav->divider_width_ratio) || nav->divider_width_ratio <= 0.0f ||
-        nav->divider_width_ratio > div_w_max || fabsf(nav->divider_rel_pos - 0.50f) > rel_tol ||
-        fabsf(nav->divider_bearing_deg) > bearing_tol)
-    {
-        deliver_ctx.anchor_confirm_frames = 0U;
-        return;
-    }
-
-    if (deliver_ctx.anchor_confirm_frames < MISSION_DELIVER_ANCHOR_CONFIRM_FRAMES)
-    {
-        deliver_ctx.anchor_confirm_frames++;
-    }
-    if (deliver_ctx.anchor_confirm_frames < MISSION_DELIVER_ANCHOR_CONFIRM_FRAMES)
-    {
-        return;
-    }
-
-    heading_get_status(&deliver_work.heading);
-    if (!deliver_work.heading.valid)
-    {
-        return;
-    }
-    float bearing_now_deg = nav->divider_bearing_deg;
-    (void)motion_history_compensate_bearing(capture_ms, now_ms, nav->divider_bearing_deg,
-                                            &bearing_now_deg);
-    const float yaw_cand_rad = deliver_work.heading.yaw_rad + bearing_now_deg * MISSION_DEG_TO_RAD;
-    if (!has_anchor)
-    {
-        motion_history_set_base_yaw_anchor(yaw_cand_rad, now_ms);
-        return;
-    }
-
-    const float body_err_deg = fabsf(
-        mission_wrap_deg_180((deliver_work.heading.yaw_rad - prior_yaw) * MISSION_RAD_TO_DEG));
-    const float diff_rad = mission_wrap_pi(yaw_cand_rad - prior_yaw);
-    const float diff_deg = fabsf(diff_rad * MISSION_RAD_TO_DEG);
-    if (body_err_deg <= MISSION_DELIVER_SQUARE_RECHECK_DEG &&
-        diff_deg <= MISSION_DELIVER_ANCHOR_TRIM_MAX_DEG &&
-        (uint32_t)(now_ms - prior_updated_ms) >= MISSION_DELIVER_ANCHOR_TRIM_MIN_MS)
-    {
-        const float trimmed =
-            mission_wrap_pi(prior_yaw + MISSION_DELIVER_ANCHOR_TRIM_GAIN * diff_rad);
-        motion_history_set_base_yaw_anchor(trimmed, now_ms);
-    }
-}
-
-/* 切入隔板对齐前优先执行“正对基地”校验：若已有 yaw_own_base 且当前航向偏差 > 3.5°，
+/* 切入隔板对齐前优先执行“正对基地”校验：若已有出发区 yaw_own_base 且当前航向偏差 > 3.5°，
  * 先刹停并以 200°/s 原地转正到基地法线方向，避免斜向切入隔板与紫色斜坡。 */
 void deliver_enter_align_or_square(bool currently_moving, uint32_t now_ms)
 {
@@ -351,21 +238,26 @@ bool deliver_try_enter_align_fov_safe(float dx_now_mm, float dy_now_mm, bool cur
     const float x_perp = dx_now_mm * c - dy_now_mm * s;
     const float y_perp = dx_now_mm * s + dy_now_mm * c;
 
-    if (dx_now_mm > MISSION_DELIVER_ALIGN_ENTER_X_MM && x_perp > MISSION_DELIVER_ALIGN_ENTER_X_MM)
+    const float x_eff = (x_perp > 200.0f) ? x_perp : 200.0f;
+    const bool fov_ok_after_square =
+        (fabsf(y_perp) <= MISSION_DELIVER_SQUARE_FOV_RATIO * x_eff);
+
+    /* 极端侧翼（转正后隔板将出 P0 视野）：在 760 mm 内直接切平行侧翼横移至目标半区正前，不等到 640 mm。 */
+    if (!fov_ok_after_square && x_perp <= MISSION_DELIVER_FLANK_TRAVERSE_X_MM)
+    {
+        start_flank_traverse_sequence(anchor_yaw, deliver_work.heading.yaw_rad, y_perp,
+                                      currently_moving, now_ms);
+        return true;
+    }
+
+    if (x_perp > MISSION_DELIVER_ALIGN_ENTER_X_MM)
     {
         return false;
     }
 
-    const float x_eff = (x_perp > 200.0f) ? x_perp : 200.0f;
-    if (fabsf(y_perp) <= MISSION_DELIVER_SQUARE_FOV_RATIO * x_eff)
+    if (fov_ok_after_square)
     {
         deliver_enter_align_or_square(currently_moving, now_ms);
-        return true;
-    }
-    if (x_perp <= MISSION_DELIVER_FLANK_TRAVERSE_X_MM)
-    {
-        start_flank_traverse_sequence(anchor_yaw, deliver_work.heading.yaw_rad, y_perp,
-                                      currently_moving, now_ms);
         return true;
     }
     return false;
@@ -485,8 +377,6 @@ void deliver_step_align_divider(uint32_t now_ms)
     }
     deliver_ctx.align_miss_frames = 0U;
 
-    deliver_try_update_base_yaw_anchor(&deliver_work.nav, capture_ms, now_ms, false);
-
     float dx_now = deliver_work.nav.divider_x_mm;
     float dy_now = deliver_work.nav.divider_y_mm;
     (void)motion_history_compensate_point(capture_ms, now_ms, deliver_work.nav.divider_x_mm,
@@ -496,9 +386,6 @@ void deliver_step_align_divider(uint32_t now_ms)
     const uint8_t widx = deliver_ctx.align_write_idx;
     deliver_ctx.align_xref_buf[widx] = dx_now + s_now;
     deliver_ctx.align_y_buf[widx] = dy_now;
-    deliver_ctx.align_r_valid_buf[widx] = deliver_work.nav.divider_rel_valid;
-    deliver_ctx.align_r_buf[widx] = deliver_work.nav.divider_rel_pos;
-    deliver_ctx.align_w_ratio_buf[widx] = deliver_work.nav.divider_width_ratio;
     deliver_ctx.align_write_idx = (uint8_t)((widx + 1U) % MISSION_DELIVER_ALIGN_FRAMES);
     if (deliver_ctx.align_samples < MISSION_DELIVER_ALIGN_FRAMES)
     {
@@ -518,42 +405,13 @@ void deliver_step_align_divider(uint32_t now_ms)
     const float x_div_now = deliver_repush_bound_clamp(x_ref_med - s_now, s_now, &x_ref_med);
     const float y_div_now = mission_median3f(deliver_ctx.align_y_buf[0], deliver_ctx.align_y_buf[1],
                                              deliver_ctx.align_y_buf[2]);
-    const bool r_all_valid = deliver_ctx.align_r_valid_buf[0] && deliver_ctx.align_r_valid_buf[1] &&
-                             deliver_ctx.align_r_valid_buf[2];
-    const float r_med = r_all_valid
-                            ? mission_median3f(deliver_ctx.align_r_buf[0],
-                                               deliver_ctx.align_r_buf[1],
-                                               deliver_ctx.align_r_buf[2])
-                            : deliver_ctx.status.divider_rel_pos;
-    const float w_ratio_med = r_all_valid
-                                  ? mission_median3f(deliver_ctx.align_w_ratio_buf[0],
-                                                     deliver_ctx.align_w_ratio_buf[1],
-                                                     deliver_ctx.align_w_ratio_buf[2])
-                                  : deliver_work.nav.divider_width_ratio;
 
-    /* 1) 对正基地保障 A：与起推口统一 3.5° 航向门限，避免 3.5°~5° 巡航到起点才被临门拦回。 */
+    /* 对正基地保障：与起推口统一 3.5° 航向门限，避免 3.5°~5° 巡航到起点才被临门拦回。 */
     float yaw_delta_deg = 0.0f;
-    if (deliver_get_anchor_yaw_err_deg(NULL, &yaw_delta_deg))
+    if (deliver_get_anchor_yaw_err_deg(NULL, &yaw_delta_deg) &&
+        fabsf(yaw_delta_deg) > MISSION_DELIVER_SQUARE_TURN_DEADBAND_DEG)
     {
-        if (fabsf(yaw_delta_deg) > MISSION_DELIVER_SQUARE_TURN_DEADBAND_DEG)
-        {
-            align_stop_and_then(ALIGN_BRAKE_TO_SQUARE, now_ms);
-            return;
-        }
-    }
-    /* 2) 对正基地保障 B：无锚点且 3 帧中值 r 或隔板宽占比明显斜视时先绕正再平移。 */
-    else if (r_all_valid &&
-             (fabsf(r_med - 0.50f) > MISSION_DELIVER_SKEW_REL_MAX ||
-              (w_ratio_med > MISSION_DELIVER_ANCHOR_DIV_W_RATIO_MAX &&
-               fabsf(r_med - 0.50f) > MISSION_DELIVER_ANCHOR_REL_TOL)) &&
-             deliver_ctx.status.skew_retries < MISSION_DELIVER_MAX_SKEW_RETRIES)
-    {
-        taskENTER_CRITICAL();
-        deliver_ctx.status.divider_x_mm = x_div_now;
-        deliver_ctx.status.divider_y_mm = y_div_now;
-        deliver_ctx.status.divider_rel_pos = r_med;
-        taskEXIT_CRITICAL();
-        align_stop_and_then(ALIGN_BRAKE_TO_SKEW, now_ms);
+        align_stop_and_then(ALIGN_BRAKE_TO_SQUARE, now_ms);
         return;
     }
 

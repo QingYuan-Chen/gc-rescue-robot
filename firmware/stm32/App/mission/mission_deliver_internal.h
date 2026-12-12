@@ -32,7 +32,6 @@ typedef enum
     ALIGN_BRAKE_TO_SHIFT,
     ALIGN_BRAKE_TO_BACKUP,
     ALIGN_BRAKE_TO_SQUARE,
-    ALIGN_BRAKE_TO_SKEW,
     ALIGN_BRAKE_TO_RECOVER
 } deliver_align_brake_action_t;
 
@@ -80,12 +79,8 @@ typedef struct
     uint8_t align_write_idx;
     uint8_t align_miss_frames;
     uint8_t divider_recoveries;
-    uint8_t anchor_confirm_frames;
     float align_xref_buf[MISSION_DELIVER_ALIGN_FRAMES];
     float align_y_buf[MISSION_DELIVER_ALIGN_FRAMES];
-    bool align_r_valid_buf[MISSION_DELIVER_ALIGN_FRAMES];
-    float align_r_buf[MISSION_DELIVER_ALIGN_FRAMES];
-    float align_w_ratio_buf[MISSION_DELIVER_ALIGN_FRAMES];
 
     bool shift_backup_only;
     bool shift_has_abs_yaw;
@@ -152,9 +147,7 @@ void deliver_step_search_scan(uint32_t now_ms);
 void deliver_step_search_align(uint32_t now_ms);
 void deliver_step_return_approach(uint32_t now_ms);
 
-/* H2 贴地隔板对齐、FOV 安全转正与侧移自愈（定义于 mission_deliver_align.c） */
-void deliver_try_update_base_yaw_anchor(const vision_base_nav_t *nav, uint32_t capture_ms,
-                                        uint32_t now_ms, bool is_approach_window);
+/* H2 贴地隔板对齐、FOV 安全转正与侧移兜底（定义于 mission_deliver_align.c） */
 void deliver_enter_align_or_square(bool currently_moving, uint32_t now_ms);
 bool deliver_try_enter_align_fov_safe(float dx_now_mm, float dy_now_mm, bool currently_moving,
                                       uint32_t now_ms);

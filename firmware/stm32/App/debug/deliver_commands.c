@@ -68,7 +68,7 @@ static void report_deliver(char *response, size_t capacity)
     const bool anchor_ok = motion_history_get_base_yaw_anchor(&anchor_rad, NULL, NULL);
 
     snprintf(response, capacity,
-             "OK deliver state=%s res=%s auto=%s prof=%s first=%u unl=%u repush=%u shift=%u skew=%u "
+             "OK deliver state=%s res=%s auto=%s prof=%s first=%u unl=%u repush=%u shift=%u "
              "div=%ld,%ld ey=%ld r=%ld trig=%ld act=%ld slide=%ld tot=%ld "
              "in=%u resid=%u anc=%u:%ld ms=%lu\r\n",
              mission_deliver_state_name(st.state),
@@ -79,7 +79,6 @@ static void report_deliver(char *response, size_t capacity)
              st.first_trip_unlocked ? 1U : 0U,
              (unsigned)st.repush_count,
              (unsigned)st.shift_retries,
-             (unsigned)st.skew_retries,
              cli_round_l(st.divider_x_mm),
              cli_round_l(st.divider_y_mm),
              cli_round_l(st.lateral_err_mm),
