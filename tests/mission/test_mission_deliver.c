@@ -1789,6 +1789,44 @@ static void test_repush_bounce_bound_and_direct_stop_metrics(void)
     char cmd_extra[] = "deliver set v_supply 300 extra";
     assert(deliver_commands_execute(cmd_extra, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "ERR deliver set") != NULL);
+
+    /* 8c. deliver set scan_w 合法范围（30..130）与静止 2 帧无基地提前起转扫描校验。 */
+    char cmd_dsw_ok[] = "deliver set scan_w 115";
+    assert(deliver_commands_execute(cmd_dsw_ok, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK deliver cfg") != NULL && strstr(resp, "scan_w=115") != NULL);
+
+    char cmd_dsw_bad[] = "deliver set scan_w 150";
+    assert(deliver_commands_execute(cmd_dsw_bad, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR deliver set") != NULL);
+
+    reset_sim(400.0, 0.0, SIM_PI, SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
+    assert(mission_deliver_start(DELIVER_PROFILE_SUPPLY, true, false, false, false, sim_ms));
+    uint32_t scan_enter_ms = 0U;
+    uint32_t spin_start_ms = 0U;
+    for (unsigned step = 0U; step < 300U && mission_deliver_is_active(); step++)
+    {
+        mission_deliver_status_t cur;
+        mission_deliver_get_status(&cur);
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (cur.state == DELIVER_SEARCH_SCAN && scan_enter_ms == 0U)
+        {
+            scan_enter_ms = sim_ms;
+        }
+        if (scan_enter_ms > 0U && ch.mode == CHASSIS_VW && fabsf(ch.omega_deg_s) > 90.0f)
+        {
+            spin_start_ms = sim_ms;
+            break;
+        }
+        if (step % 4U == 0U)
+        {
+            inject_frame(NULL, 0U);
+        }
+        step_10ms();
+    }
+    assert(scan_enter_ms > 0U && spin_start_ms > 0U);
+    assert((spin_start_ms - scan_enter_ms) <= 130U);
+    mission_deliver_abort();
 }
 
 int main(void)

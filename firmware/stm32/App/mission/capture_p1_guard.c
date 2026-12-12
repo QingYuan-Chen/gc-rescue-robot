@@ -133,13 +133,13 @@ void capture_p1_build_policy(bool first_trip, const capture_p1_ring_config_t *ri
     if (first_trip)
     {
         *out = (capture_p1_policy_t){
-            .req_pre_frames = MISSION_CAPTURE_PRE_FRAMES,
-            .guard_hits = 1U,
+            .req_pre_frames = MISSION_CAPTURE_PRE_FRAMES_FIRST,
+            .guard_hits = MISSION_CAPTURE_FIRST_GUARD_HITS,
             .pre_blue_max_x_mm = cfg.ring_cx_mm + cfg.blue_rx_mm,
             .sweep_blue_base_x_mm = cfg.ring_cx_mm + cfg.blue_rx_mm,
             .drive_blue_extra_x_mm = 20.0f,
             .drive_comp_extra_x_mm = 20.0f,
-            .blue_half_y_mm = cfg.blue_ry_mm + MISSION_CAPTURE_BLUE_MARGIN_MM,
+            .blue_half_y_mm = MISSION_CAPTURE_FIRST_BLUE_HALF_Y_MM,
             .blue_x_margin_mm = MISSION_CAPTURE_BLUE_MARGIN_MM,
             .comp_half_y_mm = MISSION_CAPTURE_COMPANION_HALF_Y_MM,
             .comp_sweep_base_x_mm = cfg.ring_cx_mm + cfg.ring_rx_mm + MISSION_CAPTURE_BLUE_MARGIN_MM

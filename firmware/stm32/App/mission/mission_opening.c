@@ -24,7 +24,8 @@ static mission_opening_config_t default_config(void)
         .bump_clear_mm = MISSION_OPENING_BUMP_CLEAR_MM,
         .obs_dist_mm = MISSION_OPENING_DIST_MM,
         .obs_stop_x_mm = MISSION_OPENING_OBS_STOP_X_MM,
-        .obs_corridor_y_mm = MISSION_OPENING_OBS_CORRIDOR_Y_MM
+        .obs_corridor_y_mm = MISSION_OPENING_OBS_CORRIDOR_Y_MM,
+        .scan_omega_dps = MISSION_FIRST_SCAN_OMEGA_DPS
     };
 }
 
@@ -64,7 +65,9 @@ static bool config_valid(const mission_opening_config_t *c)
         isfinite(c->obs_stop_x_mm) && c->obs_stop_x_mm >= 260.0f &&
         c->obs_stop_x_mm <= 900.0f &&
         isfinite(c->obs_corridor_y_mm) && c->obs_corridor_y_mm >= 80.0f &&
-        c->obs_corridor_y_mm <= 400.0f;
+        c->obs_corridor_y_mm <= 400.0f &&
+        isfinite(c->scan_omega_dps) && c->scan_omega_dps >= 20.0f &&
+        c->scan_omega_dps <= 120.0f;
     if (!bounds_ok)
     {
         return false;
@@ -126,9 +129,11 @@ bool opening_require_wheels_released(uint32_t now_ms)
 
 void opening_start_approach_first(uint32_t now_ms)
 {
-    /* 首趟严格模式：交接给 approach_p0 后锁点期仍复用 mission_select_first_trip_green() 过滤。 */
-    if (!approach_p0_start_first_trip(MISSION_V_APPROACH_MM_S, opening_ctx.status.team_is_red,
-                                      now_ms))
+    /* 首趟严格模式：携扫描 Hint 交接给 approach_p0，锁点期仍强制经 mission_select_first_trip_green_hint() 过滤。 */
+    const approach_p0_target_hint_t *hint =
+        opening_ctx.pending_hint.valid ? &opening_ctx.pending_hint : NULL;
+    if (!approach_p0_start_first_trip_hint(hint, MISSION_V_APPROACH_MM_S,
+                                           opening_ctx.status.team_is_red, now_ms))
     {
         opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
         return;
@@ -151,19 +156,19 @@ static void enter_retry_back(bool to_deliver, bool close_after_back, uint32_t no
 {
     mission_retry_back_init(&opening_ctx.retry_back, to_deliver, close_after_back,
                             OPENING_RETRY_BACK_MM, OPENING_RETRY_DRIVE_TIMEOUT_MS);
-    opening_ctx.scan_align_cycles = 0U;
+    opening_ctx.pending_hint.valid = false;
     opening_set_state(OPENING_RETRY_BACK, now_ms);
 }
 
 static void retry_or_fail_first_trip(bool need_backup, bool to_deliver, bool close_after_back,
                                      uint32_t now_ms)
 {
+    opening_ctx.pending_hint.valid = false;
     if (opening_ctx.status.retries < MISSION_FIRST_MAX_RETRIES)
     {
         taskENTER_CRITICAL();
         opening_ctx.status.retries++;
         taskEXIT_CRITICAL();
-        opening_ctx.scan_align_cycles = 0U;
         if (need_backup)
         {
             enter_retry_back(to_deliver, close_after_back, now_ms);
@@ -186,6 +191,7 @@ static void step_approach(uint32_t now_ms)
     }
     approach_p0_status_t ap;
     approach_p0_get_status(&ap);
+    opening_ctx.pending_hint.valid = false;
     if (ap.result == APPROACH_P0_RES_ABORTED)
     {
         opening_publish_finish(OPENING_RES_ABORTED, now_ms);

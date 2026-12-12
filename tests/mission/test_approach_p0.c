@@ -1088,6 +1088,69 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
     assert(sim_brake_stop_count >= 1U);
 }
 
+/* ======================== 13. 首趟两段式 +35 mm 蓝块走廊、1450 mm 两跳逼近与严格 Hint ======================== */
+static void test_first_trip_two_stage_two_hop_and_hint(void)
+{
+    /* 13a. 首趟两段式 +35 mm 蓝块走廊：爪侧无关蓝块 (560, 105) 放行，前铲宽体段蓝块 (260, 95) 拦截。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_first_trip(500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 650.0, 0.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 560.0, 105.0, &tgts[n])) { n++; }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_status_t st;
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+
+    /* 13b. 首趟 1450 mm 远距孤立绿块：自动两跳抵近停入重叠带。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    const double far_wx = 1450.0;
+    const double far_wy = 80.0;
+    const approach_p0_target_hint_t hint = {
+        .valid = true,
+        .class_id = VISION_CLASS_GREEN_CUBE,
+        .capture_mask = VISION_MASK_GREEN_ONLY,
+        .pick_kind = MISSION_PICK_GREEN_SINGLE,
+        .has_abs_yaw = true,
+        .target_yaw_rad = atan2f((float)far_wy, (float)far_wx),
+        .expected_range_mm = hypotf((float)far_wx, (float)far_wy)
+    };
+    assert(approach_p0_start_first_trip_hint(&hint, 500.0f, true, sim_ms));
+    unsigned lock_entries = 0U;
+    approach_p0_state_t prev_st = APPROACH_P0_IDLE;
+    for (unsigned step = 0U; step < 900U && approach_p0_is_active(); step++)
+    {
+        approach_p0_status_t cur;
+        approach_p0_get_status(&cur);
+        if (cur.state == APPROACH_P0_LOCKING && prev_st != APPROACH_P0_LOCKING)
+        {
+            lock_entries++;
+        }
+        prev_st = cur.state;
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, far_wx, far_wy, &t))
+            {
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(lock_entries >= 2U);
+    assert(fabs(hypot(far_wx - sim_x_mm, far_wy - sim_y_mm) - (double)MISSION_APPROACH_OVERLAP_X_MM) < 35.0);
+}
+
 int main(void)
 {
     test_full_closed_loop_and_cli();
@@ -1102,7 +1165,8 @@ int main(void)
     test_overlap_blue_and_vision_timeout_brakes();
     test_unlocked_hint_and_two_stage_corridor();
     test_two_hop_unified_corridor_and_blur_tolerance();
+    test_first_trip_two_stage_two_hop_and_hint();
     assert(critical == 0U);
-    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, hint, two-hop, unified corridor, blur tolerance, CLI)");
+    puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, hint, two-hop, unified corridor, first-trip, blur tolerance, CLI)");
     return 0;
 }

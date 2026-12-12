@@ -784,10 +784,8 @@ static void step_post_verify(uint32_t now_ms)
         return;
     }
 
-    /* 首趟保持 3 帧最大值严控防漏检多块；解锁后绿/黑/橙同区计数用 3 帧中位数消除单帧反光抖裂误松爪。 */
-    const uint8_t g = ctx.status.first_trip
-                          ? ctx.vote_green
-                          : median3_u8(ctx.verify_green[0], ctx.verify_green[1], ctx.verify_green[2]);
+    /* 绿块计数统一采用 3 帧中位数消除单帧反光抖裂误松爪；首趟黑/橙异类仍取 3 帧最大值保持一票否决。 */
+    const uint8_t g = median3_u8(ctx.verify_green[0], ctx.verify_green[1], ctx.verify_green[2]);
     const uint8_t k = ctx.status.first_trip
                           ? ctx.vote_black
                           : median3_u8(ctx.verify_black[0], ctx.verify_black[1], ctx.verify_black[2]);

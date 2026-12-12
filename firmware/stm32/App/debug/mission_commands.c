@@ -163,9 +163,10 @@ static void report_config(char *response, size_t capacity)
     mission_opening_config_t c;
     mission_opening_get_config(&c);
     snprintf(response, capacity,
-             "OK mission cfg v_bump=%ld bump_clear=%ld obs_dist=%ld obs_stop=%ld obs_y=%ld\r\n",
+             "OK mission cfg v_bump=%ld bump_clear=%ld obs_dist=%ld obs_stop=%ld obs_y=%ld scan_w=%ld\r\n",
              cli_round_l(c.v_bump_mm_s), cli_round_l(c.bump_clear_mm), cli_round_l(c.obs_dist_mm),
-             cli_round_l(c.obs_stop_x_mm), cli_round_l(c.obs_corridor_y_mm));
+             cli_round_l(c.obs_stop_x_mm), cli_round_l(c.obs_corridor_y_mm),
+             cli_round_l(c.scan_omega_dps));
 }
 
 static bool execute_set(const char *param, const char *val_str, const char *extra,
@@ -175,7 +176,7 @@ static bool execute_set(const char *param, const char *val_str, const char *extr
     if (param == NULL || val_str == NULL || extra != NULL || !cli_parse_float(val_str, &val))
     {
         snprintf(response, capacity,
-                 "ERR mission set; params: v_bump|bump_clear|obs_dist|obs_stop|obs_y <val>\r\n");
+                 "ERR mission set; params: v_bump|bump_clear|obs_dist|obs_stop|obs_y|scan_w <val>\r\n");
         return true;
     }
 
@@ -186,6 +187,7 @@ static bool execute_set(const char *param, const char *val_str, const char *extr
     else if (strcmp(param, "obs_dist") == 0) { c.obs_dist_mm = val; }
     else if (strcmp(param, "obs_stop") == 0) { c.obs_stop_x_mm = val; }
     else if (strcmp(param, "obs_y") == 0) { c.obs_corridor_y_mm = val; }
+    else if (strcmp(param, "scan_w") == 0) { c.scan_omega_dps = val; }
     else
     {
         snprintf(response, capacity, "ERR unknown mission param\r\n");

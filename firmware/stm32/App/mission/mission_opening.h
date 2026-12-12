@@ -13,7 +13,7 @@ typedef enum
     OPENING_TO_CENTER,     /* 不停车无缝 600 mm/s 续冲中心观察点 + 早停哨兵 */
     OPENING_WAIT_OBS_STOP, /* 等停稳保持闭爪，预留 M7 侧向破簇插槽 */
     OPENING_OBS_CONFIRM,   /* 中心观察点闭爪静止连读 2 帧首趟孤立单绿块 */
-    OPENING_OBS_SCAN,      /* 正前方无孤立绿块时闭爪稳态 45°/s 扫描早停 */
+    OPENING_OBS_SCAN,      /* 正前方无孤立绿块时闭爪稳态高速扫描早停 */
     OPENING_SCAN_ALIGN,    /* 转向对准选中的孤立单绿块 */
     OPENING_APPROACH,      /* 串联 M2 approach_p0（首趟严格隔离单绿） */
     OPENING_CAPTURE,       /* 串联 M3 capture_p1（first_trip=true 严格单绿） */
@@ -38,6 +38,7 @@ typedef struct
     float obs_dist_mm;
     float obs_stop_x_mm;
     float obs_corridor_y_mm;
+    float scan_omega_dps;
 } mission_opening_config_t;
 
 typedef struct

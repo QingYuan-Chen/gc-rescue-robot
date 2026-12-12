@@ -682,6 +682,9 @@ static void test_off_axis_scan_cli_and_estop(void)
     double g_wx = 60.0, g_wy = 620.0;
     bool carried = false;
     bool saw_scan = false;
+    bool direct_scan_to_approach = false;
+    bool saw_align_3a = false;
+    mission_opening_state_t prev_ost = OPENING_IDLE;
 
     char cmd_go[] = "mission first s3 nobump";
     assert(mission_commands_execute(cmd_go, sim_ms, resp, sizeof(resp)));
@@ -692,6 +695,12 @@ static void test_off_axis_scan_cli_and_estop(void)
         mission_opening_status_t ost;
         mission_opening_get_status(&ost);
         if (ost.state == OPENING_OBS_SCAN) { saw_scan = true; }
+        if (saw_scan && ost.state == OPENING_SCAN_ALIGN) { saw_align_3a = true; }
+        if (prev_ost == OPENING_OBS_SCAN && ost.state == OPENING_APPROACH)
+        {
+            direct_scan_to_approach = true;
+        }
+        prev_ost = ost.state;
         if (!carried && ost.state == OPENING_CAPTURE &&
             sim_servo.gripper_state == SERVO_GRIPPER_CLOSED &&
             hypot(g_wx - sim_x_mm, g_wy - sim_y_mm) < 220.0)
@@ -727,7 +736,7 @@ static void test_off_axis_scan_cli_and_estop(void)
 
     mission_opening_status_t st;
     mission_opening_get_status(&st);
-    assert(saw_scan);
+    assert(saw_scan && direct_scan_to_approach && !saw_align_3a);
     assert(st.state == OPENING_IDLE && st.result == OPENING_RES_UNLOCKED && st.unlocked);
 
     /* 3b. 配置门限校验：bump_clear >= obs_dist - 50 及速度/里程组合超 5000 ms 均须被拒收（P2-1）。 */
@@ -870,6 +879,79 @@ static void test_off_axis_scan_cli_and_estop(void)
     assert(stale_in_center && stopped_in_wait && st.obs_early_stopped);
     assert(st.obs_stop_dist_mm < 1100.0f);
     mission_opening_abort();
+
+    /* 3g. 首趟 scan_w 热调校验（20..120 合法、130 拒收）、右偏 -12° 仅一次 SCAN_ALIGN 直进 APPROACH 及 40°/s 动态满圈超时。 */
+    reset_sim(0.0, 0.0, 0.0, ROBOT_MODE_RED);
+    char cmd_sw_ok[] = "mission set scan_w 110";
+    assert(mission_commands_execute(cmd_sw_ok, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK mission cfg") != NULL && strstr(resp, "scan_w=110") != NULL);
+    char cmd_sw_bad[] = "mission set scan_w 130";
+    assert(mission_commands_execute(cmd_sw_bad, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR") != NULL);
+    char cmd_sw_def[] = "mission set scan_w 80";
+    assert(mission_commands_execute(cmd_sw_def, sim_ms, resp, sizeof(resp)));
+
+    assert(mission_opening_start(true, ROBOT_CORNER_AUTO, true, sim_ms));
+    bool saw_scan_3g = false;
+    bool injected_right_3g = false;
+    bool saw_align_3g = false;
+    bool align_direct_to_approach = false;
+    double g_rx = 0.0, g_ry = 0.0;
+    mission_opening_state_t prev_3g = OPENING_IDLE;
+    for (unsigned step = 0U; step < 800U && mission_opening_is_active(); step++)
+    {
+        mission_opening_status_t cur;
+        mission_opening_get_status(&cur);
+        if (cur.state == OPENING_OBS_SCAN)
+        {
+            saw_scan_3g = true;
+            if (!injected_right_3g && sim_act_rpm[1] > 5.0f)
+            {
+                const double tgt_ang = sim_yaw_rad - 12.0 * SIM_DEG_TO_RAD;
+                g_rx = sim_x_mm + 700.0 * cos(tgt_ang);
+                g_ry = sim_y_mm + 700.0 * sin(tgt_ang);
+                injected_right_3g = true;
+            }
+        }
+        if (saw_scan_3g && cur.state == OPENING_SCAN_ALIGN) { saw_align_3g = true; }
+        if (prev_3g == OPENING_SCAN_ALIGN && cur.state == OPENING_APPROACH)
+        {
+            align_direct_to_approach = true;
+            break;
+        }
+        prev_3g = cur.state;
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (injected_right_3g &&
+                make_box_world(sim_servo.gimbal_pose, VISION_CLASS_GREEN_CUBE, g_rx, g_ry, 40.0f, &t))
+            {
+                inject_frame(&t, 1U);
+            }
+            else
+            {
+                inject_frame(NULL, 0U);
+            }
+        }
+        step_10ms();
+    }
+    assert(saw_scan_3g && injected_right_3g && saw_align_3g && align_direct_to_approach);
+    mission_opening_abort();
+    for (unsigned k = 0U; k < 40U && mission_opening_is_active(); k++) { step_10ms(); }
+
+    /* 低速热调 40°/s 时动态超时自动放宽，应完整转满 360° 后才报 NO_GREEN。 */
+    reset_sim(0.0, 0.0, 0.0, ROBOT_MODE_RED);
+    char cmd_sw_40[] = "mission set scan_w 40";
+    assert(mission_commands_execute(cmd_sw_40, sim_ms, resp, sizeof(resp)));
+    assert(mission_opening_start(true, ROBOT_CORNER_AUTO, true, sim_ms));
+    for (unsigned step = 0U; step < 1200U && mission_opening_is_active(); step++)
+    {
+        if (step % 4U == 0U) { inject_frame(NULL, 0U); }
+        step_10ms();
+    }
+    mission_opening_get_status(&st);
+    assert(st.state == OPENING_IDLE && st.result == OPENING_RES_NO_GREEN);
+    assert(fabs(sim_yaw_rad) >= 2.0 * SIM_PI - 0.15);
 }
 
 int main(void)

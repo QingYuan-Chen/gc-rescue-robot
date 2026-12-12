@@ -106,11 +106,12 @@ static bool approach_compensate_pt(void *user_ctx, float x_in_mm, float y_in_mm,
                                            out_x_mm, out_y_mm);
 }
 
-/* 统一 P0 预检与行进态蓝块走廊检测：首趟采用单段 125 mm 走廊，解锁态复用两段式阶梯走廊（+25 mm），
- * 行进态传入 compensate=true 扣除视觉运动延迟，彻底收口原两套重复实现。 */
+/* 统一 P0 预检与行进态蓝块走廊检测：手动默认单段 125 mm 走廊，首趟（+35 mm）与解锁态（+25 mm）共用两段式阶梯走廊，
+ * 行进态传入 compensate=true 扣除视觉运动延迟，彻底收口静/动断层。 */
 static bool check_approach_blue_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
                                        uint32_t now_ms, float ray_angle_rad, float dist_mm,
-                                       bool unlocked, bool compensate, uint32_t capture_ms)
+                                       bool two_stage, float margin_mm, bool compensate,
+                                       uint32_t capture_ms)
 {
     if (snap == NULL || !snap->fresh)
     {
@@ -124,11 +125,11 @@ static bool check_approach_blue_hazard(const vision_snapshot_t *snap, const serv
         .transform_fn = compensate ? approach_compensate_pt : NULL,
         .transform_ctx = compensate ? &comp_ctx : NULL
     };
-    if (unlocked)
+    if (two_stage)
     {
-        q.body_max_x_mm = dist_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
+        q.body_max_x_mm = dist_mm + MISSION_VEHICLE_SHOVEL_X_MM + margin_mm;
         q.body_half_y_mm = MISSION_VEHICLE_BODY_HALF_Y_MM;
-        q.claw_max_x_mm = dist_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
+        q.claw_max_x_mm = dist_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + margin_mm;
         q.claw_half_y_mm = MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM;
         q.bottom_clip_min_x_mm = 260.0f;
     }
@@ -372,10 +373,22 @@ static void step_locking(uint32_t now_ms)
     float cand_y_mm = 0.0f;
     if (ctx.first_trip)
     {
-        /* 首趟模式锁点强制复用首趟孤立单绿块过滤，防止视野内更近的非孤立/禁区绿块夺权。 */
-        if (!mission_select_first_trip_green(&work_snap, &servo, now_ms, ctx.status.team_is_red,
-                                             VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
-                                             &work_first_sel))
+        /* 首趟模式锁点强制复用首趟定向隔离单绿过滤；携有效 Hint 时优先锚定同一合法单绿，绝不绕过安全过滤。 */
+        float exp_bearing_deg = 0.0f;
+        if (ctx.hint.valid && ctx.hint.has_abs_yaw)
+        {
+            heading_get_status(&work_heading);
+            if (work_heading.valid)
+            {
+                exp_bearing_deg = mission_wrap_deg_180(
+                    (ctx.hint.target_yaw_rad - work_heading.yaw_rad) * MISSION_RAD_TO_DEG);
+            }
+        }
+        if (!mission_select_first_trip_green_hint(&work_snap, &servo, now_ms,
+                                                  ctx.status.team_is_red,
+                                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE,
+                                                  ctx.hint.valid, exp_bearing_deg,
+                                                  ctx.hint.expected_range_mm, &work_first_sel))
         {
             return;
         }
@@ -446,8 +459,10 @@ static void step_locking(uint32_t now_ms)
     ctx.status.locked_class_id = cand_class_id;
     ctx.status.lock_samples = (uint8_t)(idx + 1U);
 
-    const uint8_t req_frames = ctx.unlocked_mode ? MISSION_APPROACH_LOCK_FRAMES_UNLOCKED
-                                                 : MISSION_APPROACH_LOCK_FRAMES;
+    const uint8_t req_frames =
+        ctx.unlocked_mode
+            ? MISSION_APPROACH_LOCK_FRAMES_UNLOCKED
+            : (ctx.first_trip ? MISSION_APPROACH_LOCK_FRAMES_FIRST : MISSION_APPROACH_LOCK_FRAMES);
     if (ctx.status.lock_samples < req_frames)
     {
         return;
@@ -462,8 +477,9 @@ static void step_locking(uint32_t now_ms)
     const float r0 = hypotf(x0, y0);
     const float turn_rad = atan2f(y0, x0);
     const float turn_deg = turn_rad * MISSION_RAD_TO_DEG;
+    const bool two_stage = (ctx.unlocked_mode || ctx.first_trip);
     float raw_drive_mm = r0 - MISSION_APPROACH_OVERLAP_X_MM;
-    if (ctx.unlocked_mode && !ctx.two_hop_pending &&
+    if (two_stage && !ctx.two_hop_pending &&
         raw_drive_mm > MISSION_APPROACH_TWO_HOP_TRIG_MM)
     {
         /* 远距（> 1350 mm）采用两跳：首跳先抵近至 600 mm 精测带（单跳 <= 1350 mm，稳低于 5000 ms 上限），再自动重锁短冲。 */
@@ -489,17 +505,18 @@ static void step_locking(uint32_t now_ms)
     ctx.status.remaining_mm = drive_mm;
     taskEXIT_CRITICAL();
 
-    /* 启动前安全预检：首趟维持 125 mm 单段严控；解锁态与选块/行进共用两段式阶梯走廊（+25 mm）。 */
+    /* 启动前安全预检：手动默认维持 125 mm 单段严控；首趟（+35 mm）与解锁态（+25 mm）与选块共用两段式阶梯走廊。 */
     if (drive_mm > MISSION_APPROACH_MIN_DRIVE_MM ||
         fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG)
     {
         const float ray_rad =
-            (ctx.unlocked_mode || fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG) ? turn_rad
-                                                                                       : 0.0f;
+            (two_stage || fabsf(turn_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG) ? turn_rad : 0.0f;
         const float pre_dist =
-            ctx.unlocked_mode ? drive_mm : (drive_mm + MISSION_APPROACH_OVERLAP_X_MM + 40.0f);
+            two_stage ? drive_mm : (drive_mm + MISSION_APPROACH_OVERLAP_X_MM + 40.0f);
+        const float margin_mm = ctx.unlocked_mode ? MISSION_CORRIDOR_UNLOCKED_MARGIN_MM
+                                                  : MISSION_FIRST_CORRIDOR_MARGIN_MM;
         if (check_approach_blue_hazard(&work_snap, &servo, now_ms, ray_rad, pre_dist,
-                                       ctx.unlocked_mode, false, 0U))
+                                       two_stage, margin_mm, false, 0U))
         {
             publish_finish(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
             return;
@@ -644,11 +661,14 @@ static void step_driving(uint32_t now_ms)
         return;
     }
 
-    /* 哨兵 1：蓝块走廊侵入（首趟保持 125 mm 单段严控；解锁态先扣除视觉运动延迟，再用与选块完全一致的 +25 mm 两段式包络）。 */
+    /* 哨兵 1：蓝块走廊侵入（手动保持 125 mm 单段；首趟 +35 mm / 解锁 +25 mm 均先扣除视觉运动延迟并用两段式包络）。 */
+    const bool two_stage = (ctx.unlocked_mode || ctx.first_trip);
+    const float margin_mm = ctx.unlocked_mode ? MISSION_CORRIDOR_UNLOCKED_MARGIN_MM
+                                              : MISSION_FIRST_CORRIDOR_MARGIN_MM;
     const float drv_dist =
-        ctx.unlocked_mode ? rem : (rem + MISSION_APPROACH_OVERLAP_X_MM + 60.0f);
+        two_stage ? rem : (rem + MISSION_APPROACH_OVERLAP_X_MM + 60.0f);
     if (check_approach_blue_hazard(&work_snap, &servo, now_ms, 0.0f, drv_dist,
-                                   ctx.unlocked_mode, ctx.unlocked_mode, capture_ms))
+                                   two_stage, margin_mm, two_stage, capture_ms))
     {
         trigger_brake_and_wait(APPROACH_P0_RES_BLUE_HAZARD, now_ms);
         return;
@@ -847,7 +867,7 @@ static bool start_internal(uint8_t class_mask, float v_mm_s, bool team_is_red, b
     {
         ctx.unlocked_opts = *unlocked_opts;
     }
-    if (unlocked_mode && hint != NULL && hint->valid)
+    if ((unlocked_mode || first_trip) && hint != NULL && hint->valid)
     {
         ctx.hint = *hint;
     }
@@ -879,7 +899,14 @@ bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint3
 
 bool approach_p0_start_first_trip(float v_mm_s, bool team_is_red, uint32_t now_ms)
 {
-    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, false, NULL, NULL, now_ms);
+    return approach_p0_start_first_trip_hint(NULL, v_mm_s, team_is_red, now_ms);
+}
+
+bool approach_p0_start_first_trip_hint(const approach_p0_target_hint_t *hint, float v_mm_s,
+                                       bool team_is_red, uint32_t now_ms)
+{
+    return start_internal(VISION_MASK_GREEN_ONLY, v_mm_s, team_is_red, true, false, NULL, hint,
+                          now_ms);
 }
 
 bool approach_p0_start_unlocked(const mission_select_unlocked_opts_t *opts, float v_mm_s,

@@ -9,7 +9,7 @@
 #define MATCH_CLOSE_TIMEOUT_MS 1000U
 #define MATCH_REPOS_DRIVE_TIMEOUT_MS 3500U
 #define MATCH_UNSTICK_DRIVE_TIMEOUT_MS 2000U
-#define MATCH_SCAN_DIRECT_MIN_BEARING_DEG (-5.0f)
+#define MATCH_SCAN_DIRECT_MIN_BEARING_DEG (-8.0f)
 #define MATCH_REPOS_MIN_PROGRESS_MM 150.0f
 
 static void save_pending_hint(const mission_select_unlocked_result_t *sel, bool has_abs_yaw,
@@ -167,10 +167,12 @@ void match_step_scan_field(uint32_t now_ms)
     servo_status_t servo;
     servo_get_status(&servo);
 
+    const uint32_t scan_timeout_ms =
+        mission_calc_spin_scan_timeout_ms(match_ctx.cfg.scan_omega_dps);
     const mission_spin_scan_state_t spin = mission_spin_scan_step(
         &match_ctx.spin_scan, &match_ctx.wheel_wait, &match_ctx.frame, &servo,
         match_ctx.cfg.scan_omega_dps, MATCH_CLOSE_TIMEOUT_MS + 1000U,
-        MISSION_MATCH_SCAN_TIMEOUT_MS, now_ms, &match_work.chassis, &match_work.wheel,
+        scan_timeout_ms, now_ms, &match_work.chassis, &match_work.wheel,
         &match_work.heading, &match_work.snap);
     if (spin == MISSION_SPIN_WAIT_START)
     {

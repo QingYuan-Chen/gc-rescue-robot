@@ -65,6 +65,7 @@ typedef struct
     uint32_t scan_dwell_start_ms;
     uint32_t last_vw_ms;
     uint8_t scan_hit_frames;
+    uint8_t scan_dwell_misses;
     float approach_last_omega;
     float approach_last_v;
     uint8_t approach_lost_frames;

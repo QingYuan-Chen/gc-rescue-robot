@@ -6,19 +6,33 @@
 #include <math.h>
 #include <stddef.h>
 
-#define OPENING_CONFIRM_TIMEOUT_MS 1200U
-#define OPENING_CONFIRM_MAX_MISSES 4U
+#define OPENING_CONFIRM_TIMEOUT_MS 600U
+#define OPENING_CONFIRM_MAX_MISSES 2U
 #define OPENING_CLOSE_TIMEOUT_MS 1000U
-#define OPENING_MAX_SCAN_CYCLES 4U
+#define OPENING_SCAN_DIRECT_MIN_BEARING_DEG (-8.0f)
 
-static void enter_obs_confirm(bool after_align, uint32_t now_ms)
+static void save_pending_hint(const mission_select_result_t *sel, bool has_abs_yaw,
+                              float abs_yaw_rad)
+{
+    opening_ctx.pending_hint = (approach_p0_target_hint_t){
+        .valid = true,
+        .class_id = VISION_CLASS_GREEN_CUBE,
+        .capture_mask = VISION_MASK_GREEN_ONLY,
+        .pick_kind = MISSION_PICK_GREEN_SINGLE,
+        .has_abs_yaw = has_abs_yaw,
+        .target_yaw_rad = abs_yaw_rad,
+        .expected_range_mm = sel->geo.range_mm
+    };
+}
+
+static void enter_obs_confirm(uint32_t now_ms)
 {
     /* 全程保持闭爪搜寻与对准（仅在 M3 P1 抓块和 M4 基地释放时张爪），防物块卡入爪臂近车身间隙。 */
     mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     mission_frame_sync(&opening_ctx.frame, now_ms, &opening_work.snap);
     opening_ctx.confirm_hits = 0U;
     opening_ctx.confirm_misses = 0U;
-    opening_ctx.confirm_after_align = after_align;
+    opening_ctx.pending_hint.valid = false;
     opening_set_state(OPENING_OBS_CONFIRM, now_ms);
 }
 
@@ -35,8 +49,9 @@ void opening_enter_obs_scan(uint32_t now_ms)
     mission_servo_prepare(SERVO_GIMBAL_SEARCH, SERVO_GRIPPER_CLOSED);
     mission_frame_sync(&opening_ctx.frame, now_ms, &opening_work.snap);
     opening_ctx.scan_hits = 0U;
+    opening_ctx.pending_hint.valid = false;
     mission_spin_scan_reset(&opening_ctx.spin_scan, now_ms);
-    /* 先在 opening_step_obs_scan 中等底盘彻底释放且 P0 + 闭爪稳态后再启动 45°/s 扫描，消除切档盲区与 CHASSIS_ERR。 */
+    /* 先在 opening_step_obs_scan 中等底盘彻底释放且 P0 + 闭爪稳态后再启动扫描，消除切档盲区与 CHASSIS_ERR。 */
     opening_set_state(OPENING_OBS_SCAN, now_ms);
 }
 
@@ -175,7 +190,7 @@ void opening_step_wait_obs_stop(uint32_t now_ms)
         return;
     }
     /* M7 侧向破簇插槽预留在此处：M5/M6 默认保持闭爪直接进入中心观察点严格首趟选块。 */
-    enter_obs_confirm(false, now_ms);
+    enter_obs_confirm(now_ms);
 }
 
 void opening_step_obs_confirm(uint32_t now_ms)
@@ -185,12 +200,6 @@ void opening_step_obs_confirm(uint32_t now_ms)
     if ((uint32_t)(now_ms - opening_ctx.status.state_enter_ms) >=
         (OPENING_CONFIRM_TIMEOUT_MS + OPENING_CLOSE_TIMEOUT_MS))
     {
-        if (opening_ctx.confirm_after_align &&
-            opening_ctx.scan_align_cycles >= OPENING_MAX_SCAN_CYCLES)
-        {
-            opening_publish_finish(OPENING_RES_NO_GREEN, now_ms);
-            return;
-        }
         opening_enter_obs_scan(now_ms);
         return;
     }
@@ -209,22 +218,15 @@ void opening_step_obs_confirm(uint32_t now_ms)
         opening_ctx.confirm_misses = 0U;
         if (opening_ctx.confirm_hits >= MISSION_FIRST_CONFIRM_FRAMES)
         {
-            /* 若选中的孤立绿块明显偏离中轴，先原地转正再交给首趟严格版 approach_p0。 */
-            if (!opening_ctx.confirm_after_align &&
-                fabsf(opening_work.sel.geo.bearing_deg) > MISSION_FIRST_ALIGN_DEADBAND_DEG)
-            {
-                heading_get_status(&opening_work.heading);
-                const bool has_abs = opening_work.heading.valid;
-                const float abs_yaw =
-                    has_abs ? (opening_work.heading.yaw_rad +
-                               opening_work.sel.geo.bearing_deg * MISSION_DEG_TO_RAD)
-                            : 0.0f;
-                enter_scan_align(opening_work.sel.geo.bearing_deg, has_abs, abs_yaw, now_ms);
-            }
-            else
-            {
-                opening_start_approach_first(now_ms);
-            }
+            /* 静止视野内已连采 2 帧合法单绿：携 Hint 直进首趟 approach_p0，由 P0 完成唯一一次精转直冲。 */
+            heading_get_status(&opening_work.heading);
+            const bool has_abs = opening_work.heading.valid;
+            const float abs_yaw =
+                has_abs ? (opening_work.heading.yaw_rad +
+                           opening_work.sel.geo.bearing_deg * MISSION_DEG_TO_RAD)
+                        : 0.0f;
+            save_pending_hint(&opening_work.sel, has_abs, abs_yaw);
+            opening_start_approach_first(now_ms);
         }
         return;
     }
@@ -233,12 +235,6 @@ void opening_step_obs_confirm(uint32_t now_ms)
     opening_ctx.confirm_misses++;
     if (opening_ctx.confirm_misses >= OPENING_CONFIRM_MAX_MISSES)
     {
-        if (opening_ctx.confirm_after_align &&
-            opening_ctx.scan_align_cycles >= OPENING_MAX_SCAN_CYCLES)
-        {
-            opening_publish_finish(OPENING_RES_NO_GREEN, now_ms);
-            return;
-        }
         opening_enter_obs_scan(now_ms);
     }
 }
@@ -248,10 +244,11 @@ void opening_step_obs_scan(uint32_t now_ms)
     servo_status_t servo;
     servo_get_status(&servo);
 
+    const uint32_t scan_timeout_ms = mission_calc_spin_scan_timeout_ms(opening_ctx.cfg.scan_omega_dps);
     const mission_spin_scan_state_t spin = mission_spin_scan_step(
         &opening_ctx.spin_scan, &opening_ctx.wheel_wait, &opening_ctx.frame, &servo,
-        MISSION_FIRST_SCAN_OMEGA_DPS, OPENING_CLOSE_TIMEOUT_MS + 1000U,
-        MISSION_FIRST_SCAN_TIMEOUT_MS, now_ms, &opening_work.chassis, &opening_work.wheel,
+        opening_ctx.cfg.scan_omega_dps, OPENING_CLOSE_TIMEOUT_MS + 1000U,
+        scan_timeout_ms, now_ms, &opening_work.chassis, &opening_work.wheel,
         &opening_work.heading, &opening_work.snap);
     if (spin == MISSION_SPIN_WAIT_START)
     {
@@ -296,9 +293,17 @@ void opening_step_obs_scan(uint32_t now_ms)
             const bool has_abs = opening_work.heading.valid;
             const float abs_yaw =
                 has_abs ? (opening_work.heading.yaw_rad + bearing_now * MISSION_DEG_TO_RAD) : 0.0f;
-            opening_ctx.scan_align_cycles++;
+            save_pending_hint(&opening_work.sel, has_abs, abs_yaw);
             chassis_brake_stop();
-            enter_scan_align(bearing_now, has_abs, abs_yaw, now_ms);
+            /* CCW 扫描中目标在 bearing >= -5° 时制动后稳留视场内，携 Hint 直进 P0；偏右 (< -5°) 仅转正一次后直进 P0。 */
+            if (bearing_now >= OPENING_SCAN_DIRECT_MIN_BEARING_DEG)
+            {
+                opening_start_approach_first(now_ms);
+            }
+            else
+            {
+                enter_scan_align(bearing_now, has_abs, abs_yaw, now_ms);
+            }
         }
     }
     else
@@ -326,5 +331,5 @@ void opening_step_scan_align(uint32_t now_ms)
         opening_publish_finish(OPENING_RES_CHASSIS_ERR, now_ms);
         return;
     }
-    enter_obs_confirm(true, now_ms);
+    opening_start_approach_first(now_ms);
 }

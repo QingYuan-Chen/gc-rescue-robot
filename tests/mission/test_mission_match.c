@@ -744,6 +744,14 @@ static void test_cli_and_guard(void)
     assert(!cli_guard_allows_when_busy("mission run unlocked 60"));
     assert(!cli_guard_allows_when_busy("mission match set scan_w 40"));
 
+    strcpy(line, "mission match set scan_w 110");
+    assert(mission_commands_execute(line, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "OK mission match cfg") != NULL && strstr(resp, "scan_w=110") != NULL);
+
+    strcpy(line, "mission match set scan_w 130");
+    assert(mission_commands_execute(line, sim_ms, resp, sizeof(resp)));
+    assert(strstr(resp, "ERR") != NULL);
+
     strcpy(line, "mission match set scan_w 40");
     assert(mission_commands_execute(line, sim_ms, resp, sizeof(resp)));
     assert(strstr(resp, "OK mission match cfg") != NULL && strstr(resp, "scan_w=40") != NULL);

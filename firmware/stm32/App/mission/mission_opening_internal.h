@@ -8,6 +8,7 @@
 #include "config/mission_config.h"
 #include "config/vision_calib_config.h"
 #include "config/vision_config.h"
+#include "mission/approach_p0.h"
 #include "mission/mission_common.h"
 #include "mission/mission_opening.h"
 #include "mission/mission_select.h"
@@ -37,9 +38,8 @@ typedef struct
 
     uint8_t confirm_hits;
     uint8_t confirm_misses;
-    bool confirm_after_align;
-    uint8_t scan_align_cycles;
     uint8_t scan_hits;
+    approach_p0_target_hint_t pending_hint;
 } mission_opening_ctx_t;
 
 /* 仅由 robot_task 单线程读写，静态复用以避免栈帧膨胀。 */

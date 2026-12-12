@@ -87,11 +87,16 @@ typedef struct
 } mission_select_result_t;
 
 /* 首趟“孤立单绿块”第一关硬过滤与择优（无状态纯函数）：
- * 1) 仅选 VISION_CLASS_GREEN_CUBE，通过 vision_geo_project_target()（拦截贴边与合并宽框）且 X <= 1050 mm；
+ * 1) 仅选 VISION_CLASS_GREEN_CUBE，通过 vision_geo_project_target()（拦截贴边与合并宽框）且 X <= 1500 mm；
  * 2) 剔除落在本方基地框内与对方基地框外扩 15% 内的目标；
- * 3) 邻域扫描全帧其他目标（不跳过合并框），要求距任意他块 >= 100 mm、距蓝块 >= 140 mm；
- * 4) 要求车体至目标直线接近走廊（半宽 180 mm）内无任何蓝块；
- * 5) 通过硬过滤的候选中，按 range + k_y * |y| 取最优单绿块。 */
+ * 3) 蓝块三重硬拦截：近距半径 100 mm + P0 两段式走廊（+35 mm 裕量）+ P1 进爪扫掠区（±65 mm）；
+ * 4) 非蓝邻块定向隔离：P0 闭爪前行段（±68 mm）无挡路块 + P1 进爪扫掠区（±62 mm / 后界 +170 mm）无他块；
+ * 5) 通过硬过滤的候选中，若提供有效 Hint 则优先锚定同一合法单绿，否则按 range + k_y * |y| 取最优。 */
+bool mission_select_first_trip_green_hint(const vision_snapshot_t *snap,
+                                          const servo_status_t *servo, uint32_t now_ms,
+                                          bool team_is_red, uint16_t min_score_permille,
+                                          bool has_hint, float exp_bearing_deg,
+                                          float exp_range_mm, mission_select_result_t *out);
 bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_status_t *servo,
                                      uint32_t now_ms, bool team_is_red,
                                      uint16_t min_score_permille, mission_select_result_t *out);

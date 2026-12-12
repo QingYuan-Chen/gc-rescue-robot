@@ -1505,6 +1505,94 @@ static void test_mixed_capture_wedged_vertical_occluded_and_companion_span(void)
     assert(st.load.type == CAPTURE_LOAD_SUPPLY && st.load.green_count == 1U);
 }
 
+/* ======================== 12. 首趟预检 2 帧防抖、闭爪绿块中位数防劈框与异类一票否决 ======================== */
+static void test_first_trip_debounce_green_median_and_strict_veto(void)
+{
+    capture_p1_status_t st;
+
+    /* 12a. 首趟 PRE_SCAN 单帧蓝块噪点闪烁不误拒；闭爪 POST_VERIFY 第 1 帧反光劈成 2 个绿框、
+     *      后 2 帧正常单绿 -> 中位数放行 OK (g=1)。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    bool injected_pre_blue_flicker = false;
+    bool injected_green_split = false;
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[3];
+            uint8_t n = 0U;
+            if (cur.state == CAPTURE_P1_POST_VERIFY)
+            {
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                  118.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                if (!injected_green_split &&
+                    (sim_ms - sim_servo.gripper_changed_ms) >= MISSION_GRIPPER_CLOSE_MS + 100U)
+                {
+                    if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                      132.0f, 18.0f, 40.0f, &tgts[n])) { n++; }
+                    injected_green_split = true;
+                }
+            }
+            else
+            {
+                if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                   210.0, 0.0, 40.0f, &tgts[n])) { n++; }
+                if (cur.state == CAPTURE_P1_PRE_SCAN && !injected_pre_blue_flicker)
+                {
+                    if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                      140.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                    injected_pre_blue_flicker = true;
+                }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(injected_pre_blue_flicker && injected_green_split);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.type == CAPTURE_LOAD_SUPPLY && st.load.green_count == 1U &&
+           st.load.black_count == 0U && st.load.orange_count == 0U && st.load.blue_count == 0U);
+
+    /* 12b. 首趟 POST_VERIFY 仅第 3 帧环内出现黑锥（1/3 帧）：黑/橙仍取最大值一票否决，必须松爪倒车！ */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, true, sim_ms));
+    double x_before_veto = 0.0;
+    for (unsigned step = 0U; step < 600U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (cur.state == CAPTURE_P1_POST_VERIFY) { x_before_veto = sim_x_mm; }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (cur.state == CAPTURE_P1_POST_VERIFY)
+            {
+                if (make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                  118.0f, 0.0f, 40.0f, &tgts[n])) { n++; }
+                if (cur.verify_samples == 2U &&
+                    make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLACK_PYRAMID,
+                                  128.0f, -20.0f, 40.0f, &tgts[n])) { n++; }
+            }
+            else
+            {
+                if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                   205.0, 0.0, 40.0f, &tgts[n])) { n++; }
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_FIRST_TRIP_INVALID);
+    assert(st.load.type == CAPTURE_LOAD_NONE && st.load.black_count == 1U);
+    assert((x_before_veto - sim_x_mm) > 160.0);
+}
+
 int main(void)
 {
     test_first_trip_green_ok();
@@ -1518,7 +1606,8 @@ int main(void)
     test_final_drive_fault_stale_companion_and_stop_timeout();
     test_unlocked_median_ring_bounds_and_prescan_stability();
     test_mixed_capture_wedged_vertical_occluded_and_companion_span();
+    test_first_trip_debounce_green_median_and_strict_veto();
     assert(critical == 0U);
-    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed/wedged/vertical/occluded/span, 340mm, CLI)");
+    puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed/wedged/vertical/occluded/span, first-trip debounce+median+veto, 340mm, CLI)");
     return 0;
 }

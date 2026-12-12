@@ -35,7 +35,7 @@ static bool config_valid(const mission_match_config_t *c)
     return c->match_duration_ms >= MISSION_MATCH_DURATION_MIN_MS &&
            c->match_duration_ms <= MISSION_MATCH_DURATION_MAX_MS &&
            isfinite(c->scan_omega_dps) && c->scan_omega_dps >= 15.0f &&
-           c->scan_omega_dps <= 90.0f &&
+           c->scan_omega_dps <= 120.0f &&
            isfinite(c->repos_v_mm_s) && c->repos_v_mm_s >= 150.0f &&
            c->repos_v_mm_s <= CHASSIS_MAX_LINEAR_SPEED_MM_S &&
            isfinite(c->repos_dist_mm) && c->repos_dist_mm >= 150.0f &&

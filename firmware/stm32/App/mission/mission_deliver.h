@@ -18,7 +18,7 @@ typedef enum
     DELIVER_IDLE = 0U,
     DELIVER_PREPARE,            /* 等停稳 + 云台 P0 稳定 (400ms) + 闭爪到位 (350ms) */
     DELIVER_SEARCH_ANCHOR_TURN, /* 持有效 yaw_own_base 时 200°/s 快转指向本方基地 */
-    DELIVER_SEARCH_SCAN,        /* 静止快检 + 75°/s 扫描本方 *_base 框（连见 2 帧早停） */
+    DELIVER_SEARCH_SCAN,        /* 静止快检 + 高速扫描本方 *_base 框（连见 2 帧早停） */
     DELIVER_SEARCH_ALIGN,       /* 扫描早停后对正本方基地中心方位角 */
     DELIVER_RETURN_APPROACH,    /* 600 mm/s 比例方位纠偏回基地 + 对方基地/蓝块双哨兵 */
     DELIVER_SQUARE_TURN,        /* H2 入口正对基地：按 yaw_own_base 200°/s 原地转正 */
@@ -61,6 +61,7 @@ typedef struct
     float repush_extra_mm;
     float residual_extra_x_mm;
     float wheel_safe_mm;
+    float scan_omega_dps;
 } mission_deliver_config_t;
 
 typedef struct

@@ -170,6 +170,7 @@ mission_wheel_release_t mission_wait_wheels_released(mission_wheel_wait_t *wait,
 bool mission_has_opp_base_hazard(const vision_base_nav_t *nav);
 
 /* 旋转扫描微执行器：统一释轮/P0 闭爪稳态等待、100 ms vw 续发、50 ms 中止防抖与 360° 满圈/超时刹停。 */
+uint32_t mission_calc_spin_scan_timeout_ms(float omega_dps);
 void mission_spin_scan_reset(mission_spin_scan_t *scan, uint32_t now_ms);
 mission_spin_scan_state_t mission_spin_scan_step(
     mission_spin_scan_t *scan, mission_wheel_wait_t *wheel_wait, mission_frame_tracker_t *frame,

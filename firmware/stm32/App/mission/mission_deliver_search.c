@@ -9,7 +9,8 @@
 #define DELIVER_PREPARE_TIMEOUT_MS 1500U
 #define DELIVER_VW_CMD_MS 500U
 #define DELIVER_VW_REFRESH_MS 100U
-#define DELIVER_SCAN_DWELL_MS 220U
+#define DELIVER_SCAN_DWELL_MS 120U
+#define DELIVER_SCAN_DWELL_MAX_MISSES 2U
 #define DELIVER_SCAN_HIT_FRAMES 2U
 #define DELIVER_ANCHOR_TURN_DEADBAND_DEG 8.0f
 #define DELIVER_ALIGN_DEADBAND_DEG 5.0f
@@ -32,6 +33,7 @@ void deliver_enter_search_scan(uint32_t now_ms)
     deliver_ctx.scan_wait_release = true;
     deliver_ctx.scan_dwell_start_ms = now_ms;
     deliver_ctx.scan_hit_frames = 0U;
+    deliver_ctx.scan_dwell_misses = 0U;
     deliver_enter_state(DELIVER_SEARCH_SCAN, now_ms);
 }
 
@@ -104,6 +106,7 @@ void deliver_step_search_scan(uint32_t now_ms)
         }
         deliver_ctx.scan_wait_release = false;
         deliver_ctx.scan_dwell_start_ms = now_ms;
+        deliver_ctx.scan_dwell_misses = 0U;
         mission_frame_sync(&deliver_ctx.frame, now_ms, &deliver_work.snap);
     }
 
@@ -117,7 +120,7 @@ void deliver_step_search_scan(uint32_t now_ms)
         }
         if ((uint32_t)(now_ms - deliver_ctx.last_vw_ms) >= DELIVER_VW_REFRESH_MS)
         {
-            if (!chassis_start_vw(0.0f, MISSION_DELIVER_SCAN_OMEGA_DPS, DELIVER_VW_CMD_MS))
+            if (!chassis_start_vw(0.0f, deliver_ctx.cfg.scan_omega_dps, DELIVER_VW_CMD_MS))
             {
                 deliver_trigger_abort_brake(DELIVER_RES_CHASSIS_ERR, now_ms);
                 return;
@@ -127,7 +130,7 @@ void deliver_step_search_scan(uint32_t now_ms)
     }
     else if ((uint32_t)(now_ms - deliver_ctx.scan_dwell_start_ms) >= DELIVER_SCAN_DWELL_MS)
     {
-        if (!chassis_start_vw(0.0f, MISSION_DELIVER_SCAN_OMEGA_DPS, DELIVER_VW_CMD_MS))
+        if (!chassis_start_vw(0.0f, deliver_ctx.cfg.scan_omega_dps, DELIVER_VW_CMD_MS))
         {
             deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
             return;
@@ -151,8 +154,23 @@ void deliver_step_search_scan(uint32_t now_ms)
     if (!deliver_work.nav.own_base_seen)
     {
         deliver_ctx.scan_hit_frames = 0U;
+        if (!deliver_ctx.scan_spinning)
+        {
+            deliver_ctx.scan_dwell_misses++;
+            if (deliver_ctx.scan_dwell_misses >= DELIVER_SCAN_DWELL_MAX_MISSES)
+            {
+                if (!chassis_start_vw(0.0f, deliver_ctx.cfg.scan_omega_dps, DELIVER_VW_CMD_MS))
+                {
+                    deliver_publish_finish(DELIVER_RES_CHASSIS_ERR, now_ms);
+                    return;
+                }
+                deliver_ctx.scan_spinning = true;
+                deliver_ctx.last_vw_ms = now_ms;
+            }
+        }
         return;
     }
+    deliver_ctx.scan_dwell_misses = 0U;
 
     /* 静止快检阶段若已直见近距贴地隔板，经 FOV 安全门控校验后再切正对/隔板对齐。 */
     if (!deliver_ctx.scan_spinning && deliver_work.nav.stage == VISION_BASE_STAGE_DIVIDER_GUIDED &&

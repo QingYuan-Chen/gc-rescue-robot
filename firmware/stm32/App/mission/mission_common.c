@@ -281,6 +281,16 @@ bool mission_has_opp_base_hazard(const vision_base_nav_t *nav)
             nav->opp_base_bottom_x_mm < MISSION_APPROACH_OPP_BASE_MIN_X_MM);
 }
 
+uint32_t mission_calc_spin_scan_timeout_ms(float omega_dps)
+{
+    const float w = fabsf(omega_dps);
+    if (!isfinite(w) || w < 15.0f)
+    {
+        return 25000U;
+    }
+    return (uint32_t)(360000.0f / w + 0.5f) + MISSION_SCAN_TIMEOUT_EXTRA_MS;
+}
+
 void mission_spin_scan_reset(mission_spin_scan_t *scan, uint32_t now_ms)
 {
     if (scan == NULL)

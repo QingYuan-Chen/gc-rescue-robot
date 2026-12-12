@@ -104,11 +104,11 @@ int main(void)
         assert(res.has_target && res.target_index == 1U && res.reason == MISSION_SELECT_OK);
     }
 
-    /* 2. 近处合并宽绿块（85 mm）必须被单块宽度门限拦截，改选远处单绿块。 */
+    /* 2. 近处合并宽绿块（85 mm）必须被单块宽度门限拦截，改选远处无挡路单绿块。 */
     {
         vision_target_t tgts[2] = {
             make_obj(VISION_CLASS_GREEN_CUBE, 450.0f, 0.0f, 85.0f),
-            make_obj(VISION_CLASS_GREEN_CUBE, 720.0f, 140.0f, 40.0f)
+            make_obj(VISION_CLASS_GREEN_CUBE, 720.0f, 220.0f, 40.0f)
         };
         vision_snapshot_t snap = make_snap(tgts, 2U);
         assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
@@ -128,16 +128,22 @@ int main(void)
         assert(res.reason == MISSION_SELECT_ERR_REJECTED_ISOLATION && res.rejected_isolation == 1U);
     }
 
-    /* 4. 蓝块距候选绿块 < 140 mm -> 蓝块淘汰。 */
+    /* 4. 蓝块距候选绿块 < 100 mm -> 蓝块淘汰；旁侧 125 mm（走廊外且距绿块 > 100 mm）-> 放行。 */
     {
         vision_target_t tgts[2] = {
             make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
-            make_obj(VISION_CLASS_BLUE_CUBE, 620.0f, 120.0f, 40.0f)
+            make_obj(VISION_CLASS_BLUE_CUBE, 620.0f, 95.0f, 40.0f)
         };
         vision_snapshot_t snap = make_snap(tgts, 2U);
         assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
                                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
         assert(res.reason == MISSION_SELECT_ERR_REJECTED_BLUE && res.rejected_blue == 1U);
+
+        tgts[1] = make_obj(VISION_CLASS_BLUE_CUBE, 620.0f, 125.0f, 40.0f);
+        snap = make_snap(tgts, 2U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.target_index == 0U);
     }
 
     /* 5. 蓝块挡在接近走廊内（X=380, Y=+120 位于到 (780, 0) 的 180 mm 半宽走廊内）-> 拦截；
@@ -489,7 +495,83 @@ int main(void)
         assert(ures.rejected_base_zone == 1U);
     }
 
+    /* 19. 首趟定向进爪隔离、P0 闭爪前向阻挡、远距 1400 mm 放行与严格安全 Hint。 */
+    {
+        /* 19a. 侧旁 95 mm 无关黑锥（底边内缘 75 > 62 mm，旧 100 mm 大圆误杀）应放行。 */
+        vision_target_t side_ok[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, 95.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(side_ok, 2U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.target_index == 0U);
+
+        /* 19b. 正前方 320 mm 挡路橙块（P0 闭爪前行段 ±68 mm 必撞）必须拦截。 */
+        vision_target_t front_blk[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 700.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 380.0f, 0.0f, 40.0f)
+        };
+        snap = make_snap(front_blk, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_ISOLATION);
+
+        /* 19c. 正后方 50 mm 伴生块（落在进爪后界 +70 mm 内）拦截；后方 95 mm 放行。 */
+        vision_target_t rear_blk[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f)
+        };
+        snap = make_snap(rear_blk, 2U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.reason == MISSION_SELECT_ERR_REJECTED_ISOLATION);
+
+        rear_blk[1] = make_obj(VISION_CLASS_ORANGE_CUBE, 695.0f, 0.0f, 40.0f);
+        snap = make_snap(rear_blk, 2U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.target_index == 0U);
+
+        /* 19d. 1400 mm 远距孤立绿块放行（旧 1050 mm 拒收）；1600 mm 超限拒绝。 */
+        vision_target_t far_g = make_obj(VISION_CLASS_GREEN_CUBE, 1400.0f, 0.0f, 40.0f);
+        snap = make_snap(&far_g, 1U);
+        assert(mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+        assert(res.has_target && res.geo.x_mm > 1350.0f);
+
+        vision_target_t too_far_g = make_obj(VISION_CLASS_GREEN_CUBE, 1600.0f, 0.0f, 40.0f);
+        snap = make_snap(&too_far_g, 1U);
+        assert(!mission_select_first_trip_green(&snap, &servo_p0, now_ms, true,
+                                                VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &res));
+
+        /* 19e. 首趟 Hint 优先锁定同位合法单绿，但绝不绕过隔离/蓝块安全过滤。 */
+        vision_target_t two_greens[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 520.0f, -150.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 760.0f, 160.0f, 40.0f)
+        };
+        snap = make_snap(two_greens, 2U);
+        const float hint_brg = atan2f(160.0f, 760.0f) * (180.0f / 3.14159265f);
+        const float hint_rng = hypotf(760.0f, 160.0f);
+        assert(mission_select_first_trip_green_hint(&snap, &servo_p0, now_ms, true,
+                                                    VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, true,
+                                                    hint_brg, hint_rng, &res));
+        assert(res.has_target && res.target_index == 1U);
+
+        /* 在被 Hint 的绿块旁紧贴放一颗黑锥：Hint 必须被硬过滤拦截并回退到另一颗合法单绿。 */
+        vision_target_t hint_unsafe[3] = {
+            two_greens[0],
+            two_greens[1],
+            make_obj(VISION_CLASS_BLACK_PYRAMID, 760.0f, 205.0f, 40.0f)
+        };
+        snap = make_snap(hint_unsafe, 3U);
+        assert(mission_select_first_trip_green_hint(&snap, &servo_p0, now_ms, true,
+                                                    VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, true,
+                                                    hint_brg, hint_rng, &res));
+        assert(res.has_target && res.target_index == 0U);
+    }
+
     assert(critical == 0U);
-    puts("PASS: mission_select (first-trip + M6 two-stage/2000mm/unlocked-width/opp-base-prefilter/fail-spot)");
+    puts("PASS: mission_select (first-trip directional/two-stage/1500mm/hint + M6 two-stage/2000mm/unlocked-width/opp-base-prefilter/fail-spot)");
     return 0;
 }

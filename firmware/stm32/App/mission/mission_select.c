@@ -208,25 +208,57 @@ static void find_base_rects(const vision_snapshot_t *snap, uint8_t count, bool t
     }
 }
 
-/* 判断点 (bx, by) 是否落在原点 (0,0) 至目标 (tx, ty) 的前向接近走廊内（半宽 half_w_mm，目标背后延展 extra_behind_mm）。 */
-static bool point_in_approach_corridor(float tx, float ty, float bx, float by, float half_w_mm,
-                                       float extra_behind_mm)
+typedef struct
 {
-    const float len_sq = tx * tx + ty * ty;
-    if (len_sq < 1.0f)
+    float ux;
+    float uy;
+    float s0_mm;
+    float sweep_x_min_mm;
+    float sweep_x_max_mm;
+} target_ray_plan_t;
+
+static bool build_target_ray_plan(float tx, float ty, float rear_x_mm, target_ray_plan_t *out)
+{
+    const float range = hypotf(tx, ty);
+    if (range < 1.0f || out == NULL)
     {
         return false;
     }
-    const float len = sqrtf(len_sq);
-    const float ux = tx / len;
-    const float uy = ty / len;
-    const float along = bx * ux + by * uy;
-    if (along < 0.0f || along > len + extra_behind_mm)
+    float s0 = range - MISSION_APPROACH_OVERLAP_X_MM;
+    if (s0 < 0.0f)
+    {
+        s0 = 0.0f;
+    }
+    const float x1 = range - s0;
+    float s1 = x1 - MISSION_CAPTURE_X_TARGET_MM;
+    if (s1 < 0.0f)
+    {
+        s1 = 0.0f;
+    }
+    if (s1 > MISSION_CAPTURE_DRIVE_MAX_MM)
+    {
+        s1 = MISSION_CAPTURE_DRIVE_MAX_MM;
+    }
+    *out = (target_ray_plan_t){
+        .ux = tx / range,
+        .uy = ty / range,
+        .s0_mm = s0,
+        .sweep_x_min_mm = s0 + MISSION_CAPTURE_RING_X_MIN_MM,
+        .sweep_x_max_mm = s0 + s1 + rear_x_mm
+    };
+    return true;
+}
+
+static bool segment_hits_x_band(float ax, float ay, float bx, float by,
+                                float min_x_mm, float max_x_mm, float half_y_mm)
+{
+    const float len = max_x_mm - min_x_mm;
+    if (len <= 0.0f || half_y_mm <= 0.0f)
     {
         return false;
     }
-    const float perp = fabsf(-bx * uy + by * ux);
-    return perp <= half_w_mm;
+    return vision_geo_segment_hits_corridor(ax - min_x_mm, ay, bx - min_x_mm, by, len, half_y_mm,
+                                            NULL, NULL);
 }
 
 /* 计算点 (px, py) 到线段 (ax, ay)-(bx, by) 的最短距离平方，避免宽合并簇仅测中心漏检边缘紧贴块。 */
@@ -270,9 +302,11 @@ static bool project_obj_span_xy(const vision_snapshot_t *snap, const servo_statu
     return true;
 }
 
-bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_status_t *servo,
-                                     uint32_t now_ms, bool team_is_red,
-                                     uint16_t min_score_permille, mission_select_result_t *out)
+bool mission_select_first_trip_green_hint(const vision_snapshot_t *snap,
+                                          const servo_status_t *servo, uint32_t now_ms,
+                                          bool team_is_red, uint16_t min_score_permille,
+                                          bool has_hint, float exp_bearing_deg,
+                                          float exp_range_mm, mission_select_result_t *out)
 {
     if (out == NULL)
     {
@@ -308,8 +342,6 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
 
     /* 预投影本帧全部有效物块及其底边左右角（跳过合并框剔除，确保合并簇边缘与任意蓝块均参与隔离和走廊拦截）。 */
     bool obj_ok[VISION_MAX_TARGETS];
-    float obj_x[VISION_MAX_TARGETS];
-    float obj_y[VISION_MAX_TARGETS];
     float obj_lx[VISION_MAX_TARGETS];
     float obj_ly[VISION_MAX_TARGETS];
     float obj_rx[VISION_MAX_TARGETS];
@@ -317,20 +349,24 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
     for (uint8_t i = 0U; i < count; i++)
     {
         obj_ok[i] = false;
-        obj_x[i] = obj_y[i] = obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
+        obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
         const vision_target_t *t = &snap->detection.targets[i];
         if (!is_object_class(t->class_id) || t->score_permille < min_score_permille ||
             t->w == 0U || t->h == 0U)
         {
             continue;
         }
-        if (project_obj_span_xy(snap, servo, t, &obj_x[i], &obj_y[i],
+        if (project_obj_span_xy(snap, servo, t, NULL, NULL,
                                 &obj_lx[i], &obj_ly[i], &obj_rx[i], &obj_ry[i]))
         {
             obj_ok[i] = true;
         }
     }
 
+    const bool use_hint = has_hint && isfinite(exp_bearing_deg) && isfinite(exp_range_mm) &&
+                          exp_range_mm > 1.0f;
+    bool matched_hint = false;
+    float best_hint_cost = 1.0e9f;
     float best_cost = 1.0e9f;
     for (uint8_t i = 0U; i < count; i++)
     {
@@ -362,10 +398,21 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
             continue;
         }
 
-        /* 3) 邻域隔离与蓝块走廊硬闸门。 */
+        /* 3) 定向进爪隔离与两段式蓝块走廊硬闸门（统一 P0 接近与 P1 进爪包络，不再用 100 mm 各向同性圆误杀侧旁块）。 */
+        target_ray_plan_t plan;
+        if (!build_target_ray_plan(cand_pt.x_mm, cand_pt.y_mm, MISSION_FIRST_ISO_REAR_X_MM, &plan))
+        {
+            continue;
+        }
+        const float blue_body_x =
+            plan.s0_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_FIRST_CORRIDOR_MARGIN_MM;
+        const float blue_claw_x =
+            plan.s0_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_FIRST_CORRIDOR_MARGIN_MM;
+        const float p0_claw_x = plan.s0_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + 10.0f;
+        const bool check_p0_path = (plan.s0_mm > MISSION_APPROACH_MIN_DRIVE_MM);
+
         bool blue_blocked = false;
         bool iso_blocked = false;
-        const float iso_r2 = MISSION_FIRST_ISO_RADIUS_MM * MISSION_FIRST_ISO_RADIUS_MM;
         const float blue_r2 = MISSION_FIRST_BLUE_RADIUS_MM * MISSION_FIRST_BLUE_RADIUS_MM;
 
         for (uint8_t j = 0U; j < count; j++)
@@ -375,24 +422,32 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
                 continue;
             }
             const vision_target_t *other = &snap->detection.targets[j];
-            const float d2 = point_to_segment_dist_sq(cand_pt.x_mm, cand_pt.y_mm, obj_lx[j],
-                                                      obj_ly[j], obj_rx[j], obj_ry[j]);
+            const float ax = obj_lx[j] * plan.ux + obj_ly[j] * plan.uy;
+            const float ay = -obj_lx[j] * plan.uy + obj_ly[j] * plan.ux;
+            const float bx = obj_rx[j] * plan.ux + obj_ry[j] * plan.uy;
+            const float by = -obj_rx[j] * plan.uy + obj_ry[j] * plan.ux;
 
             if (other->class_id == VISION_CLASS_BLUE_CUBE)
             {
+                const float d2 = point_to_segment_dist_sq(cand_pt.x_mm, cand_pt.y_mm, obj_lx[j],
+                                                          obj_ly[j], obj_rx[j], obj_ry[j]);
                 if (d2 < blue_r2 ||
-                    point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_x[j], obj_y[j],
-                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM, 60.0f) ||
-                    point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_lx[j], obj_ly[j],
-                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM, 60.0f) ||
-                    point_in_approach_corridor(cand_pt.x_mm, cand_pt.y_mm, obj_rx[j], obj_ry[j],
-                                               MISSION_FIRST_BLUE_CORRIDOR_Y_MM, 60.0f))
+                    mission_segment_hits_two_stage_corridor(
+                        ax, ay, bx, by, blue_body_x, MISSION_VEHICLE_BODY_HALF_Y_MM,
+                        blue_claw_x, MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM) ||
+                    segment_hits_x_band(ax, ay, bx, by, plan.sweep_x_min_mm, plan.sweep_x_max_mm,
+                                        MISSION_FIRST_BLUE_SWEEP_HALF_Y_MM))
                 {
                     blue_blocked = true;
                     break;
                 }
             }
-            else if (d2 < iso_r2)
+            else if ((check_p0_path &&
+                      vision_geo_segment_hits_corridor(ax, ay, bx, by, p0_claw_x,
+                                                       MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM,
+                                                       NULL, NULL)) ||
+                     segment_hits_x_band(ax, ay, bx, by, plan.sweep_x_min_mm, plan.sweep_x_max_mm,
+                                         MISSION_FIRST_ISO_HALF_Y_MM))
             {
                 iso_blocked = true;
             }
@@ -409,14 +464,37 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
             continue;
         }
 
-        const float cost = cand_pt.range_mm + VISION_GEO_COST_Y_WEIGHT * fabsf(cand_pt.y_mm);
-        if (!out->has_target || cost < best_cost)
+        if (use_hint)
         {
-            best_cost = cost;
-            out->has_target = true;
-            out->target_index = i;
-            out->target = *cand;
-            out->geo = cand_pt;
+            const float b_err = fabsf(cand_pt.bearing_deg - exp_bearing_deg);
+            const float r_err = fabsf(cand_pt.range_mm - exp_range_mm);
+            if (b_err <= 18.0f && r_err <= 220.0f)
+            {
+                const float hcost = r_err + 8.0f * b_err;
+                if (!matched_hint || hcost < best_hint_cost)
+                {
+                    matched_hint = true;
+                    best_hint_cost = hcost;
+                    out->has_target = true;
+                    out->target_index = i;
+                    out->target = *cand;
+                    out->geo = cand_pt;
+                }
+                continue;
+            }
+        }
+
+        if (!matched_hint)
+        {
+            const float cost = cand_pt.range_mm + VISION_GEO_COST_Y_WEIGHT * fabsf(cand_pt.y_mm);
+            if (!out->has_target || cost < best_cost)
+            {
+                best_cost = cost;
+                out->has_target = true;
+                out->target_index = i;
+                out->target = *cand;
+                out->geo = cand_pt;
+            }
         }
     }
 
@@ -442,6 +520,14 @@ bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_
         out->reason = MISSION_SELECT_ERR_NO_CANDIDATE;
     }
     return false;
+}
+
+bool mission_select_first_trip_green(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                     uint32_t now_ms, bool team_is_red,
+                                     uint16_t min_score_permille, mission_select_result_t *out)
+{
+    return mission_select_first_trip_green_hint(snap, servo, now_ms, team_is_red,
+                                                min_score_permille, false, 0.0f, 0.0f, out);
 }
 
 bool mission_select_has_forward_cluster(const vision_snapshot_t *snap, const servo_status_t *servo,

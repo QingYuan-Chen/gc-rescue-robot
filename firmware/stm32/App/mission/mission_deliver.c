@@ -29,7 +29,8 @@ static mission_deliver_config_t default_config(void)
         .x_stop_offset_mm = MISSION_DELIVER_X_STOP_OFFSET_MM,
         .repush_extra_mm = MISSION_DELIVER_REPUSH_EXTRA_OFFSET_MM,
         .residual_extra_x_mm = MISSION_DELIVER_RESIDUAL_EXTRA_X_MM,
-        .wheel_safe_mm = MISSION_DELIVER_WHEEL_SAFE_MM
+        .wheel_safe_mm = MISSION_DELIVER_WHEEL_SAFE_MM,
+        .scan_omega_dps = MISSION_DELIVER_SCAN_OMEGA_DPS
     };
 }
 
@@ -61,7 +62,8 @@ static bool config_valid(const mission_deliver_config_t *c)
         c->repush_extra_mm > 120.0f ||
         !isfinite(c->residual_extra_x_mm) || c->residual_extra_x_mm < -60.0f ||
         c->residual_extra_x_mm > 30.0f ||
-        !isfinite(c->wheel_safe_mm) || c->wheel_safe_mm < 40.0f || c->wheel_safe_mm > 200.0f)
+        !isfinite(c->wheel_safe_mm) || c->wheel_safe_mm < 40.0f || c->wheel_safe_mm > 200.0f ||
+        !isfinite(c->scan_omega_dps) || c->scan_omega_dps < 30.0f || c->scan_omega_dps > 130.0f)
     {
         return false;
     }
