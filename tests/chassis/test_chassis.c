@@ -338,6 +338,16 @@ int main(void)
     assert(chassis_set_turn_config(&tc_orig));
     assert(chassis_set_hold_config(&hc_orig));
 
+    /* 实机回归：同拍内 chassis_start_turn() 跨过 1 ms 节拍导致 started_ms = tick + 1 时，
+     * chassis_step(tick) 绝不得发生无符号下溢并瞬时误判 CHASSIS_STOP_TIMEOUT。 */
+    tick = 95001U;
+    heading = (heading_status_t){.valid = true, .fresh = true, .yaw_rad = 0.0f};
+    assert(chassis_start_turn(15.0f));
+    chassis_step(95000U); /* 早于 started_ms 1 ms */
+    chassis_get_status(&status);
+    assert(status.mode == CHASSIS_TURN && status.stop_reason == CHASSIS_STOP_NONE);
+    chassis_stop();
+
     assert(critical == 0U);
     puts("PASS: chassis vw claim, expiry, saturation, imu fallback and rejection");
     return 0;

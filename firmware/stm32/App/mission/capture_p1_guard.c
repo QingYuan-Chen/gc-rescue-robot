@@ -203,6 +203,10 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
     capture_p1_build_policy(first_trip, &cfg, &pol);
     const float x_upper = max_x_mm + pol.blue_x_margin_mm;
     const float y_center = first_trip ? 0.0f : cfg.ring_cy_mm;
+    const float open_half_y = first_trip ? pol.blue_half_y_mm : MISSION_VEHICLE_CLAW_OPEN_OUTER_HALF_Y_MM;
+    float s_plan_est = max_x_mm - pol.sweep_blue_base_x_mm;
+    if (s_plan_est < 0.0f) { s_plan_est = 0.0f; }
+    const float shovel_max_x = s_plan_est + MISSION_VEHICLE_SHOVEL_X_MM + pol.blue_x_margin_mm;
     const uint8_t count = snap->detection.target_count <= VISION_MAX_TARGETS
                               ? snap->detection.target_count
                               : VISION_MAX_TARGETS;
@@ -227,9 +231,33 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
         {
             continue;
         }
-        if (span.mid.x_mm >= MISSION_CAPTURE_RING_X_MIN_MM && span.mid.x_mm <= x_upper &&
-            (fabsf(span.mid.y_mm - y_center) <= pol.blue_half_y_mm ||
-             fabsf(span.mid.y_mm - ref_y_mm) <= pol.blue_half_y_mm))
+        float x_min = span.mid.x_mm;
+        float x_max = span.mid.x_mm;
+        float y_min = span.mid.y_mm;
+        float y_max = span.mid.y_mm;
+        if (span.has_edges)
+        {
+            if (span.left.x_mm < x_min) { x_min = span.left.x_mm; }
+            if (span.left.x_mm > x_max) { x_max = span.left.x_mm; }
+            if (span.right.x_mm < x_min) { x_min = span.right.x_mm; }
+            if (span.right.x_mm > x_max) { x_max = span.right.x_mm; }
+            if (span.left.y_mm < y_min) { y_min = span.left.y_mm; }
+            if (span.left.y_mm > y_max) { y_max = span.left.y_mm; }
+            if (span.right.y_mm < y_min) { y_min = span.right.y_mm; }
+            if (span.right.y_mm > y_max) { y_max = span.right.y_mm; }
+        }
+        /* 同步覆盖张爪外包络（解锁态 CAD 110 mm）、目标线与进爪前铲 ±112 mm 蓝块风险。 */
+        if (intervals_overlap(x_min, x_max, MISSION_CAPTURE_RING_X_MIN_MM, x_upper) &&
+            (intervals_overlap(y_min, y_max, y_center - open_half_y, y_center + open_half_y) ||
+             intervals_overlap(y_min, y_max, ref_y_mm - pol.blue_half_y_mm,
+                               ref_y_mm + pol.blue_half_y_mm)))
+        {
+            return true;
+        }
+        if (s_plan_est > 0.0f &&
+            intervals_overlap(x_min, x_max, MISSION_CAPTURE_RING_X_MIN_MM, shovel_max_x) &&
+            intervals_overlap(y_min, y_max, -MISSION_VEHICLE_BODY_HALF_Y_MM,
+                              MISSION_VEHICLE_BODY_HALF_Y_MM))
         {
             return true;
         }
@@ -237,13 +265,18 @@ bool capture_p1_has_blue_hazard(const vision_snapshot_t *snap, const servo_statu
     return false;
 }
 
-bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
-                                     float target_x_mm, float target_y_mm, float s_plan_mm,
-                                     uint8_t target_class_id,
-                                     const capture_p1_ring_config_t *ring_cfg, bool first_trip,
-                                     float same_obj_tol_mm, bool compensate,
-                                     uint32_t capture_ms, uint32_t now_ms)
+bool capture_p1_has_companion_hazard_ex(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                        float target_x_mm, float target_y_mm, float s_plan_mm,
+                                        uint8_t target_class_id,
+                                        const capture_p1_ring_config_t *ring_cfg, bool first_trip,
+                                        float same_obj_tol_mm, bool compensate,
+                                        uint32_t capture_ms, uint32_t now_ms,
+                                        capture_p1_companion_hit_t *out_hit)
 {
+    if (out_hit != NULL)
+    {
+        memset(out_hit, 0, sizeof(*out_hit));
+    }
     if (snap == NULL || servo == NULL)
     {
         return false;
@@ -294,32 +327,33 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
     }
 
     const float half_y = pol.comp_half_y_mm;
+    const bool check_supply_cap = (!first_trip && target_class_id != VISION_CLASS_ORANGE_CUBE);
+    uint8_t sweep_supply_pieces = 0U;
+    uint8_t sweep_supply_mask = (target_class_id <= VISION_CLASS_BLACK_PYRAMID)
+                                    ? (uint8_t)(1U << target_class_id)
+                                    : 0U;
 
     for (uint8_t i = 0U; i < count; i++)
     {
-        if ((int16_t)i == self_idx)
-        {
-            continue;
-        }
         const vision_target_t *tgt = &snap->detection.targets[i];
         if (tgt->class_id > VISION_CLASS_BLACK_PYRAMID ||
             tgt->score_permille < VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE)
         {
             continue;
         }
-        if (!first_trip)
+        if (!first_trip && tgt->class_id == VISION_CLASS_BLUE_CUBE)
         {
-            /* 蓝块由专用蓝块哨兵拦截；解锁态放行绿/黑同区双物资，双向拦截橙 <-> 绿/黑与双橙。 */
-            if (tgt->class_id == VISION_CLASS_BLUE_CUBE)
-            {
-                continue;
-            }
-            if (target_class_id != VISION_CLASS_ORANGE_CUBE &&
-                tgt->class_id != VISION_CLASS_ORANGE_CUBE)
-            {
-                continue;
-            }
+            /* 蓝块由专用蓝块哨兵拦截。 */
+            continue;
         }
+        const bool is_supply_obj = (tgt->class_id == VISION_CLASS_GREEN_CUBE ||
+                                    tgt->class_id == VISION_CLASS_BLACK_PYRAMID);
+        /* 物资容量统计需包含主目标自身（兼顾单收、双收与宽合并框）；其余异类/首趟检测跳过主目标自身。 */
+        if ((int16_t)i == self_idx && !(check_supply_cap && is_supply_obj))
+        {
+            continue;
+        }
+
         vision_geo_span_t span;
         if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
                                             snap->detection.img_h, tgt, &span))
@@ -347,6 +381,8 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
         float x_max = -1.0e9f;
         float y_min = 1.0e9f;
         float y_max = -1.0e9f;
+        float mid_x = span.mid.x_mm;
+        float mid_y = span.mid.y_mm;
         for (uint8_t k = 0U; k < npts; k++)
         {
             float px = pts_x[k];
@@ -355,6 +391,11 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
             {
                 (void)motion_history_compensate_point(capture_ms, now_ms, pts_x[k], pts_y[k],
                                                       &px, &py);
+            }
+            if (k == 0U)
+            {
+                mid_x = px;
+                mid_y = py;
             }
             if (px < x_min) { x_min = px; }
             if (px > x_max) { x_max = px; }
@@ -365,10 +406,63 @@ bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_
             (intervals_overlap(y_min, y_max, -half_y, half_y) ||
              intervals_overlap(y_min, y_max, target_y_mm - half_y, target_y_mm + half_y)))
         {
-            return true;
+            if (check_supply_cap && is_supply_obj)
+            {
+                const float single_max_w = (tgt->class_id == VISION_CLASS_GREEN_CUBE)
+                                               ? VISION_GEO_CUBE_MAX_W_MM
+                                               : VISION_GEO_PYRAMID_MAX_W_MM;
+                const uint8_t add = (span.gw_mm > single_max_w) ? 2U : 1U;
+                sweep_supply_pieces = (uint8_t)(sweep_supply_pieces + add);
+                sweep_supply_mask = (uint8_t)(sweep_supply_mask | (uint8_t)(1U << tgt->class_id));
+                if (sweep_supply_pieces >= 3U)
+                {
+                    if (out_hit != NULL)
+                    {
+                        out_hit->valid = true;
+                        out_hit->class_mask = sweep_supply_mask;
+                        out_hit->member_count = 2U;
+                        out_hit->body_x_mm[0] = target_x_mm;
+                        out_hit->body_y_mm[0] = target_y_mm;
+                        out_hit->body_x_mm[1] = mid_x;
+                        out_hit->body_y_mm[1] = mid_y;
+                    }
+                    return true;
+                }
+            }
+            else
+            {
+                if (out_hit != NULL)
+                {
+                    uint8_t cmask = (target_class_id <= VISION_CLASS_BLACK_PYRAMID)
+                                        ? (uint8_t)(1U << target_class_id)
+                                        : 0U;
+                    cmask = (uint8_t)(cmask | (uint8_t)(1U << tgt->class_id));
+                    out_hit->valid = true;
+                    out_hit->class_mask = cmask;
+                    out_hit->member_count = 2U;
+                    out_hit->body_x_mm[0] = target_x_mm;
+                    out_hit->body_y_mm[0] = target_y_mm;
+                    out_hit->body_x_mm[1] = mid_x;
+                    out_hit->body_y_mm[1] = mid_y;
+                }
+                return true;
+            }
         }
     }
     return false;
+}
+
+bool capture_p1_has_companion_hazard(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                     float target_x_mm, float target_y_mm, float s_plan_mm,
+                                     uint8_t target_class_id,
+                                     const capture_p1_ring_config_t *ring_cfg, bool first_trip,
+                                     float same_obj_tol_mm, bool compensate,
+                                     uint32_t capture_ms, uint32_t now_ms)
+{
+    return capture_p1_has_companion_hazard_ex(snap, servo, target_x_mm, target_y_mm, s_plan_mm,
+                                              target_class_id, ring_cfg, first_trip,
+                                              same_obj_tol_mm, compensate, capture_ms, now_ms,
+                                              NULL);
 }
 
 void capture_p1_count_ring_frame(const vision_snapshot_t *snap, const servo_status_t *servo,

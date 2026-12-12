@@ -32,11 +32,13 @@ typedef struct
 {
     bool valid;
     uint8_t class_id;
+    uint8_t pair_class_id; /* 单块为 0xFF，天然双收记录第二成员类别 */
     uint8_t capture_mask;
     mission_pick_kind_t pick_kind;
     bool has_abs_yaw;
     float target_yaw_rad;
     float expected_range_mm;
+    bool from_wide_orange; /* 旋转扫描仅因 145~175 mm 宽橙触发的停车核宽提示 */
 } approach_p0_target_hint_t;
 
 typedef struct
@@ -52,6 +54,14 @@ typedef struct
     uint8_t lock_samples;
     float locked_x_mm;
     float locked_y_mm;
+    bool has_lock_local;
+    uint8_t lock_member_count;
+    uint8_t lock_member_class[2];
+    float lock_local_x_mm[2];
+    float lock_local_y_mm[2];
+    float lock_range_mm;
+    bool wide_orange_rejected;
+    bool mid_hop_used;
     float planned_turn_deg;
     float planned_drive_mm;
     float remaining_mm;
@@ -61,7 +71,11 @@ typedef struct
     uint32_t elapsed_ms;
 } approach_p0_status_t;
 
+typedef void (*approach_p0_opts_refresh_fn_t)(uint32_t now_ms,
+                                              mission_select_unlocked_opts_t *out_opts);
+
 void approach_p0_init(void);
+void approach_p0_set_opts_refresh_cb(approach_p0_opts_refresh_fn_t cb);
 
 /* 启动 P0 锁点高速直冲：强制屏蔽蓝块掩码，若云台不在 P0 则自动切换并等待稳定。 */
 bool approach_p0_start(uint8_t class_mask, float v_mm_s, bool team_is_red, uint32_t now_ms);

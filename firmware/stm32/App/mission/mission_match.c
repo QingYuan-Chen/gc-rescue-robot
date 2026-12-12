@@ -79,6 +79,27 @@ void match_set_state(mission_match_state_t state, uint32_t now_ms)
     taskEXIT_CRITICAL();
 }
 
+void match_clear_skip_wides(void)
+{
+    memset(match_ctx.skip_wides, 0, sizeof(match_ctx.skip_wides));
+    match_ctx.skip_wide_next = 0U;
+}
+
+void match_record_skip_wide(float target_yaw_rad, float range_mm)
+{
+    if (!isfinite(target_yaw_rad) || !isfinite(range_mm) || range_mm <= 0.0f)
+    {
+        return;
+    }
+    const uint8_t slot = (uint8_t)(match_ctx.skip_wide_next % MISSION_UNLOCKED_SKIP_WIDE_CAP);
+    match_ctx.skip_wides[slot] = (match_skip_wide_t){
+        .active = true,
+        .target_yaw_rad = mission_wrap_pi(target_yaw_rad),
+        .range_mm = range_mm
+    };
+    match_ctx.skip_wide_next = (uint8_t)((slot + 1U) % MISSION_UNLOCKED_SKIP_WIDE_CAP);
+}
+
 static void match_reset_trip_counters(void)
 {
     match_ctx.consec_unsticks = 0U;
@@ -87,6 +108,7 @@ static void match_reset_trip_counters(void)
     match_ctx.deliver_retries = 0U;
     match_ctx.repos_cycle = 0U;
     match_ctx.pending_hint.valid = false;
+    match_clear_skip_wides();
 }
 
 void match_enter_finish(mission_match_result_t res, uint32_t now_ms)
@@ -142,6 +164,53 @@ static uint8_t count_active_fail_spots(uint32_t now_ms)
     return active;
 }
 
+static uint8_t count_active_conflict_clusters(uint32_t now_ms)
+{
+    uint8_t active = 0U;
+    for (unsigned i = 0U; i < MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP; i++)
+    {
+        match_conflict_cluster_t *cl = &match_ctx.conflict_clusters[i];
+        if (!cl->active)
+        {
+            continue;
+        }
+        if ((int32_t)(now_ms - cl->expire_ms) >= 0)
+        {
+            cl->active = false;
+            continue;
+        }
+        active++;
+    }
+    return active;
+}
+
+static bool conflict_cluster_unlocked_for_pose(const match_conflict_cluster_t *cl,
+                                               float px, float py)
+{
+    const float disp_mm = hypotf(px - cl->car_x_mm, py - cl->car_y_mm);
+    if (disp_mm < MISSION_UNLOCKED_CONFLICT_UNLOCK_DIST_MM)
+    {
+        return false;
+    }
+    float cx = cl->local_x_mm[0];
+    float cy = cl->local_y_mm[0];
+    if (cl->member_count == 2U)
+    {
+        cx = 0.5f * (cl->local_x_mm[0] + cl->local_x_mm[1]);
+        cy = 0.5f * (cl->local_y_mm[0] + cl->local_y_mm[1]);
+    }
+    const float dx = cx - px;
+    const float dy = cy - py;
+    if (dx * dx + dy * dy < 1.0f)
+    {
+        return false;
+    }
+    const float new_yaw = atan2f(dy, dx);
+    const float ang_diff_deg =
+        fabsf(mission_wrap_pi(new_yaw - cl->approach_yaw_rad)) * MISSION_RAD_TO_DEG;
+    return ang_diff_deg >= MISSION_UNLOCKED_CONFLICT_UNLOCK_ANGLE_DEG;
+}
+
 void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *out_opts)
 {
     if (out_opts == NULL)
@@ -151,6 +220,39 @@ void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *ou
     memset(out_opts, 0, sizeof(*out_opts));
     out_opts->class_mask = VISION_MASK_SAFE_OBJECTS;
     out_opts->p_deliver_black = match_ctx.cfg.p_deliver_black;
+
+    capture_p1_ring_config_t rcfg;
+    capture_p1_get_ring_config(&rcfg);
+    out_opts->ring_geom = (mission_ring_geom_t){
+        .ring_cx_mm = rcfg.ring_cx_mm,
+        .ring_cy_mm = rcfg.ring_cy_mm,
+        .ring_rx_mm = rcfg.ring_rx_mm,
+        .ring_ry_mm = rcfg.ring_ry_mm,
+        .blue_rx_mm = rcfg.blue_rx_mm,
+        .blue_ry_mm = rcfg.blue_ry_mm
+    };
+
+    heading_get_status(&match_work.heading);
+    if (match_work.heading.valid)
+    {
+        for (unsigned i = 0U; i < MISSION_UNLOCKED_SKIP_WIDE_CAP; i++)
+        {
+            if (!match_ctx.skip_wides[i].active)
+            {
+                continue;
+            }
+            const uint8_t idx = out_opts->skip_wide_count;
+            if (idx >= MISSION_UNLOCKED_SKIP_WIDE_CAP)
+            {
+                break;
+            }
+            out_opts->skip_wide_bearing_deg[idx] = mission_wrap_deg_180(
+                (match_ctx.skip_wides[i].target_yaw_rad - match_work.heading.yaw_rad) *
+                MISSION_RAD_TO_DEG);
+            out_opts->skip_wide_range_mm[idx] = match_ctx.skip_wides[i].range_mm;
+            out_opts->skip_wide_count++;
+        }
+    }
 
     /* 按具体局部失败点过滤（15 s TTL），不再把单点失败连坐至全场地同类高分块。 */
     float px = 0.0f;
@@ -186,8 +288,46 @@ void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *ou
             };
         }
     }
+
+    /* 独立 6 槽冲突簇冷却表（15 s 同向冷却；仅到期或净位移 >= 150 mm 且接近角变化 >= 30° 才解除，不做分离提前解锁）。 */
+    uint8_t active_clusters = 0U;
+    for (unsigned i = 0U; i < MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP; i++)
+    {
+        match_conflict_cluster_t *cl = &match_ctx.conflict_clusters[i];
+        if (!cl->active)
+        {
+            continue;
+        }
+        if ((int32_t)(now_ms - cl->expire_ms) >= 0)
+        {
+            cl->active = false;
+            continue;
+        }
+        if (has_pose && conflict_cluster_unlocked_for_pose(cl, px, py))
+        {
+            continue;
+        }
+        active_clusters++;
+        if (has_pose && out_opts->conflict_cluster_count < MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP)
+        {
+            mission_conflict_cluster_body_t bc;
+            memset(&bc, 0, sizeof(bc));
+            bc.class_mask = cl->class_mask;
+            bc.member_count = cl->member_count;
+            for (uint8_t m = 0U; m < cl->member_count && m < 2U; m++)
+            {
+                const float dx = cl->local_x_mm[m] - px;
+                const float dy = cl->local_y_mm[m] - py;
+                bc.x_mm[m] = dx * c + dy * s;
+                bc.y_mm[m] = -dx * s + dy * c;
+            }
+            out_opts->conflict_clusters[out_opts->conflict_cluster_count++] = bc;
+        }
+    }
+
     taskENTER_CRITICAL();
     match_ctx.status.active_fail_spots = active_spots;
+    match_ctx.status.active_conflict_clusters = active_clusters;
     taskEXIT_CRITICAL();
 
     if (match_ctx.status.remaining_ms <= MISSION_MATCH_ENDGAME_FILTER_MS)
@@ -201,21 +341,12 @@ void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *ou
     }
 }
 
-void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_mm, uint32_t now_ms)
+void match_record_spot_failure_local(uint8_t class_id, float ox, float oy, uint32_t now_ms)
 {
-    if (class_id >= 4U || !isfinite(body_x_mm) || !isfinite(body_y_mm) || body_x_mm <= 0.0f)
+    if (class_id >= 4U || !isfinite(ox) || !isfinite(oy))
     {
         return;
     }
-    float px = 0.0f;
-    float py = 0.0f;
-    float pyaw = 0.0f;
-    if (!motion_history_get_local_pose(&px, &py, &pyaw))
-    {
-        return;
-    }
-    const float ox = px + body_x_mm * cosf(pyaw) - body_y_mm * sinf(pyaw);
-    const float oy = py + body_x_mm * sinf(pyaw) + body_y_mm * cosf(pyaw);
     const float r2 = MISSION_UNLOCKED_FAIL_SPOT_RADIUS_MM * MISSION_UNLOCKED_FAIL_SPOT_RADIUS_MM;
 
     unsigned target_slot = MISSION_UNLOCKED_FAIL_SPOT_CAP;
@@ -275,6 +406,96 @@ void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_m
     const uint8_t active_spots = count_active_fail_spots(now_ms);
     taskENTER_CRITICAL();
     match_ctx.status.active_fail_spots = active_spots;
+    taskEXIT_CRITICAL();
+}
+
+void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_mm, uint32_t now_ms)
+{
+    if (class_id >= 4U || !isfinite(body_x_mm) || !isfinite(body_y_mm) || body_x_mm <= 0.0f)
+    {
+        return;
+    }
+    float px = 0.0f;
+    float py = 0.0f;
+    float pyaw = 0.0f;
+    if (!motion_history_get_local_pose(&px, &py, &pyaw))
+    {
+        return;
+    }
+    const float ox = px + body_x_mm * cosf(pyaw) - body_y_mm * sinf(pyaw);
+    const float oy = py + body_x_mm * sinf(pyaw) + body_y_mm * cosf(pyaw);
+    match_record_spot_failure_local(class_id, ox, oy, now_ms);
+}
+
+void match_record_conflict_cluster(const capture_p1_conflict_evidence_t *ev, uint32_t now_ms)
+{
+    if (ev == NULL || !ev->valid || ev->member_count == 0U || ev->member_count > 2U)
+    {
+        return;
+    }
+    const float r2 = MISSION_UNLOCKED_CONFLICT_MATCH_RADIUS_MM *
+                     MISSION_UNLOCKED_CONFLICT_MATCH_RADIUS_MM;
+    unsigned target_slot = MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP;
+    unsigned free_slot = MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP;
+    unsigned oldest_slot = 0U;
+
+    for (unsigned i = 0U; i < MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP; i++)
+    {
+        match_conflict_cluster_t *cl = &match_ctx.conflict_clusters[i];
+        if (!cl->active || (int32_t)(now_ms - cl->expire_ms) >= 0)
+        {
+            cl->active = false;
+            if (free_slot == MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP)
+            {
+                free_slot = i;
+            }
+            continue;
+        }
+        bool overlap = false;
+        for (uint8_t a = 0U; a < ev->member_count && !overlap; a++)
+        {
+            for (uint8_t b = 0U; b < cl->member_count; b++)
+            {
+                const float dx = ev->local_x_mm[a] - cl->local_x_mm[b];
+                const float dy = ev->local_y_mm[a] - cl->local_y_mm[b];
+                if (dx * dx + dy * dy <= r2)
+                {
+                    overlap = true;
+                    break;
+                }
+            }
+        }
+        if (overlap)
+        {
+            target_slot = i;
+            break;
+        }
+        if ((int32_t)(cl->expire_ms - match_ctx.conflict_clusters[oldest_slot].expire_ms) < 0)
+        {
+            oldest_slot = i;
+        }
+    }
+
+    const unsigned slot = (target_slot < MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP)
+                              ? target_slot
+                              : ((free_slot < MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP)
+                                     ? free_slot
+                                     : oldest_slot);
+    match_ctx.conflict_clusters[slot] = (match_conflict_cluster_t){
+        .active = true,
+        .from_ring_center = ev->from_ring_center,
+        .class_mask = ev->class_mask,
+        .member_count = ev->member_count,
+        .local_x_mm = {ev->local_x_mm[0], ev->local_x_mm[1]},
+        .local_y_mm = {ev->local_y_mm[0], ev->local_y_mm[1]},
+        .approach_yaw_rad = ev->approach_yaw_rad,
+        .car_x_mm = ev->car_x_mm,
+        .car_y_mm = ev->car_y_mm,
+        .expire_ms = now_ms + MISSION_UNLOCKED_CONFLICT_TTL_MS
+    };
+    const uint8_t active_clusters = count_active_conflict_clusters(now_ms);
+    taskENTER_CRITICAL();
+    match_ctx.status.active_conflict_clusters = active_clusters;
     taskEXIT_CRITICAL();
 }
 
@@ -447,7 +668,22 @@ static void step_approach(uint32_t now_ms)
         match_ctx.status.last_pick_kind = ap.pick_kind;
         taskEXIT_CRITICAL();
 
-        if (!capture_p1_start(match_ctx.target_capture_mask, false, now_ms))
+        capture_p1_target_hint_t p1_hint;
+        memset(&p1_hint, 0, sizeof(p1_hint));
+        if (ap.has_lock_local && (ap.lock_member_count == 1U || ap.lock_member_count == 2U))
+        {
+            p1_hint.valid = true;
+            p1_hint.member_count = ap.lock_member_count;
+            p1_hint.class_ids[0] = ap.lock_member_class[0];
+            p1_hint.class_ids[1] = ap.lock_member_class[1];
+            p1_hint.local_x_mm[0] = ap.lock_local_x_mm[0];
+            p1_hint.local_x_mm[1] = ap.lock_local_x_mm[1];
+            p1_hint.local_y_mm[0] = ap.lock_local_y_mm[0];
+            p1_hint.local_y_mm[1] = ap.lock_local_y_mm[1];
+            p1_hint.lock_range_mm = ap.lock_range_mm;
+        }
+        if (!capture_p1_start_hint(match_ctx.target_capture_mask,
+                                   p1_hint.valid ? &p1_hint : NULL, now_ms))
         {
             match_enter_finish(MATCH_RES_FAULT, now_ms);
             return;
@@ -456,7 +692,21 @@ static void step_approach(uint32_t now_ms)
         return;
     }
 
-    if (ap.locked_x_mm > 10.0f)
+    if (ap.wide_orange_rejected)
+    {
+        if (match_ctx.pending_hint.valid && match_ctx.pending_hint.has_abs_yaw)
+        {
+            match_record_skip_wide(match_ctx.pending_hint.target_yaw_rad,
+                                   match_ctx.pending_hint.expected_range_mm);
+        }
+    }
+    else if (ap.has_lock_local && ap.lock_member_count >= 1U)
+    {
+        /* 使用 P0 静止锁点导出的局域坐标记账，消除行进失踪后把起跑车体坐标叠加到停车位姿的前漂误差。 */
+        match_record_spot_failure_local(ap.locked_class_id, ap.lock_local_x_mm[0],
+                                        ap.lock_local_y_mm[0], now_ms);
+    }
+    else if (ap.locked_x_mm > 10.0f)
     {
         match_record_spot_failure(ap.locked_class_id, ap.locked_x_mm, ap.locked_y_mm, now_ms);
     }
@@ -526,39 +776,67 @@ static void step_capture(uint32_t now_ms)
         return;
     }
 
-    const bool backed_out = (cp.result == CAPTURE_P1_RES_MIXED_REJECTED ||
-                             cp.result == CAPTURE_P1_RES_BLUE_REJECTED);
-    const float fail_x = backed_out
-                             ? (MISSION_CAPTURE_REJECT_BACK_MM + MISSION_CAPTURE_RING_CX_MM)
+    /* 统一在开爪/已倒车分支之前完成失败记账与连续计数（确保每次拒收恰好记 1 次、至多倒车 1 次）。 */
+    const bool is_mixed = (cp.result == CAPTURE_P1_RES_MIXED_REJECTED);
+    capture_p1_ring_config_t rcfg;
+    capture_p1_get_ring_config(&rcfg);
+    const float fail_x = cp.reject_backed_out
+                             ? (MISSION_CAPTURE_REJECT_BACK_MM + rcfg.ring_cx_mm)
                              : ((cp.locked_x_mm > 10.0f) ? cp.locked_x_mm : 150.0f);
-    const float fail_y = backed_out ? 0.0f : cp.locked_y_mm;
-    match_record_spot_failure(match_ctx.target_class_id, fail_x, fail_y, now_ms);
+    const float fail_y = cp.reject_backed_out ? rcfg.ring_cy_mm : cp.locked_y_mm;
+
+    if (is_mixed)
+    {
+        if (cp.conflict_evidence.valid)
+        {
+            match_record_conflict_cluster(&cp.conflict_evidence, now_ms);
+        }
+        else
+        {
+            float px = 0.0f;
+            float py = 0.0f;
+            float pyaw = 0.0f;
+            if (motion_history_get_local_pose(&px, &py, &pyaw))
+            {
+                const float c = cosf(pyaw);
+                const float s = sinf(pyaw);
+                const capture_p1_conflict_evidence_t fb = {
+                    .valid = true,
+                    .from_ring_center = cp.reject_backed_out,
+                    .class_mask = (match_ctx.target_capture_mask != 0U)
+                                      ? match_ctx.target_capture_mask
+                                      : VISION_MASK_SAFE_OBJECTS,
+                    .member_count = 1U,
+                    .local_x_mm = {px + fail_x * c - fail_y * s, 0.0f},
+                    .local_y_mm = {py + fail_x * s + fail_y * c, 0.0f},
+                    .approach_yaw_rad = pyaw,
+                    .car_x_mm = px,
+                    .car_y_mm = py
+                };
+                match_record_conflict_cluster(&fb, now_ms);
+            }
+        }
+        match_ctx.consec_mixed_rejects++;
+    }
+    else
+    {
+        match_record_spot_failure(match_ctx.target_class_id, fail_x, fail_y, now_ms);
+        match_ctx.consec_mixed_rejects = 0U;
+    }
+
     match_ctx.pending_hint.valid = false;
     match_ctx.consec_pick_fails++;
 
     servo_status_t servo;
     servo_get_status(&servo);
-    if (servo.gripper_state == SERVO_GRIPPER_OPEN)
+    if (servo.gripper_state == SERVO_GRIPPER_OPEN && !cp.reject_backed_out)
     {
-        /* 预检或进爪途中遇蓝块等未走完拒收倒车时，必须保持开爪倒车脱离后再闭爪观察/扫描。 */
+        /* 仅当张爪阶段提前退出且 P1 尚未倒车时执行唯一一次开爪倒车脱离并闭爪，杜绝二次重复倒车。 */
         enter_retry_back(false, true, now_ms);
     }
-    else if (match_ctx.consec_pick_fails >= 3U)
+    else if (match_ctx.consec_mixed_rejects >= 2U || match_ctx.consec_pick_fails >= 3U)
     {
         match_enter_reposition(now_ms);
-    }
-    else if (cp.result == CAPTURE_P1_RES_MIXED_REJECTED)
-    {
-        match_ctx.consec_mixed_rejects++;
-        if (match_ctx.consec_mixed_rejects >= 2U)
-        {
-            match_enter_reposition(now_ms);
-        }
-        else
-        {
-            /* 混抓松爪倒车脱离后优先就地观察视野内其他可用目标（刚失败位置已按位降权）。 */
-            match_enter_obs_confirm(now_ms);
-        }
     }
     else
     {
@@ -671,7 +949,7 @@ static void step_retry_back(uint32_t now_ms)
     {
         match_start_deliver_pending(now_ms);
     }
-    else if (match_ctx.consec_pick_fails >= 3U)
+    else if (match_ctx.consec_mixed_rejects >= 2U || match_ctx.consec_pick_fails >= 3U)
     {
         match_enter_reposition(now_ms);
     }
@@ -711,6 +989,7 @@ void mission_match_init(void)
     match_ctx.unstick_turn_sign = 1;
     mission_supervisor_set(MISSION_SUP_MATCH, false);
     taskEXIT_CRITICAL();
+    approach_p0_set_opts_refresh_cb(match_build_select_opts);
 }
 
 bool mission_match_set_config(const mission_match_config_t *cfg)
@@ -791,6 +1070,7 @@ bool mission_match_start(bool team_is_red, robot_start_corner_t corner, bool ski
     match_ctx.status.state_enter_ms = now_ms;
     mission_supervisor_set(MISSION_SUP_MATCH, true);
     taskEXIT_CRITICAL();
+    approach_p0_set_opts_refresh_cb(match_build_select_opts);
 
     if (!start_unlocked)
     {

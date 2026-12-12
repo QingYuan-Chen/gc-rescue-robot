@@ -65,7 +65,8 @@ float heading_control_step(heading_control_t *control, const heading_control_con
                            float yaw_rad, float yaw_rate_rad_s, bool allow_integral,
                            uint32_t now_ms)
 {
-    const float dt_ms = clampf((float)(now_ms - control->last_ms),
+    const int32_t raw_dt = (int32_t)(now_ms - control->last_ms);
+    const float dt_ms = clampf((raw_dt > 0) ? (float)raw_dt : HEADING_CONTROL_MIN_DT_MS,
                                HEADING_CONTROL_MIN_DT_MS, HEADING_CONTROL_MAX_DT_MS);
     const float dt_s = dt_ms * 0.001f;
     control->last_ms = now_ms;

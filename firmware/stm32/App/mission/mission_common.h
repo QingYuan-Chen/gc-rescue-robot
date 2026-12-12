@@ -68,6 +68,13 @@ typedef enum
     MISSION_SPIN_ERROR
 } mission_spin_scan_state_t;
 
+typedef enum
+{
+    MISSION_SPIN_END_NONE = 0U,
+    MISSION_SPIN_END_FULL_360,
+    MISSION_SPIN_END_TIMEOUT
+} mission_spin_end_reason_t;
+
 typedef struct
 {
     bool spinning;
@@ -75,6 +82,10 @@ typedef struct
     uint32_t spin_start_ms;
     uint32_t last_vw_ms;
     float start_yaw_rad;
+    mission_spin_end_reason_t end_reason;
+    bool heading_always_valid;
+    bool vision_healthy;
+    uint16_t valid_frames;
 } mission_spin_scan_t;
 
 /* 原地对准转向微执行器状态（M5/M6 扫描对准与换位转向共享）。 */
@@ -114,6 +125,9 @@ float mission_median3f(float a, float b, float c);
 /* 判定时间戳 query_ms 是否晚于机构切换时刻 changed_ms 至少 wait_ms；超过 60 s 视为必然已稳。 */
 bool mission_is_settled_at(uint32_t changed_ms, uint32_t wait_ms,
                            uint32_t query_ms, uint32_t now_ms);
+
+/* 判定采图时刻 capture_ms 是否不早于停稳参考时刻 ref_ms（无符号回绕安全，超过 60 s 视为必然已过）。 */
+bool mission_is_captured_after(uint32_t capture_ms, uint32_t ref_ms, uint32_t now_ms);
 
 /* 将当前最新视觉帧记为已消费，用于切换状态后丢弃切换前残留帧。 */
 void mission_frame_sync(mission_frame_tracker_t *tracker, uint32_t now_ms,

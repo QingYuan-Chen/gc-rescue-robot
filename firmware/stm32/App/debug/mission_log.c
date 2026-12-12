@@ -21,6 +21,7 @@ _Static_assert(sizeof(mission_log_entry_t) == 32U, "mission_log_entry_t must be 
 
 #define LOG_MATCH_FLAG_RED (1U << 0)
 #define LOG_MATCH_FLAG_UNLOCKED (1U << 1)
+#define LOG_MATCH_SCAN_SHIFT 2U
 
 #define LOG_OPEN_FLAG_RED (1U << 0)
 #define LOG_OPEN_FLAG_SKIP (1U << 1)
@@ -29,7 +30,12 @@ _Static_assert(sizeof(mission_log_entry_t) == 32U, "mission_log_entry_t must be 
 #define LOG_OPEN_FLAG_ANC_LOCK (1U << 4)
 #define LOG_OPEN_FLAG_ANC_OK (1U << 5)
 
+#define LOG_APP_FLAG_MID_HOP (1U << 0)
+#define LOG_APP_FLAG_WIDE_REJ (1U << 1)
+
 #define LOG_CAP_FLAG_FIRST (1U << 0)
+#define LOG_CAP_FLAG_BACKED_OUT (1U << 3)
+#define LOG_CAP_STAGE_SHIFT 4U
 
 #define LOG_DEL_FLAG_FIRST (1U << 0)
 #define LOG_DEL_FLAG_UNLOCKED (1U << 1)
@@ -104,6 +110,34 @@ static bool deliver_is_push_phase(mission_deliver_state_t st)
            st == DELIVER_RELEASE_OPEN || st == DELIVER_REVERSE_BACK ||
            st == DELIVER_VERIFY_DROP || st == DELIVER_REPUSH_CLOSE ||
            st == DELIVER_TURN_AWAY;
+}
+
+static const char *scan_end_name(uint8_t reason)
+{
+    switch (reason)
+    {
+    case 1U:
+        return "360";
+    case 2U:
+        return "TMO";
+    default:
+        return "NONE";
+    }
+}
+
+static const char *cap_reject_stage_name(uint8_t stage)
+{
+    switch ((capture_p1_reject_stage_t)stage)
+    {
+    case CAPTURE_P1_REJECT_PRE_SCAN:
+        return "PRE";
+    case CAPTURE_P1_REJECT_FINAL_DRIVE:
+        return "DRV";
+    case CAPTURE_P1_REJECT_POST_VERIFY:
+        return "POST";
+    default:
+        return "NONE";
+    }
 }
 
 static const char *ui_event_name(mode_ui_event_t evt)
@@ -194,8 +228,11 @@ static void record_match_transition(uint32_t now_ms, uint32_t dwell_ms, uint8_t 
     e.old_state = old_st;
     e.new_state = (uint8_t)s->match.state;
     e.result = (uint8_t)s->match.result;
+    const uint8_t scan_bits = (uint8_t)(((unsigned)s->match.last_scan_end_reason & 0x03U)
+                                        << LOG_MATCH_SCAN_SHIFT);
     e.flags = (uint8_t)((s->match.team_is_red ? LOG_MATCH_FLAG_RED : 0U) |
-                        (s->match.unlocked ? LOG_MATCH_FLAG_UNLOCKED : 0U));
+                        (s->match.unlocked ? LOG_MATCH_FLAG_UNLOCKED : 0U) |
+                        scan_bits);
     e.u8[0] = (uint8_t)s->match.last_pick_kind;
     e.u8[1] = s->match.reposition_count;
     e.u8[2] = s->match.unstick_count;
@@ -204,7 +241,10 @@ static void record_match_transition(uint32_t now_ms, uint32_t dwell_ms, uint8_t 
     e.v[1] = (int16_t)s->match.trips_done;
     e.v[2] = (s->match.est_score > 32767U) ? 32767 : (int16_t)s->match.est_score;
     e.v[3] = clamp_i16(s->yaw_deg);
-    e.v[4] = (int16_t)s->match.active_fail_spots;
+    const uint16_t packed_spots =
+        (uint16_t)(((uint16_t)(s->match.active_conflict_clusters & 0x0FU) << 8) |
+                   (uint16_t)(s->match.active_fail_spots & 0xFFU));
+    e.v[4] = (int16_t)packed_spots;
     const uint16_t packed_gko =
         (uint16_t)((clamp_u5(s->match.green_delivered) << 10) |
                    (clamp_u5(s->match.black_delivered) << 5) |
@@ -250,6 +290,8 @@ static void record_approach_transition(uint32_t now_ms, uint32_t dwell_ms, uint8
     e.old_state = old_st;
     e.new_state = (uint8_t)s->approach.state;
     e.result = (uint8_t)s->approach.result;
+    e.flags = (uint8_t)((s->approach.mid_hop_used ? LOG_APP_FLAG_MID_HOP : 0U) |
+                        (s->approach.wide_orange_rejected ? LOG_APP_FLAG_WIDE_REJ : 0U));
     e.u8[0] = s->approach.class_mask;
     e.u8[1] = s->approach.locked_class_id;
     e.u8[2] = (uint8_t)((clamp_u4(s->approach.miss_frames) << 4) |
@@ -275,7 +317,11 @@ static void record_capture_transition(uint32_t now_ms, uint32_t dwell_ms, uint8_
     e.new_state = (uint8_t)s->capture.state;
     e.result = (uint8_t)s->capture.result;
     const uint8_t load_bits = (uint8_t)(((unsigned)s->capture.load.type & 0x03U) << 1);
-    e.flags = (uint8_t)((s->capture.first_trip ? LOG_CAP_FLAG_FIRST : 0U) | load_bits);
+    const uint8_t stage_bits =
+        (uint8_t)(((unsigned)s->capture.reject_stage & 0x03U) << LOG_CAP_STAGE_SHIFT);
+    e.flags = (uint8_t)((s->capture.first_trip ? LOG_CAP_FLAG_FIRST : 0U) | load_bits |
+                        (s->capture.reject_backed_out ? LOG_CAP_FLAG_BACKED_OUT : 0U) |
+                        stage_bits);
     e.u8[0] = s->capture.class_mask;
     e.u8[1] = s->capture.locked_class_id;
     e.u8[2] = s->capture.align_retries;
@@ -523,16 +569,21 @@ void mission_log_format_entry(const mission_log_entry_t *e, char *out, size_t ca
         }
         else
         {
+            const uint16_t pspots = (uint16_t)e->v[4];
+            const unsigned fsp = (unsigned)(pspots & 0xFFU);
+            const unsigned ccl = (unsigned)((pspots >> 8) & 0x0FU);
+            const uint8_t scan_r = (uint8_t)((e->flags >> LOG_MATCH_SCAN_SHIFT) & 0x03U);
             snprintf(out, capacity,
                      "LOG #%04lu t=%lu +%lums MATCH %s->%s rem=%ds unl=%u trips=%d score=%d "
-                     "pick=%s repos=%u unst=%u fsp=%d yaw=%+dd\r\n",
+                     "pick=%s repos=%u unst=%u fsp=%u ccl=%u scan=%s yaw=%+dd\r\n",
                      (unsigned long)e->seq, (unsigned long)e->ts_ms, (unsigned long)e->dwell_ms,
                      mission_match_state_name((mission_match_state_t)e->old_state),
                      mission_match_state_name((mission_match_state_t)e->new_state),
                      (int)e->v[0], (e->flags & LOG_MATCH_FLAG_UNLOCKED) != 0U ? 1U : 0U,
                      (int)e->v[1], (int)e->v[2],
                      mission_pick_kind_name((mission_pick_kind_t)e->u8[0]),
-                     (unsigned)e->u8[1], (unsigned)e->u8[2], (int)e->v[4], (int)e->v[3]);
+                     (unsigned)e->u8[1], (unsigned)e->u8[2], fsp, ccl,
+                     scan_end_name(scan_r), (int)e->v[3]);
         }
         break;
 
@@ -576,11 +627,12 @@ void mission_log_format_entry(const mission_log_entry_t *e, char *out, size_t ca
         {
             snprintf(out, capacity,
                      "LOG #%04lu t=%lu +%lums APP %s->IDLE res=%s cls=%u x=%d y=%d rem=%d "
-                     "miss=%u jump=%u\r\n",
+                     "miss=%u jump=%u hop=%u\r\n",
                      (unsigned long)e->seq, (unsigned long)e->ts_ms, (unsigned long)e->dwell_ms,
                      approach_p0_state_name((approach_p0_state_t)e->old_state),
                      approach_p0_result_name((approach_p0_result_t)e->result),
-                     (unsigned)e->u8[1], (int)e->v[0], (int)e->v[1], (int)e->v[4], miss, jump);
+                     (unsigned)e->u8[1], (int)e->v[0], (int)e->v[1], (int)e->v[4], miss, jump,
+                     (e->flags & LOG_APP_FLAG_MID_HOP) != 0U ? 1U : 0U);
         }
         else
         {
@@ -608,14 +660,17 @@ void mission_log_format_entry(const mission_log_entry_t *e, char *out, size_t ca
         const unsigned bc = (unsigned)(pload & 0x0FU);
         if ((capture_p1_state_t)e->new_state == CAPTURE_P1_IDLE)
         {
+            const uint8_t stg = (uint8_t)((e->flags >> LOG_CAP_STAGE_SHIFT) & 0x03U);
             snprintf(out, capacity,
                      "LOG #%04lu t=%lu +%lums CAP %s->IDLE res=%s load=%s(g%u,k%u,o%u,b%u) "
-                     "x=%d y=%d aln=%u\r\n",
+                     "x=%d y=%d aln=%u stg=%s bk=%u\r\n",
                      (unsigned long)e->seq, (unsigned long)e->ts_ms, (unsigned long)e->dwell_ms,
                      capture_p1_state_name((capture_p1_state_t)e->old_state),
                      capture_p1_result_name((capture_p1_result_t)e->result),
                      capture_p1_load_name(ltype), gc, kc, oc, bc,
-                     (int)e->v[0], (int)e->v[1], (unsigned)e->u8[2]);
+                     (int)e->v[0], (int)e->v[1], (unsigned)e->u8[2],
+                     cap_reject_stage_name(stg),
+                     (e->flags & LOG_CAP_FLAG_BACKED_OUT) != 0U ? 1U : 0U);
         }
         else
         {

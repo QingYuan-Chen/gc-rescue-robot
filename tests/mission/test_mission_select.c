@@ -263,11 +263,12 @@ int main(void)
         assert(!mission_segment_hits_two_stage_corridor(500.0f, 0.0f, 520.0f, 0.0f,
                                                         381.0f, 112.0f, 476.0f, 68.0f));
 
-        /* 10b. 临蓝单伤员（蓝块在目标侧旁 70 mm，不挡行驶走廊）仅降权 0.90 -> 13.5 仍胜过同距干净单黑 8.0。 */
+        /* 10b. 临蓝单伤员（蓝块在进爪后侧 (685, 35)，不侵入全行程前铲/张爪包络且距目标 < 90 mm）
+         *      仅降权 0.90 -> 13.5 仍胜过同距干净单黑 8.0；而正侧旁 (600, 95) 蓝块落入 CAD 110 mm 张爪包络必须硬淘汰。 */
         mission_select_unlocked_result_t ures;
         vision_target_t near_blue_tgts[3] = {
             make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
-            make_obj(VISION_CLASS_BLUE_CUBE, 600.0f, 70.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 685.0f, 35.0f, 40.0f),
             make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, -180.0f, 40.0f)
         };
         vision_snapshot_t snap = make_snap(near_blue_tgts, 3U);
@@ -275,11 +276,17 @@ int main(void)
                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
         assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.near_blue);
 
-        /* 10c. 临蓝双绿（9.0）仍胜过同距干净单黑（8.0）。 */
+        near_blue_tgts[1] = make_obj(VISION_CLASS_BLUE_CUBE, 600.0f, 95.0f, 40.0f);
+        snap = make_snap(near_blue_tgts, 3U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_BLACK_SINGLE && ures.rejected_blue == 1U);
+
+        /* 10c. 临蓝双绿（蓝块在中点侧旁 135 mm，内缘 115 > 110 mm 且距右侧绿块 < 90 mm）仍胜过同距干净单黑。 */
         vision_target_t near_pair_tgts[4] = {
             make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 0.0f, 40.0f),
             make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 60.0f, 40.0f),
-            make_obj(VISION_CLASS_BLUE_CUBE, 600.0f, 125.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 600.0f, 165.0f, 40.0f),
             make_obj(VISION_CLASS_BLACK_PYRAMID, 600.0f, -180.0f, 40.0f)
         };
         snap = make_snap(near_pair_tgts, 4U);
@@ -298,17 +305,17 @@ int main(void)
                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
         assert(ures.kind == MISSION_PICK_BLACK_SINGLE && ures.rejected_blue == 1U);
 
-        /* 10e. 橙块紧贴非蓝伴生 (< 45 mm) 软降权 0.55：干净双绿 (10.0) 胜过紧贴橙 (8.25)。 */
-        vision_target_t mix_tgts[4] = {
+        /* 10e. 橙块紧贴绿块 (600, 48) 会触发 P1 伴生混夹，直接淘汰混夹橙/绿，稳定选择旁边独立绿块。 */
+        vision_target_t mix_tgts[3] = {
             make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
-            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 42.0f, 40.0f),
-            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -160.0f, 40.0f),
-            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -225.0f, 40.0f)
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 48.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -180.0f, 40.0f)
         };
-        snap = make_snap(mix_tgts, 4U);
+        snap = make_snap(mix_tgts, 3U);
         assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
-        assert(ures.kind == MISSION_PICK_GREEN_GREEN);
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE && ures.geo.y_mm < -100.0f &&
+               ures.rejected_mixed >= 2U);
     }
 
     /* 11. M6 局部失败点降权（1 次乘 0.30 让位，>=2 次跳过）与 Endgame 残局最大耗时淘汰。 */
@@ -446,11 +453,12 @@ int main(void)
         assert(ures.kind == MISSION_PICK_BLACK_SINGLE);
     }
 
-    /* 17. 统一 25 mm 解锁态蓝块走廊：位于旧 55 mm 断层内 (535, 95) 放行，侵入前铲段 (485, 95) 稳定拦截。 */
+    /* 17. 全行程前铲 + CAD 110 mm 张爪外包络蓝块拦截：
+     *     前铲/张爪外安全侧 (535, 138) 放行，而侵入 P1 前铲终点 (535, 95) 或 (570, 95) 必须稳定拦截。 */
     {
         vision_target_t tgts_pass[2] = {
             make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 0.0f, 40.0f),
-            make_obj(VISION_CLASS_BLUE_CUBE, 535.0f, 95.0f, 40.0f)
+            make_obj(VISION_CLASS_BLUE_CUBE, 535.0f, 138.0f, 40.0f)
         };
         vision_snapshot_t snap = make_snap(tgts_pass, 2U);
         mission_select_unlocked_result_t ures;
@@ -460,7 +468,7 @@ int main(void)
 
         vision_target_t tgts_blk[2] = {
             make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 0.0f, 40.0f),
-            make_obj(VISION_CLASS_BLUE_CUBE, 485.0f, 95.0f, 40.0f)
+            make_obj(VISION_CLASS_BLUE_CUBE, 535.0f, 95.0f, 40.0f)
         };
         snap = make_snap(tgts_blk, 2U);
         assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
@@ -569,6 +577,322 @@ int main(void)
                                                     VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, true,
                                                     hint_brg, hint_rng, &res));
         assert(res.has_target && res.target_index == 0U);
+    }
+
+    /* 20. Batch 1 回归：三类核心摆位+镜像、蓝/非蓝分层、小角直行、宽橙分级、双收纵深 20 mm、三物资超载与 COARSE 含邻块。 */
+    {
+        mission_select_unlocked_result_t ures;
+        mission_select_unlocked_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+
+        /* 20a. 绿 (700, 0) 被前方橙 (450, 0) 阻挡：优先选橙；屏蔽橙后绿也应因前铲/闭爪阻挡被淘汰。 */
+        vision_target_t front_blk[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 700.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 450.0f, 0.0f, 40.0f)
+        };
+        vision_snapshot_t snap = make_snap(front_blk, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.target_index == 1U);
+
+        opts.class_mask = VISION_MASK_GREEN_ONLY;
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.rejected_path == 1U && ures.reason == MISSION_SELECT_ERR_REJECTED_PATH);
+        memset(&opts, 0, sizeof(opts));
+
+        /* 20b. 密集场分层策略：
+         *      - 正前窄通道异类绿块 (D-80, ±35)（|my|<=50 会被闭爪顶推混夹）硬拒橙块；
+         *      - 前铲外侧绿块 (570, ±95) 仅软降权（×0.60）不硬杀，避免密集场连续空转；
+         *      - 前铲外侧蓝块 (570, ±95) 仍严格硬拒（REJECTED_BLUE）。 */
+        const float d_list[2] = {500.0f, 650.0f};
+        const float y_signs[2] = {1.0f, -1.0f};
+        for (unsigned di = 0U; di < 2U; di++)
+        {
+            for (unsigned si = 0U; si < 2U; si++)
+            {
+                vision_target_t c_tgts[3] = {
+                    make_obj(VISION_CLASS_ORANGE_CUBE, d_list[di], 0.0f, 40.0f),
+                    make_obj(VISION_CLASS_GREEN_CUBE, d_list[di] - 80.0f, 35.0f * y_signs[si], 40.0f),
+                    make_obj(VISION_CLASS_GREEN_CUBE, 540.0f, -180.0f * y_signs[si], 40.0f)
+                };
+                snap = make_snap(c_tgts, 3U);
+                assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                                      VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL,
+                                                      &ures));
+                assert(ures.kind == MISSION_PICK_GREEN_SINGLE);
+            }
+        }
+        for (unsigned si = 0U; si < 2U; si++)
+        {
+            vision_target_t shovel_green[2] = {
+                make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f),
+                make_obj(VISION_CLASS_GREEN_CUBE, 570.0f, 95.0f * y_signs[si], 40.0f)
+            };
+            snap = make_snap(shovel_green, 2U);
+            opts.class_mask = VISION_MASK_ORANGE_ONLY;
+            assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts,
+                                                  &ures));
+            const float u_crowded = ures.utility;
+            vision_target_t clean_orange = make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f);
+            snap = make_snap(&clean_orange, 1U);
+            assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts,
+                                                  &ures));
+            assert(u_crowded < ures.utility * 0.70f);
+
+            vision_target_t shovel_blue[2] = {
+                make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f),
+                make_obj(VISION_CLASS_BLUE_CUBE, 570.0f, 95.0f * y_signs[si], 40.0f)
+            };
+            snap = make_snap(shovel_blue, 2U);
+            assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                                   VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts,
+                                                   &ures));
+            assert(ures.rejected_blue == 1U);
+        }
+        memset(&opts, 0, sizeof(opts));
+
+        /* 20c. 蓝/非蓝分层：同深侧旁 100 mm 处的非蓝绿块不误杀 15 分橙块。 */
+        vision_target_t side_green[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 100.0f, 40.0f)
+        };
+        snap = make_snap(side_green, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE);
+
+        /* 20d. 宽橙分级：155 mm 静止态淘汰；旋转扫描态在无直取时标记 need_static_width_check，有直取时让位；180 mm 恒淘汰。 */
+        vision_target_t wide_o = make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 155.0f);
+        snap = make_snap(&wide_o, 1U);
+        opts.obs_mode = MISSION_SEL_OBS_STATIC;
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.rejected_wide_orange == 1U &&
+               ures.reason == MISSION_SELECT_ERR_REJECTED_WIDE_ORANGE);
+
+        opts.obs_mode = MISSION_SEL_OBS_SPIN;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.need_static_width_check);
+
+        vision_target_t wide_plus_g[2] = {
+            wide_o,
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -200.0f, 40.0f)
+        };
+        snap = make_snap(wide_plus_g, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE && !ures.need_static_width_check);
+
+        vision_target_t super_wide_o = make_obj(VISION_CLASS_ORANGE_CUBE, 600.0f, 0.0f, 182.0f);
+        snap = make_snap(&super_wide_o, 1U);
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        memset(&opts, 0, sizeof(opts));
+
+        /* 20e. 天然双收纵向中心差边界：20 mm 允许双收；26 / 45 / 50 / 65 mm 取消双收降为单取。 */
+        vision_target_t pair_20[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 591.0f, -25.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 609.0f, 25.0f, 40.0f)
+        };
+        snap = make_snap(pair_20, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_GREEN_GREEN);
+
+        const float dx_over[4] = {26.0f, 45.0f, 50.0f, 65.0f};
+        for (unsigned k = 0U; k < 4U; k++)
+        {
+            vision_target_t pair_bad[2] = {
+                make_obj(VISION_CLASS_GREEN_CUBE, 600.0f - 0.5f * dx_over[k], -18.0f, 40.0f),
+                make_obj(VISION_CLASS_GREEN_CUBE, 600.0f + 0.5f * dx_over[k], 18.0f, 40.0f)
+            };
+            snap = make_snap(pair_bad, 2U);
+            assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                                  VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL,
+                                                  &ures));
+            assert(ures.kind == MISSION_PICK_GREEN_SINGLE);
+        }
+
+        /* 20f. 三物资容量上限（紧密 3 绿簇、或 82 mm 宽合并绿框 + 1 绿块）均被 REJECTED_CAPACITY 拦截。 */
+        vision_target_t three_greens[3] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -25.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, 25.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 628.0f, 0.0f, 40.0f)
+        };
+        snap = make_snap(three_greens, 3U);
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.rejected_capacity >= 1U && ures.reason == MISSION_SELECT_ERR_REJECTED_CAPACITY);
+
+        vision_target_t wide_plus_third[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 600.0f, -15.0f, 82.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 605.0f, 35.0f, 40.0f)
+        };
+        snap = make_snap(wide_plus_third, 2U);
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.rejected_capacity >= 1U);
+
+        /* 20g. COARSE 远距（1000 mm）：孤立橙块无需中停，含邻近绿块置 need_mid_hop=true 且不误淘汰。 */
+        vision_target_t far_solo = make_obj(VISION_CLASS_ORANGE_CUBE, 1000.0f, 0.0f, 80.0f);
+        snap = make_snap(&far_solo, 1U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && !ures.need_mid_hop);
+
+        vision_target_t far_nb[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 1000.0f, 0.0f, 80.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 1000.0f, 70.0f, 40.0f)
+        };
+        snap = make_snap(far_nb, 2U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, NULL, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.need_mid_hop);
+
+        /* 20h. |θ| <= 2° 按车头轴 +X 直行并保留 y1 残差：目标 (700, 22) 偏角 1.8°，
+         *      伴生绿块 (700, 75)（内缘 55 > 48，但距 y1=22 仅 33 <= 48）必须命中 y1 伴生带被拦下。 */
+        vision_target_t small_ang[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 700.0f, 22.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 700.0f, 75.0f, 40.0f)
+        };
+        snap = make_snap(small_ang, 2U);
+        opts.class_mask = VISION_MASK_ORANGE_ONLY;
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.rejected_mixed == 1U);
+    }
+
+    /* 21. Batch 2: 选块器单次遍历 Hint 复验（OK / MISSING / CONFLICT 不绕过安全过滤 + 宽橙方向屏蔽）。 */
+    {
+        vision_snapshot_t snap;
+        mission_select_unlocked_result_t ures;
+        mission_select_unlocked_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+        opts.obs_mode = MISSION_SEL_OBS_STATIC;
+
+        /* 21a. Hint 指向蓝块挡路的橙块：绝不绕过安全检查，primary_hint_status 必须为 CONFLICT，且最优切换至同视野安全绿块。 */
+        vision_target_t blocked_hint[3] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_BLUE_CUBE, 260.0f, 95.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, -220.0f, 40.0f)
+        };
+        for (unsigned i = 0U; i < 3U; i++) { blocked_hint[i].track_id = 0U; }
+        snap = make_snap(blocked_hint, 3U);
+        opts.primary_hint = (mission_select_target_hint_t){
+            .valid = true,
+            .pick_kind = MISSION_PICK_ORANGE_SINGLE,
+            .class_a = VISION_CLASS_ORANGE_CUBE,
+            .class_b = 0xFFU,
+            .exp_bearing_deg = 0.0f,
+            .exp_range_mm = 650.0f
+        };
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.primary_hint_status == MISSION_HINT_CONFLICT);
+        assert(ures.kind == MISSION_PICK_GREEN_SINGLE && ures.target_index == 2U);
+
+        /* 21b. 同帧同时评估 primary(绿) 与 challenger(橙) 均为 OK。 */
+        vision_target_t dual_ok[2] = {
+            make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, -150.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 150.0f, 40.0f)
+        };
+        dual_ok[0].track_id = 0U;
+        dual_ok[1].track_id = 0U;
+        snap = make_snap(dual_ok, 2U);
+        opts.primary_hint = (mission_select_target_hint_t){
+            .valid = true,
+            .pick_kind = MISSION_PICK_GREEN_SINGLE,
+            .class_a = VISION_CLASS_GREEN_CUBE,
+            .class_b = 0xFFU,
+            .exp_bearing_deg = atan2f(-150.0f, 650.0f) * (180.0f / 3.14159265f),
+            .exp_range_mm = hypotf(650.0f, -150.0f)
+        };
+        opts.challenger_hint = (mission_select_target_hint_t){
+            .valid = true,
+            .pick_kind = MISSION_PICK_ORANGE_SINGLE,
+            .class_a = VISION_CLASS_ORANGE_CUBE,
+            .class_b = 0xFFU,
+            .exp_bearing_deg = atan2f(150.0f, 650.0f) * (180.0f / 3.14159265f),
+            .exp_range_mm = hypotf(650.0f, 150.0f)
+        };
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.primary_hint_status == MISSION_HINT_OK && ures.primary_hint_cand.target_index == 0U);
+        assert(ures.challenger_hint_status == MISSION_HINT_OK && ures.challenger_hint_cand.target_index == 1U);
+        assert(ures.target_index == 1U);
+
+        /* 21c. 旋转扫描宽橙屏蔽槽：已加入 skip_wide 的方向不再反复触发停车核宽。 */
+        memset(&opts, 0, sizeof(opts));
+        opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+        opts.obs_mode = MISSION_SEL_OBS_SPIN;
+        vision_target_t wide_o = make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 160.0f);
+        wide_o.track_id = 0U;
+        snap = make_snap(&wide_o, 1U);
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.need_static_width_check);
+        opts.skip_wide_count = 1U;
+        opts.skip_wide_bearing_deg[0] = 0.0f;
+        opts.skip_wide_range_mm[0] = 650.0f;
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.rejected_wide_orange == 1U);
+    }
+
+    /* 22. Batch 3: 冲突簇冷却过滤（仅屏蔽冷却簇成员，不连坐远处孤立同类块，同步返回 HINT_CONFLICT）。 */
+    {
+        vision_snapshot_t snap;
+        mission_select_unlocked_result_t ures;
+        mission_select_unlocked_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+        opts.conflict_cluster_count = 1U;
+        opts.conflict_clusters[0] = (mission_conflict_cluster_body_t){
+            .class_mask = (uint8_t)(VISION_MASK_ORANGE_ONLY | VISION_MASK_GREEN_ONLY),
+            .member_count = 2U,
+            .x_mm = {650.0f, 650.0f},
+            .y_mm = {0.0f, 48.0f}
+        };
+
+        /* 22a. 冷却簇内橙块和绿块均被 REJECTED_CONFLICT 拦停；Hint 指向冷却橙返 CONFLICT。 */
+        vision_target_t cooled_only[2] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 48.0f, 40.0f)
+        };
+        cooled_only[0].track_id = 0U;
+        cooled_only[1].track_id = 0U;
+        snap = make_snap(cooled_only, 2U);
+        opts.primary_hint = (mission_select_target_hint_t){
+            .valid = true,
+            .pick_kind = MISSION_PICK_ORANGE_SINGLE,
+            .class_a = VISION_CLASS_ORANGE_CUBE,
+            .class_b = 0xFFU,
+            .exp_bearing_deg = 0.0f,
+            .exp_range_mm = 650.0f
+        };
+        assert(!mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                               VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.rejected_conflict == 2U && ures.reason == MISSION_SELECT_ERR_REJECTED_CONFLICT);
+        assert(ures.primary_hint_status == MISSION_HINT_CONFLICT);
+
+        /* 22b. 远处孤立同类橙块 (650, -280) 不受局部冲突簇连坐，立即可选。 */
+        vision_target_t with_iso[3] = {
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, 0.0f, 40.0f),
+            make_obj(VISION_CLASS_GREEN_CUBE, 650.0f, 48.0f, 40.0f),
+            make_obj(VISION_CLASS_ORANGE_CUBE, 650.0f, -280.0f, 40.0f)
+        };
+        for (unsigned i = 0U; i < 3U; i++) { with_iso[i].track_id = 0U; }
+        snap = make_snap(with_iso, 3U);
+        opts.primary_hint.valid = false;
+        assert(mission_select_unlocked_target(&snap, &servo_p0, now_ms, true,
+                                              VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &opts, &ures));
+        assert(ures.kind == MISSION_PICK_ORANGE_SINGLE && ures.target_index == 2U);
+        assert(ures.rejected_conflict == 2U);
     }
 
     assert(critical == 0U);

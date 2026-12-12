@@ -61,6 +61,38 @@ typedef struct
 
 typedef struct
 {
+    bool valid;
+    uint8_t member_count; /* 1=单块，2=天然双收 */
+    uint8_t class_ids[2];
+    float local_x_mm[2];
+    float local_y_mm[2];
+    float lock_range_mm; /* P0 终锁时的距离，用于线性插值椭圆门限 */
+} capture_p1_target_hint_t;
+
+typedef enum
+{
+    CAPTURE_P1_REJECT_NONE = 0U,
+    CAPTURE_P1_REJECT_PRE_SCAN,
+    CAPTURE_P1_REJECT_FINAL_DRIVE,
+    CAPTURE_P1_REJECT_POST_VERIFY
+} capture_p1_reject_stage_t;
+
+/* P1 混抓/超载/伴生拒收时锁存的局域坐标证据（供上层写入冲突簇冷却表）。 */
+typedef struct
+{
+    bool valid;
+    bool from_ring_center;
+    uint8_t class_mask;
+    uint8_t member_count;
+    float local_x_mm[2];
+    float local_y_mm[2];
+    float approach_yaw_rad;
+    float car_x_mm;
+    float car_y_mm;
+} capture_p1_conflict_evidence_t;
+
+typedef struct
+{
     capture_p1_state_t state;
     capture_p1_result_t result;
     uint8_t class_mask;
@@ -74,6 +106,9 @@ typedef struct
     float planned_drive_mm;
     float remaining_mm;
     capture_p1_load_t load;
+    capture_p1_reject_stage_t reject_stage;
+    bool reject_backed_out;
+    capture_p1_conflict_evidence_t conflict_evidence;
     uint32_t state_enter_ms;
     uint32_t elapsed_ms;
 } capture_p1_status_t;
@@ -86,6 +121,10 @@ bool capture_p1_set_ring_config(const capture_p1_ring_config_t *cfg);
 
 /* 启动 P1 静止定距进爪与双检围拢：强制屏蔽蓝块；first_trip=true 时仅允许绿块掩码。 */
 bool capture_p1_start(uint8_t class_mask, bool first_trip, uint32_t now_ms);
+
+/* 携带 P0 静止终锁局域坐标提示启动解锁态 P1 抓取（hint==NULL 或无效时等价于无提示解锁态抓取）。 */
+bool capture_p1_start_hint(uint8_t class_mask, const capture_p1_target_hint_t *hint,
+                           uint32_t now_ms);
 
 /* 立即中止夹取流程，运动中触发双高主动电制动急停。 */
 void capture_p1_abort(void);

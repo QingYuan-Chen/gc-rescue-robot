@@ -503,11 +503,63 @@ static void test_max_formatted_line_length_safety(void)
     assert(strlen(out) < MISSION_LOG_LINE_MAX);
 }
 
+static void test_batch3_extended_log_fields(void)
+{
+    assert(sizeof(mission_log_entry_t) == 32U);
+    mission_log_init();
+    exec_cmd("log stream on");
+    mission_log_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    mission_log_poll_snapshot(100U, &snap);
+
+    /* MATCH: active_conflict_clusters + last_scan_end_reason=FULL_360 */
+    snap.match.state = MATCH_REPOSITION;
+    snap.match.unlocked = true;
+    snap.match.active_fail_spots = 2U;
+    snap.match.active_conflict_clusters = 3U;
+    snap.match.last_scan_end_reason = 1U;
+    /* APPROACH: mid_hop_used=true */
+    snap.approach.state = APPROACH_P0_IDLE;
+    snap.approach.result = APPROACH_P0_RES_OK;
+    snap.approach.mid_hop_used = true;
+    /* CAPTURE: reject_stage=POST_VERIFY + reject_backed_out=true */
+    snap.capture.state = CAPTURE_P1_IDLE;
+    snap.capture.result = CAPTURE_P1_RES_MIXED_REJECTED;
+    snap.capture.reject_stage = CAPTURE_P1_REJECT_POST_VERIFY;
+    snap.capture.reject_backed_out = true;
+    mission_log_poll_snapshot(200U, &snap);
+
+    char line[MISSION_LOG_LINE_MAX];
+    uint32_t seq = 0U;
+    bool saw_match = false;
+    bool saw_app = false;
+    bool saw_cap = false;
+    while (mission_log_stream_peek(line, sizeof(line), &seq))
+    {
+        if (strstr(line, "MATCH ") != NULL && strstr(line, "fsp=2 ccl=3 scan=360") != NULL)
+        {
+            saw_match = true;
+        }
+        if (strstr(line, "APP ") != NULL && strstr(line, "hop=1") != NULL)
+        {
+            saw_app = true;
+        }
+        if (strstr(line, "CAP ") != NULL && strstr(line, "stg=POST bk=1") != NULL)
+        {
+            saw_cap = true;
+        }
+        assert(strlen(line) < MISSION_LOG_LINE_MAX);
+        mission_log_stream_commit(seq);
+    }
+    assert(saw_match && saw_app && saw_cap);
+}
+
 int main(void)
 {
     test_six_modules_and_formatting();
     test_ring_overwrite_and_stream_peek_commit();
     test_max_formatted_line_length_safety();
+    test_batch3_extended_log_fields();
     assert(critical_depth == 0U);
     puts("PASS: mission_log (6-module observer, 32B ring overwrite, peek/commit stream, CLI & length bound)");
     return 0;

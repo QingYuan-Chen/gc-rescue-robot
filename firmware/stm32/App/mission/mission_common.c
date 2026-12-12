@@ -88,6 +88,15 @@ bool mission_is_settled_at(uint32_t changed_ms, uint32_t wait_ms,
     return (int32_t)(query_ms - changed_ms) >= (int32_t)wait_ms;
 }
 
+bool mission_is_captured_after(uint32_t capture_ms, uint32_t ref_ms, uint32_t now_ms)
+{
+    if ((uint32_t)(now_ms - ref_ms) >= 60000U)
+    {
+        return true;
+    }
+    return (int32_t)(capture_ms - ref_ms) >= 0;
+}
+
 void mission_frame_sync(mission_frame_tracker_t *tracker, uint32_t now_ms,
                         vision_snapshot_t *scratch_snap)
 {
@@ -302,7 +311,11 @@ void mission_spin_scan_reset(mission_spin_scan_t *scan, uint32_t now_ms)
         .enter_ms = now_ms,
         .spin_start_ms = now_ms,
         .last_vw_ms = now_ms,
-        .start_yaw_rad = 0.0f
+        .start_yaw_rad = 0.0f,
+        .end_reason = MISSION_SPIN_END_NONE,
+        .heading_always_valid = true,
+        .vision_healthy = true,
+        .valid_frames = 0U
     };
 }
 
@@ -348,6 +361,10 @@ mission_spin_scan_state_t mission_spin_scan_step(
         }
         heading_get_status(scratch_heading);
         scan->start_yaw_rad = scratch_heading->yaw_rad;
+        scan->heading_always_valid = scratch_heading->valid;
+        scan->vision_healthy = true;
+        scan->valid_frames = 0U;
+        scan->end_reason = MISSION_SPIN_END_NONE;
         scan->spinning = true;
         scan->spin_start_ms = now_ms;
         scan->last_vw_ms = now_ms;
@@ -356,10 +373,17 @@ mission_spin_scan_state_t mission_spin_scan_step(
     }
 
     heading_get_status(scratch_heading);
-    if ((scratch_heading->valid &&
-         fabsf(scratch_heading->yaw_rad - scan->start_yaw_rad) >= 2.0f * MISSION_PI) ||
-        (uint32_t)(now_ms - scan->spin_start_ms) >= scan_timeout_ms)
+    if (!scratch_heading->valid)
     {
+        scan->heading_always_valid = false;
+    }
+    const bool full_360 =
+        scratch_heading->valid && scan->heading_always_valid &&
+        fabsf(scratch_heading->yaw_rad - scan->start_yaw_rad) >= 2.0f * MISSION_PI;
+    const bool timed_out = (uint32_t)(now_ms - scan->spin_start_ms) >= scan_timeout_ms;
+    if (full_360 || timed_out)
+    {
+        scan->end_reason = full_360 ? MISSION_SPIN_END_FULL_360 : MISSION_SPIN_END_TIMEOUT;
         chassis_brake_stop();
         return MISSION_SPIN_COMPLETE;
     }

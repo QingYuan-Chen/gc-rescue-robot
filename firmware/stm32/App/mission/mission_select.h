@@ -20,8 +20,31 @@ typedef enum
     MISSION_SELECT_ERR_REJECTED_BLUE,
     MISSION_SELECT_ERR_REJECTED_BASE_ZONE,
     MISSION_SELECT_ERR_REJECTED_TIME,
-    MISSION_SELECT_ERR_REJECTED_FAIL_SPOT
+    MISSION_SELECT_ERR_REJECTED_FAIL_SPOT,
+    MISSION_SELECT_ERR_REJECTED_PATH,
+    MISSION_SELECT_ERR_REJECTED_MIXED,
+    MISSION_SELECT_ERR_REJECTED_CAPACITY,
+    MISSION_SELECT_ERR_REJECTED_WIDE_ORANGE,
+    MISSION_SELECT_ERR_REJECTED_CONFLICT
 } mission_select_reason_t;
+
+/* 解锁态选块观察阶段：静止态严卡 145 mm 单橙宽度上限；旋转扫描态允许 145~175 mm 宽橙触发停车核宽。 */
+typedef enum
+{
+    MISSION_SEL_OBS_STATIC = 0U,
+    MISSION_SEL_OBS_SPIN
+} mission_select_obs_mode_t;
+
+/* 选块器透传的闭爪椭圆几何参数（全 0 表示采用 mission_config.h 默认宏，支持 capture set 热调且零反向依赖）。 */
+typedef struct
+{
+    float ring_cx_mm;
+    float ring_cy_mm;
+    float ring_rx_mm;
+    float ring_ry_mm;
+    float blue_rx_mm;
+    float blue_ry_mm;
+} mission_ring_geom_t;
 
 typedef enum
 {
@@ -43,34 +66,109 @@ typedef struct
     float y_mm;
 } mission_fail_spot_body_t;
 
+/* 折算至当前车体系的冲突簇冷却项（独立于 fail_spots，仅屏蔽冷却中的局部冲突簇，不连坐远处孤立块）。 */
+typedef struct
+{
+    uint8_t class_mask;
+    uint8_t member_count;
+    float x_mm[2];
+    float y_mm[2];
+} mission_conflict_cluster_body_t;
+
+/* 选块器单次遍历复验的目标提示（用于旋转扫描、静止观察、高分竞争与 P0 锁点，绝不绕过安全过滤）。 */
+typedef struct
+{
+    bool valid;
+    mission_pick_kind_t pick_kind;
+    uint8_t class_a;
+    uint8_t class_b;       /* 单块为 0xFF */
+    float exp_bearing_deg; /* 期望车体方位（deg） */
+    float exp_range_mm;    /* 期望车体距离（mm） */
+} mission_select_target_hint_t;
+
+typedef enum
+{
+    MISSION_HINT_NONE = 0U,
+    MISSION_HINT_OK,       /* 同位目标仍在场且通过全部路径/容量/失败表检查 */
+    MISSION_HINT_MISSING,  /* 本帧未见同位目标（隔帧漏检可保留样本） */
+    MISSION_HINT_CONFLICT  /* 同位目标仍在场但已失去直取资格（宽框/混夹/挡路/超载/冷却），应立即切换 */
+} mission_select_hint_status_t;
+
+typedef struct
+{
+    bool valid;
+    bool near_blue;
+    bool need_mid_hop;
+    bool need_static_width_check;
+    mission_pick_kind_t kind;
+    uint8_t target_index;
+    uint8_t pair_index;
+    uint8_t locked_class_id;
+    uint8_t capture_mask;
+    uint8_t member_count;
+    uint8_t member_class[2];
+    float member_x_mm[2];
+    float member_y_mm[2];
+    vision_geo_point_t geo;
+    float v_eff;
+    float t_est_s;
+    float utility;
+} mission_select_candidate_t;
+
+#define MISSION_UNLOCKED_SKIP_WIDE_CAP 2U
+
 typedef struct
 {
     uint8_t class_mask;     /* 允许参选的类别掩码，0 表示默认 VISION_MASK_SAFE_OBJECTS */
     float p_deliver_black;  /* 黑锥推送难度折算系数（<=0 使用默认 0.80） */
     float max_est_trip_s;   /* <=0 不限；Endgame 时传 T_rem - 2.5f 淘汰远距目标 */
+    mission_select_obs_mode_t obs_mode;
+    mission_ring_geom_t ring_geom;
+    mission_select_target_hint_t primary_hint;
+    mission_select_target_hint_t challenger_hint;
+    uint8_t skip_wide_count;
+    float skip_wide_bearing_deg[MISSION_UNLOCKED_SKIP_WIDE_CAP];
+    float skip_wide_range_mm[MISSION_UNLOCKED_SKIP_WIDE_CAP];
     uint8_t fail_spot_count;
     mission_fail_spot_body_t fail_spots[MISSION_UNLOCKED_FAIL_SPOT_CAP];
+    uint8_t conflict_cluster_count;
+    mission_conflict_cluster_body_t conflict_clusters[MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP];
 } mission_select_unlocked_opts_t;
 
 typedef struct
 {
     bool has_target;
-    bool near_blue;          /* 选中目标周边存在邻近蓝块（已按 0.90 软降权，未硬淘汰） */
+    bool near_blue;               /* 选中目标周边存在邻近蓝块（已按 0.90 软降权，未硬淘汰） */
+    bool need_mid_hop;            /* COARSE 远距目标附近存在非蓝邻块，须首跳停 600 mm 精测带重锁 */
+    bool need_static_width_check; /* 旋转扫描中 145~175 mm 疑似拖影宽橙，仅触发停车核宽 */
     mission_pick_kind_t kind;
     mission_select_reason_t reason;
     uint8_t target_index;
     uint8_t pair_index;      /* 天然双收第二块索引，单块为 0xFF */
     uint8_t locked_class_id; /* 主目标类别 */
     uint8_t capture_mask;    /* 交接给 capture_p1 的目标掩码 */
+    uint8_t member_count;
+    uint8_t member_class[2];
+    float member_x_mm[2];
+    float member_y_mm[2];
     vision_geo_point_t geo;  /* 逼近目标点（双收时取两块中点） */
     float v_eff;
     float t_est_s;
     float utility;
+    mission_select_hint_status_t primary_hint_status;
+    mission_select_candidate_t primary_hint_cand;
+    mission_select_hint_status_t challenger_hint_status;
+    mission_select_candidate_t challenger_hint_cand;
     uint8_t total_candidates;
     uint8_t rejected_base_zone;
     uint8_t rejected_blue;
     uint8_t rejected_time;
     uint8_t rejected_fail_spot;
+    uint8_t rejected_path;
+    uint8_t rejected_mixed;
+    uint8_t rejected_capacity;
+    uint8_t rejected_wide_orange;
+    uint8_t rejected_conflict;
 } mission_select_unlocked_result_t;
 
 typedef struct

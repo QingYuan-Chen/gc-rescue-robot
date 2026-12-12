@@ -229,7 +229,8 @@ void robot_app_run(void)
         mission_match_step(hal_ms);
         capture_commands_step(hal_ms);
         deliver_commands_step(hal_ms);
-        chassis_step(tick);
+        /* 取当前实时 tick 推进底盘，避免同拍任务计算跨过 1 ms 节拍后早于 chassis_start_* 的 started_ms。 */
+        chassis_step(osKernelGetTickCount());
 
         const bool busy = mission_commands_any_active();
         const robot_ui_state_t ui_state = mode_ui_get_ui_state();

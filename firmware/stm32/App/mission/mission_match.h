@@ -61,6 +61,9 @@ typedef struct
     uint8_t reposition_count;
     uint8_t unstick_count;
     uint8_t active_fail_spots;
+    uint8_t active_conflict_clusters;
+    uint8_t last_scan_end_reason; /* mission_spin_end_reason_t: 0=NONE, 1=FULL_360, 2=TIMEOUT */
+    uint8_t full_spin_count;
     mission_pick_kind_t last_pick_kind;
     uint32_t state_enter_ms;
 } mission_match_status_t;

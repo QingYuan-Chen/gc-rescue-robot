@@ -1593,6 +1593,366 @@ static void test_first_trip_debounce_green_median_and_strict_veto(void)
     assert((x_before_veto - sim_x_mm) > 160.0);
 }
 
+/* ======================== 13. Batch 1：P1 三物资超载拦截与 CAD 110 mm 张爪蓝块拦截 ======================== */
+static void test_unlocked_three_supply_overload_and_cad_blue_guard(void)
+{
+    capture_p1_status_t st;
+
+    /* 13a. 扫掠区内 3 颗绿块：PRE_SCAN 同步拦停 MIXED_REJECTED，零进爪移动。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 80U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[3];
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                 205.0f, -35.0f, 40.0f, &tgts[0]));
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                 205.0f, 0.0f, 40.0f, &tgts[1]));
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                 205.0f, 35.0f, 40.0f, &tgts[2]));
+            inject_frame(tgts, 3U);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
+    assert(sim_chassis_set_count == 0U);
+
+    /* 13b. 82 mm 宽合并绿框（按 2 件计）+ 旁侧第 3 颗绿块：同样 PRE_SCAN 拦停。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 80U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                 205.0f, -15.0f, 82.0f, &tgts[0]));
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                 210.0f, 35.0f, 40.0f, &tgts[1]));
+            inject_frame(tgts, 2U);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
+    assert(sim_chassis_set_count == 0U);
+
+    /* 13c. CAD 110 mm 张爪蓝块外包络：蓝块位于 (235, 78)（内缘 58 > 旧 50 mm 门限，但在 CAD 110 mm 内），PRE_SCAN 必拦 BLUE_HAZARD。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    assert(capture_p1_start(VISION_MASK_ORANGE_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 80U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                 210.0f, 0.0f, 40.0f, &tgts[0]));
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLUE_CUBE,
+                                 235.0f, 78.0f, 40.0f, &tgts[1]));
+            inject_frame(tgts, 2U);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_BLUE_HAZARD);
+    assert(sim_chassis_set_count == 0U);
+}
+
+/* ======================== 14. Batch 2: P0->P1 局域坐标交接、椭圆门限、对正重投影与双收降级 ======================== */
+static void test_batch2_p0_to_p1_local_hint_handoff(void)
+{
+    capture_p1_status_t st;
+
+    /* 14a. 黑锥在 (250, 0) 与绿块在 (165, 65)（绿块更靠近 100 mm）：
+     *      携黑锥局域坐标 Hint 进入 P1 必须锁定并抓回黑锥，绝不被更近的绿块劫持。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms(); /* 写入 motion_history 初始局域位姿 (0, 0, 0) */
+    const capture_p1_target_hint_t black_hint = {
+        .valid = true,
+        .member_count = 1U,
+        .class_ids = {VISION_CLASS_BLACK_PYRAMID, 0xFFU},
+        .local_x_mm = {250.0f, 0.0f},
+        .local_y_mm = {0.0f, 0.0f},
+        .lock_range_mm = 650.0f
+    };
+    const uint8_t supply_mask =
+        (uint8_t)(VISION_MASK_GREEN_ONLY | (1U << VISION_CLASS_BLACK_PYRAMID));
+    assert(capture_p1_start_hint(supply_mask, &black_hint, sim_ms));
+    for (unsigned step = 0U; step < 400U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLACK_PYRAMID,
+                               250.0, 0.0, 40.0f, &tgts[n]))
+            {
+                tgts[n].track_id = 0U;
+                n++;
+            }
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               165.0, 65.0, 40.0f, &tgts[n]))
+            {
+                tgts[n].track_id = 0U;
+                n++;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.type == CAPTURE_LOAD_SUPPLY && st.load.black_count == 1U &&
+           st.load.green_count == 0U);
+
+    /* 14b. 椭圆门限随锁距插值：600 mm 处 (ax=55, ay=45) 拒收偏移 62 mm；1000 mm 处 (ax=75, ay=48) 接纳偏移 62 mm。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    const capture_p1_target_hint_t tight_hint = {
+        .valid = true,
+        .member_count = 1U,
+        .class_ids = {VISION_CLASS_ORANGE_CUBE, 0xFFU},
+        .local_x_mm = {200.0f, 0.0f},
+        .local_y_mm = {0.0f, 0.0f},
+        .lock_range_mm = 600.0f
+    };
+    assert(capture_p1_start_hint(VISION_MASK_ORANGE_ONLY, &tight_hint, sim_ms));
+    for (unsigned step = 0U; step < 260U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                               262.0, 0.0, 40.0f, &t))
+            {
+                t.track_id = 0U;
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_SCAN_TIMEOUT);
+
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    capture_p1_target_hint_t wide_hint = tight_hint;
+    wide_hint.lock_range_mm = 1000.0f;
+    assert(capture_p1_start_hint(VISION_MASK_ORANGE_ONLY, &wide_hint, sim_ms));
+    for (unsigned step = 0U; step < 400U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                               262.0, 0.0, 40.0f, &t))
+            {
+                t.track_id = 0U;
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.type == CAPTURE_LOAD_CASUALTY && st.load.orange_count == 1U);
+
+    /* 14c. 横向偏移触发 ALIGN_TURN 后，P1 按转向后新航向重算局域 Hint 并稳定完成抓取。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    const capture_p1_target_hint_t lat_hint = {
+        .valid = true,
+        .member_count = 1U,
+        .class_ids = {VISION_CLASS_GREEN_CUBE, 0xFFU},
+        .local_x_mm = {230.0f, 0.0f},
+        .local_y_mm = {52.0f, 0.0f},
+        .lock_range_mm = 650.0f
+    };
+    assert(capture_p1_start_hint(VISION_MASK_GREEN_ONLY, &lat_hint, sim_ms));
+    bool saw_align = false;
+    for (unsigned step = 0U; step < 500U && capture_p1_is_active(); step++)
+    {
+        capture_p1_get_status(&st);
+        if (st.state == CAPTURE_P1_ALIGN_TURN) { saw_align = true; }
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               230.0, 52.0, 40.0f, &t))
+            {
+                t.track_id = 0U;
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(saw_align && st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.green_count == 1U);
+
+    /* 14d. 天然双收 Hint（绿+黑）1-to-1 配对双抓，及连续 2 帧缺失黑锥时降级单收绿块。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    const capture_p1_target_hint_t pair_hint = {
+        .valid = true,
+        .member_count = 2U,
+        .class_ids = {VISION_CLASS_GREEN_CUBE, VISION_CLASS_BLACK_PYRAMID},
+        .local_x_mm = {210.0f, 210.0f},
+        .local_y_mm = {-22.0f, 22.0f},
+        .lock_range_mm = 650.0f
+    };
+    assert(capture_p1_start_hint(supply_mask, &pair_hint, sim_ms));
+    for (unsigned step = 0U; step < 400U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               210.0, -22.0, 40.0f, &tgts[n])) { tgts[n++].track_id = 0U; }
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLACK_PYRAMID,
+                               210.0, 22.0, 40.0f, &tgts[n])) { tgts[n++].track_id = 0U; }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.green_count == 1U && st.load.black_count == 1U);
+
+    /* 缺失黑锥连续 2 帧 -> 降级为单收绿块。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    assert(capture_p1_start_hint(supply_mask, &pair_hint, sim_ms));
+    for (unsigned step = 0U; step < 400U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                               210.0, -22.0, 40.0f, &t))
+            {
+                t.track_id = 0U;
+                inject_frame(&t, 1U);
+            }
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_OK);
+    assert(st.load.green_count == 1U && st.load.black_count == 0U);
+
+    /* 14e. 局域位姿无效（motion_history 未初始化采样）：显式 SCAN_TIMEOUT 退出，绝不退化盲抓。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    motion_history_init();
+    /* 注意：此处故意不调 step_10ms() 产生里程计样本，直接调用 capture_p1_step 触发无位姿保护。 */
+    assert(capture_p1_start_hint(supply_mask, &black_hint, sim_ms));
+    for (unsigned step = 0U; step < 100U && capture_p1_is_active(); step++)
+    {
+        sim_ms += 10U;
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_BLACK_PYRAMID,
+                                 250.0f, 0.0f, 40.0f, &t));
+            t.track_id = 0U;
+            inject_frame(&t, 1U);
+        }
+        capture_p1_step(sim_ms);
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_SCAN_TIMEOUT);
+    assert(sim_chassis_set_count == 0U);
+}
+
+/* ======================== 15. Batch 3: P1 拒收阶段、已倒车标记与冲突簇局域证据导出 ======================== */
+static void test_batch3_reject_stage_backed_out_and_conflict_evidence(void)
+{
+    capture_p1_status_t st;
+
+    /* 15a. 张爪 PRE_SCAN 混抓拒收：reject_stage=PRE_SCAN, reject_backed_out=false, 导出 2 成员局域坐标。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    assert(capture_p1_start(VISION_MASK_ORANGE_ONLY, false, sim_ms));
+    for (unsigned step = 0U; step < 80U && capture_p1_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            assert(make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                  210.0, 0.0, 40.0f, &tgts[0]));
+            assert(make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                  210.0, 42.0, 40.0f, &tgts[1]));
+            tgts[0].track_id = 0U;
+            tgts[1].track_id = 0U;
+            inject_frame(tgts, 2U);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
+    assert(st.reject_stage == CAPTURE_P1_REJECT_PRE_SCAN && !st.reject_backed_out);
+    assert(st.conflict_evidence.valid && !st.conflict_evidence.from_ring_center);
+    assert(st.conflict_evidence.member_count == 2U);
+    assert(st.conflict_evidence.class_mask ==
+           (uint8_t)(VISION_MASK_ORANGE_ONLY | VISION_MASK_GREEN_ONLY));
+    assert(fabsf(st.conflict_evidence.local_x_mm[0] - 210.0f) < 15.0f);
+    assert(fabsf(st.conflict_evidence.local_y_mm[1] - 42.0f) < 15.0f);
+
+    /* 15b. 闭爪 POST_VERIFY 混抓拒收：reject_stage=POST_VERIFY, reject_backed_out=true,
+     *      证据为闭爪复检时的环心局域坐标（不含倒车 180 mm 偏移）。 */
+    reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
+    step_10ms();
+    assert(capture_p1_start(VISION_MASK_ORANGE_ONLY, false, sim_ms));
+    double close_car_x = 0.0;
+    bool recorded_close_x = false;
+    for (unsigned step = 0U; step < 600U && capture_p1_is_active(); step++)
+    {
+        capture_p1_status_t cur;
+        capture_p1_get_status(&cur);
+        if (cur.state == CAPTURE_P1_POST_VERIFY && !recorded_close_x)
+        {
+            close_car_x = sim_x_mm;
+            recorded_close_x = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (cur.state == CAPTURE_P1_POST_VERIFY)
+            {
+                /* 闭爪复检时环内同时出现橙块与绿块 -> 触发 POST_VERIFY 混抓并倒车 180 mm 脱离。 */
+                assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                     119.0f, -15.0f, 40.0f, &tgts[n]));
+                tgts[n++].track_id = 0U;
+                assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
+                                     119.0f, 20.0f, 40.0f, &tgts[n]));
+                tgts[n++].track_id = 0U;
+            }
+            else if (make_box_world(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
+                                    210.0, 0.0, 40.0f, &tgts[n]))
+            {
+                tgts[n++].track_id = 0U;
+            }
+            inject_frame(tgts, n);
+        }
+        step_10ms();
+    }
+    capture_p1_get_status(&st);
+    assert(recorded_close_x);
+    assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
+    assert(st.reject_stage == CAPTURE_P1_REJECT_POST_VERIFY && st.reject_backed_out);
+    assert(st.conflict_evidence.valid && st.conflict_evidence.from_ring_center &&
+           st.conflict_evidence.member_count == 1U);
+    assert(fabsf(st.conflict_evidence.car_x_mm - (float)close_car_x) < 10.0f);
+    assert(fabsf(st.conflict_evidence.local_x_mm[0] -
+                 ((float)close_car_x + MISSION_CAPTURE_RING_CX_MM)) < 10.0f);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
+}
+
 int main(void)
 {
     test_first_trip_green_ok();
@@ -1607,6 +1967,9 @@ int main(void)
     test_unlocked_median_ring_bounds_and_prescan_stability();
     test_mixed_capture_wedged_vertical_occluded_and_companion_span();
     test_first_trip_debounce_green_median_and_strict_veto();
+    test_unlocked_three_supply_overload_and_cad_blue_guard();
+    test_batch2_p0_to_p1_local_hint_handoff();
+    test_batch3_reject_stage_backed_out_and_conflict_evidence();
     assert(critical == 0U);
     puts("PASS: capture_p1 (P1 capture, align, orange, merged double, 3x blue, mixed/wedged/vertical/occluded/span, first-trip debounce+median+veto, 340mm, CLI)");
     return 0;

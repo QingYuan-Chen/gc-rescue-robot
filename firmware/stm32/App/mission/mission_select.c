@@ -24,32 +24,22 @@ bool mission_segment_hits_two_stage_corridor(float ax, float ay, float bx, float
                                                       claw_max_x_mm, claw_half_y_mm, NULL, NULL);
 }
 
-/* 将蓝块底边线段旋至车体->目标射线系，按整车两段式阶梯走廊（前铲 112 + 闭合爪 68）判别是否明显挡路。 */
-static bool blue_blocks_two_stage_ray(float tx, float ty, float blx, float bly,
-                                      float brx, float bry, float margin_mm)
+static mission_ring_geom_t resolve_ring_geom(const mission_select_unlocked_opts_t *opts)
 {
-    const float range = hypotf(tx, ty);
-    if (range < 1.0f)
+    mission_ring_geom_t g = {
+        .ring_cx_mm = MISSION_CAPTURE_RING_CX_MM,
+        .ring_cy_mm = MISSION_CAPTURE_RING_CY_MM,
+        .ring_rx_mm = MISSION_CAPTURE_RING_RX_MM,
+        .ring_ry_mm = MISSION_CAPTURE_RING_RY_MM,
+        .blue_rx_mm = MISSION_CAPTURE_BLUE_RING_RX_MM,
+        .blue_ry_mm = MISSION_CAPTURE_BLUE_RING_RY_MM
+    };
+    if (opts != NULL && opts->ring_geom.ring_cx_mm >= 80.0f && opts->ring_geom.ring_rx_mm >= 15.0f &&
+        opts->ring_geom.ring_ry_mm >= 25.0f)
     {
-        return false;
+        g = opts->ring_geom;
     }
-    const float ux = tx / range;
-    const float uy = ty / range;
-    const float ax = blx * ux + bly * uy;
-    const float ay = -blx * uy + bly * ux;
-    const float bx = brx * ux + bry * uy;
-    const float by = -brx * uy + bry * ux;
-
-    float s_drive = range - MISSION_APPROACH_OVERLAP_X_MM;
-    if (s_drive < 0.0f)
-    {
-        s_drive = 0.0f;
-    }
-    const float body_max_x = s_drive + MISSION_VEHICLE_SHOVEL_X_MM + margin_mm;
-    const float claw_max_x = s_drive + MISSION_VEHICLE_CLAW_CLOSED_X_MM + margin_mm;
-    return mission_segment_hits_two_stage_corridor(ax, ay, bx, by, body_max_x,
-                                                   MISSION_VEHICLE_BODY_HALF_Y_MM, claw_max_x,
-                                                   MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM);
+    return g;
 }
 
 vision_geo_status_t mission_select_project_unlocked_object(servo_gimbal_pose_t gimbal_pose,
@@ -213,8 +203,16 @@ typedef struct
     float ux;
     float uy;
     float s0_mm;
+    float s1_mm;
+    float y1_mm;
     float sweep_x_min_mm;
     float sweep_x_max_mm;
+    float p0_claw_max_x_mm;
+    float p1_body_max_x_mm;
+    float open_claw_max_x_mm;
+    float ring_cx_mm;
+    float ring_cy_mm;
+    float hop_s0_mm;
 } target_ray_plan_t;
 
 static bool build_target_ray_plan(float tx, float ty, float rear_x_mm, target_ray_plan_t *out)
@@ -243,10 +241,112 @@ static bool build_target_ray_plan(float tx, float ty, float rear_x_mm, target_ra
         .ux = tx / range,
         .uy = ty / range,
         .s0_mm = s0,
+        .s1_mm = s1,
+        .y1_mm = 0.0f,
         .sweep_x_min_mm = s0 + MISSION_CAPTURE_RING_X_MIN_MM,
         .sweep_x_max_mm = s0 + s1 + rear_x_mm
     };
     return true;
+}
+
+/* 解锁态三段式规划：|θ| <= 2° 按车头 +X 直行并保留横偏 y1，|θ| > 2° 按目标方向射线直行。 */
+static bool build_unlocked_ray_plan(float tx, float ty, const mission_ring_geom_t *ring,
+                                    target_ray_plan_t *out)
+{
+    const float range = hypotf(tx, ty);
+    if (range < 1.0f || ring == NULL || out == NULL)
+    {
+        return false;
+    }
+    const float rad_to_deg = 180.0f / 3.14159265358979323846f;
+    const float bearing_deg = atan2f(ty, tx) * rad_to_deg;
+    float ux = 1.0f;
+    float uy = 0.0f;
+    float y1 = ty;
+    if (fabsf(bearing_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG)
+    {
+        ux = tx / range;
+        uy = ty / range;
+        y1 = 0.0f;
+    }
+
+    float d0 = range - MISSION_APPROACH_OVERLAP_X_MM;
+    if (d0 < 0.0f) { d0 = 0.0f; }
+    const float s0 = (d0 > MISSION_APPROACH_MIN_DRIVE_MM) ? d0 : 0.0f;
+
+    const float x_along = tx * ux + ty * uy;
+    const float x1 = x_along - s0;
+    float d1 = x1 - MISSION_CAPTURE_X_TARGET_MM;
+    if (d1 < 0.0f) { d1 = 0.0f; }
+    if (d1 > MISSION_CAPTURE_DRIVE_MAX_MM) { d1 = MISSION_CAPTURE_DRIVE_MAX_MM; }
+    const float s1 = (d1 > MISSION_CAPTURE_DRIVE_MIN_MM) ? d1 : 0.0f;
+
+    float open_claw_max_x = s0 + s1 + MISSION_VEHICLE_CLAW_OPEN_X_MM;
+    const float closed_claw_max_x = s0 + MISSION_VEHICLE_CLAW_CLOSED_X_MM;
+    if (closed_claw_max_x > open_claw_max_x)
+    {
+        open_claw_max_x = closed_claw_max_x;
+    }
+
+    float hop_s0 = range - MISSION_APPROACH_HOP_STOP_X_MM;
+    if (hop_s0 < 0.0f) { hop_s0 = 0.0f; }
+    if (hop_s0 > 1350.0f) { hop_s0 = 1350.0f; }
+
+    *out = (target_ray_plan_t){
+        .ux = ux,
+        .uy = uy,
+        .s0_mm = s0,
+        .s1_mm = s1,
+        .y1_mm = y1,
+        .sweep_x_min_mm = s0 + MISSION_CAPTURE_RING_X_MIN_MM,
+        .sweep_x_max_mm = s0 + s1 + MISSION_CAPTURE_UNLOCKED_SWEEP_X_MM,
+        .p0_claw_max_x_mm = closed_claw_max_x,
+        .p1_body_max_x_mm = s0 + s1 + MISSION_VEHICLE_SHOVEL_X_MM,
+        .open_claw_max_x_mm = open_claw_max_x,
+        .ring_cx_mm = s0 + s1 + ring->ring_cx_mm,
+        .ring_cy_mm = ring->ring_cy_mm,
+        .hop_s0_mm = hop_s0
+    };
+    return true;
+}
+
+static bool point_in_ellipse(float x_mm, float y_mm, float cx_mm, float cy_mm,
+                             float rx_mm, float ry_mm)
+{
+    if (rx_mm <= 1.0f || ry_mm <= 1.0f)
+    {
+        return false;
+    }
+    const float dx = (x_mm - cx_mm) / rx_mm;
+    const float dy = (y_mm - cy_mm) / ry_mm;
+    return (dx * dx + dy * dy) <= 1.0f;
+}
+
+static uint8_t estimate_supply_pieces(uint8_t class_id, float gw_mm)
+{
+    if (class_id == VISION_CLASS_GREEN_CUBE)
+    {
+        return (gw_mm > VISION_GEO_CUBE_MAX_W_MM) ? 2U : 1U;
+    }
+    if (class_id == VISION_CLASS_BLACK_PYRAMID)
+    {
+        return (gw_mm > VISION_GEO_PYRAMID_MAX_W_MM) ? 2U : 1U;
+    }
+    return 0U;
+}
+
+static bool segment_hits_x_band_centered(float ax, float ay, float bx, float by,
+                                         float min_x_mm, float max_x_mm,
+                                         float center_y_mm, float half_y_mm)
+{
+    const float len = max_x_mm - min_x_mm;
+    if (len <= 0.0f || half_y_mm <= 0.0f)
+    {
+        return false;
+    }
+    return vision_geo_segment_hits_corridor(ax - min_x_mm, ay - center_y_mm,
+                                            bx - min_x_mm, by - center_y_mm,
+                                            len, half_y_mm, NULL, NULL);
 }
 
 static bool segment_hits_x_band(float ax, float ay, float bx, float by,
@@ -283,9 +383,9 @@ static float point_to_segment_dist_sq(float px, float py, float ax, float ay, fl
     return dx * dx + dy * dy;
 }
 
-static bool project_obj_span_xy(const vision_snapshot_t *snap, const servo_status_t *servo,
-                                const vision_target_t *t, float *cx, float *cy,
-                                float *lx, float *ly, float *rx, float *ry)
+static bool project_obj_span_full(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                  const vision_target_t *t, float *cx, float *cy,
+                                  float *lx, float *ly, float *rx, float *ry, float *gw_mm)
 {
     vision_geo_span_t span;
     if (!vision_geo_project_target_span(servo->gimbal_pose, snap->detection.img_w,
@@ -299,7 +399,18 @@ static bool project_obj_span_xy(const vision_snapshot_t *snap, const servo_statu
     *ly = span.has_edges ? span.left.y_mm : span.mid.y_mm;
     *rx = span.has_edges ? span.right.x_mm : span.mid.x_mm;
     *ry = span.has_edges ? span.right.y_mm : span.mid.y_mm;
+    if (gw_mm != NULL)
+    {
+        *gw_mm = span.gw_valid ? span.gw_mm : 0.0f;
+    }
     return true;
+}
+
+static bool project_obj_span_xy(const vision_snapshot_t *snap, const servo_status_t *servo,
+                                const vision_target_t *t, float *cx, float *cy,
+                                float *lx, float *ly, float *rx, float *ry)
+{
+    return project_obj_span_full(snap, servo, t, cx, cy, lx, ly, rx, ry, NULL);
 }
 
 bool mission_select_first_trip_green_hint(const vision_snapshot_t *snap,
@@ -405,7 +516,7 @@ bool mission_select_first_trip_green_hint(const vision_snapshot_t *snap,
             continue;
         }
         const float blue_body_x =
-            plan.s0_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_FIRST_CORRIDOR_MARGIN_MM;
+            plan.s0_mm + plan.s1_mm + MISSION_VEHICLE_SHOVEL_X_MM + MISSION_FIRST_CORRIDOR_MARGIN_MM;
         const float blue_claw_x =
             plan.s0_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + MISSION_FIRST_CORRIDOR_MARGIN_MM;
         const float p0_claw_x = plan.s0_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM + 10.0f;
@@ -605,6 +716,401 @@ static float estimate_trip_s(float range_mm, float bearing_deg)
     return (fabsf(bearing_deg) / 200.0f) + (range_mm / 500.0f) + MISSION_UNLOCKED_BASE_TRIP_S;
 }
 
+typedef enum
+{
+    CAND_PATH_OK = 0U,
+    CAND_PATH_BLUE,
+    CAND_PATH_BLOCKED,
+    CAND_PATH_MIXED,
+    CAND_PATH_CAPACITY
+} cand_path_verdict_t;
+
+typedef struct
+{
+    bool ok[VISION_MAX_TARGETS];
+    float mx[VISION_MAX_TARGETS];
+    float my[VISION_MAX_TARGETS];
+    float lx[VISION_MAX_TARGETS];
+    float ly[VISION_MAX_TARGETS];
+    float rx[VISION_MAX_TARGETS];
+    float ry[VISION_MAX_TARGETS];
+    float gw[VISION_MAX_TARGETS];
+} frame_obj_spans_t;
+
+static bool candidate_hits_conflict_cluster(const mission_select_unlocked_opts_t *opts,
+                                            uint8_t member_count, const uint8_t cls[2],
+                                            const float mx[2], const float my[2])
+{
+    if (opts == NULL || opts->conflict_cluster_count == 0U || member_count == 0U)
+    {
+        return false;
+    }
+    const uint8_t n = (opts->conflict_cluster_count <= MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP)
+                          ? opts->conflict_cluster_count
+                          : (uint8_t)MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP;
+    const float r2 = MISSION_UNLOCKED_CONFLICT_MATCH_RADIUS_MM *
+                     MISSION_UNLOCKED_CONFLICT_MATCH_RADIUS_MM;
+    for (uint8_t c = 0U; c < n; c++)
+    {
+        const mission_conflict_cluster_body_t *cl = &opts->conflict_clusters[c];
+        const uint8_t pcnt = (cl->member_count <= 2U) ? cl->member_count : 2U;
+        for (uint8_t m = 0U; m < member_count && m < 2U; m++)
+        {
+            const uint8_t mbit = class_to_mask(cls[m]);
+            if (cl->class_mask != 0U && (cl->class_mask & mbit) == 0U)
+            {
+                continue;
+            }
+            for (uint8_t p = 0U; p < pcnt; p++)
+            {
+                const float dx = mx[m] - cl->x_mm[p];
+                const float dy = my[m] - cl->y_mm[p];
+                if (dx * dx + dy * dy <= r2)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool is_better_unlocked_cand(bool has_cur, bool cur_wide, float cur_util,
+                                    bool cand_wide, float cand_util)
+{
+    if (!has_cur)
+    {
+        return true;
+    }
+    if (cur_wide != cand_wide)
+    {
+        return !cand_wide;
+    }
+    return cand_util > cur_util;
+}
+
+static bool hint_matches_classes(const mission_select_target_hint_t *hint, bool is_pair,
+                                 mission_pick_kind_t kind, uint8_t cls_a, uint8_t cls_b)
+{
+    if (hint == NULL || !hint->valid)
+    {
+        return false;
+    }
+    const bool hint_is_pair = (hint->pick_kind == MISSION_PICK_GREEN_GREEN ||
+                               hint->pick_kind == MISSION_PICK_GREEN_BLACK ||
+                               hint->pick_kind == MISSION_PICK_BLACK_BLACK);
+    if (hint_is_pair)
+    {
+        if (!is_pair)
+        {
+            return false;
+        }
+        return kind == hint->pick_kind ||
+               ((cls_a == hint->class_a && cls_b == hint->class_b) ||
+                (cls_a == hint->class_b && cls_b == hint->class_a));
+    }
+    if (is_pair)
+    {
+        return false;
+    }
+    return cls_a == hint->class_a;
+}
+
+static bool hint_geom_cost(const mission_select_target_hint_t *hint, float bearing_deg,
+                           float range_mm, float *out_cost)
+{
+    if (hint == NULL || !hint->valid || !isfinite(hint->exp_bearing_deg) ||
+        !isfinite(hint->exp_range_mm) || hint->exp_range_mm <= 1.0f)
+    {
+        return false;
+    }
+    float b_diff = bearing_deg - hint->exp_bearing_deg;
+    while (b_diff > 180.0f) { b_diff -= 360.0f; }
+    while (b_diff < -180.0f) { b_diff += 360.0f; }
+    const float b_err = fabsf(b_diff);
+    const float r_err = fabsf(range_mm - hint->exp_range_mm);
+    if (b_err > 18.0f || r_err > 220.0f)
+    {
+        return false;
+    }
+    *out_cost = r_err + 8.0f * b_err;
+    return true;
+}
+
+static void hint_record_ok(const mission_select_target_hint_t *hint,
+                           const mission_select_candidate_t *cand,
+                           mission_select_hint_status_t *status,
+                           mission_select_candidate_t *best_cand, float *best_cost)
+{
+    if (hint == NULL || !hint->valid || cand == NULL)
+    {
+        return;
+    }
+    const bool is_pair = (cand->member_count == 2U);
+    if (!hint_matches_classes(hint, is_pair, cand->kind, cand->member_class[0],
+                              is_pair ? cand->member_class[1] : 0xFFU))
+    {
+        return;
+    }
+    float cost = 0.0f;
+    if (!hint_geom_cost(hint, cand->geo.bearing_deg, cand->geo.range_mm, &cost))
+    {
+        return;
+    }
+    if (*status != MISSION_HINT_OK || cost < *best_cost)
+    {
+        *status = MISSION_HINT_OK;
+        *best_cand = *cand;
+        *best_cost = cost;
+    }
+}
+
+static void hint_record_conflict(const mission_select_target_hint_t *hint, bool is_pair,
+                                 mission_pick_kind_t kind, uint8_t cls_a, uint8_t cls_b,
+                                 float bearing_deg, float range_mm,
+                                 mission_select_hint_status_t *status)
+{
+    if (hint == NULL || !hint->valid || *status == MISSION_HINT_OK)
+    {
+        return;
+    }
+    if (!hint_matches_classes(hint, is_pair, kind, cls_a, cls_b))
+    {
+        return;
+    }
+    float cost = 0.0f;
+    if (hint_geom_cost(hint, bearing_deg, range_mm, &cost))
+    {
+        *status = MISSION_HINT_CONFLICT;
+    }
+}
+
+static bool should_skip_wide_orange(const mission_select_unlocked_opts_t *opts,
+                                    float bearing_deg, float range_mm)
+{
+    if (opts == NULL || opts->skip_wide_count == 0U)
+    {
+        return false;
+    }
+    const uint8_t n = (opts->skip_wide_count <= MISSION_UNLOCKED_SKIP_WIDE_CAP)
+                          ? opts->skip_wide_count
+                          : MISSION_UNLOCKED_SKIP_WIDE_CAP;
+    for (uint8_t i = 0U; i < n; i++)
+    {
+        float bd = bearing_deg - opts->skip_wide_bearing_deg[i];
+        while (bd > 180.0f) { bd -= 360.0f; }
+        while (bd < -180.0f) { bd += 360.0f; }
+        if (fabsf(bd) <= 15.0f && fabsf(range_mm - opts->skip_wide_range_mm[i]) <= 200.0f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 解锁态统一路径与载荷核验（蓝块全程严控；非蓝块仅硬拒正前异类/超载顶推与抓口实混夹，外侧前铲邻块改软降权以保障密集场效率）。 */
+static cand_path_verdict_t eval_unlocked_candidate_path(
+    const vision_snapshot_t *snap, uint8_t count, const frame_obj_spans_t *objs,
+    const mission_ring_geom_t *ring, uint8_t self_a, uint8_t self_b,
+    bool is_orange_cand, uint8_t self_supply_pieces, float tx, float ty,
+    float mem_ax, float mem_ay, float mem_bx, float mem_by,
+    bool *out_near_blue, bool *out_need_mid_hop, bool *out_crowded)
+{
+    *out_near_blue = false;
+    *out_need_mid_hop = false;
+    *out_crowded = false;
+
+    target_ray_plan_t plan;
+    if (!build_unlocked_ray_plan(tx, ty, ring, &plan))
+    {
+        return CAND_PATH_BLOCKED;
+    }
+
+    const float range = hypotf(tx, ty);
+    const bool is_coarse = (tx > VISION_GEO_FINE_MAX_X_MM);
+    const float blue_near_r2 =
+        MISSION_UNLOCKED_BLUE_NEAR_RADIUS_MM * MISSION_UNLOCKED_BLUE_NEAR_RADIUS_MM;
+    const float coarse_nb_r2 =
+        MISSION_UNLOCKED_COARSE_NEIGHBOR_RADIUS_MM * MISSION_UNLOCKED_COARSE_NEIGHBOR_RADIUS_MM;
+
+    /* 1) 蓝块全程严控 + 统计 COARSE 附近是否存在紧密非蓝邻块。 */
+    const float blue_body_max_x = plan.p1_body_max_x_mm + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
+    const float blue_p0_claw_max_x = plan.p0_claw_max_x_mm + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
+    const float blue_open_max_x = plan.open_claw_max_x_mm;
+    const float blue_sweep_max_x = plan.sweep_x_max_mm + MISSION_CORRIDOR_UNLOCKED_MARGIN_MM;
+    const bool has_y1 = (fabsf(plan.y1_mm) > 1.0f);
+
+    bool coarse_has_neighbor = false;
+    for (uint8_t k = 0U; k < count; k++)
+    {
+        if (k == self_a || k == self_b || !objs->ok[k])
+        {
+            continue;
+        }
+        const uint8_t cls_k = snap->detection.targets[k].class_id;
+        const float d2_a = point_to_segment_dist_sq(mem_ax, mem_ay, objs->lx[k], objs->ly[k],
+                                                    objs->rx[k], objs->ry[k]);
+        const float d2_b = (self_b != 0xFFU)
+                               ? point_to_segment_dist_sq(mem_bx, mem_by, objs->lx[k], objs->ly[k],
+                                                          objs->rx[k], objs->ry[k])
+                               : d2_a;
+        const float d2_min = (d2_a < d2_b) ? d2_a : d2_b;
+
+        if (cls_k == VISION_CLASS_BLUE_CUBE)
+        {
+            const float ax = objs->lx[k] * plan.ux + objs->ly[k] * plan.uy;
+            const float ay = -objs->lx[k] * plan.uy + objs->ly[k] * plan.ux;
+            const float bx = objs->rx[k] * plan.ux + objs->ry[k] * plan.uy;
+            const float by = -objs->rx[k] * plan.uy + objs->ry[k] * plan.ux;
+
+            /* 蓝块保守静态外包络：全行程前铲 ±112、P0 闭爪 ±68、CAD 张爪/进爪 ±110 与 y1 偏移带 ±50。 */
+            if (vision_geo_segment_hits_corridor(ax, ay, bx, by, blue_body_max_x,
+                                                 MISSION_VEHICLE_BODY_HALF_Y_MM, NULL, NULL) ||
+                (plan.s0_mm > 0.0f &&
+                 vision_geo_segment_hits_corridor(ax, ay, bx, by, blue_p0_claw_max_x,
+                                                  MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM, NULL,
+                                                  NULL)) ||
+                segment_hits_x_band_centered(ax, ay, bx, by, plan.s0_mm, blue_open_max_x, 0.0f,
+                                             MISSION_VEHICLE_CLAW_OPEN_OUTER_HALF_Y_MM) ||
+                (has_y1 &&
+                 segment_hits_x_band_centered(ax, ay, bx, by, plan.sweep_x_min_mm, blue_sweep_max_x,
+                                              plan.y1_mm, MISSION_CAPTURE_UNLOCKED_BLUE_HALF_Y_MM)))
+            {
+                return CAND_PATH_BLUE;
+            }
+            if (d2_min < blue_near_r2)
+            {
+                *out_near_blue = true;
+            }
+        }
+        else if (is_coarse && d2_min < coarse_nb_r2)
+        {
+            coarse_has_neighbor = true;
+        }
+    }
+
+    const bool will_two_hop =
+        is_coarse &&
+        (coarse_has_neighbor ||
+         (range - MISSION_APPROACH_OVERLAP_X_MM) > MISSION_APPROACH_TWO_HOP_TRIG_MM);
+    *out_need_mid_hop = (is_coarse && coarse_has_neighbor);
+
+    /* 2) 非蓝块分层放宽：
+     *    - 仅对正前窄通道（|my| <= 50 mm 且位于目标之前）会造成顶推混夹的异类块硬拒；
+     *    - 前铲外侧旁观块（50..112 mm）只做软降权（×0.60）不硬杀，避免密集场连续空转 360°；
+     *    - FINE 区用实测抓口伴生带（±40 mm）与标准闭爪主环中心判定，不再把闭爪复检外扩警戒框前移到选块阶段。 */
+    const float nonblue_body_max_x =
+        will_two_hop ? (plan.hop_s0_mm + MISSION_VEHICLE_SHOVEL_X_MM) : plan.p1_body_max_x_mm;
+    const float nonblue_claw_max_x =
+        will_two_hop ? (plan.hop_s0_mm + MISSION_VEHICLE_CLAW_CLOSED_X_MM) : plan.p0_claw_max_x_mm;
+    const bool check_nonblue_claw = will_two_hop ? (plan.hop_s0_mm > 0.0f) : (plan.s0_mm > 0.0f);
+
+    uint8_t total_supply = self_supply_pieces;
+    bool hit_path_block = false;
+    bool hit_mixed = false;
+    bool hit_capacity = false;
+
+    for (uint8_t k = 0U; k < count; k++)
+    {
+        if (k == self_a || k == self_b || !objs->ok[k])
+        {
+            continue;
+        }
+        const uint8_t cls_k = snap->detection.targets[k].class_id;
+        if (cls_k == VISION_CLASS_BLUE_CUBE)
+        {
+            continue;
+        }
+        const float mx = objs->mx[k] * plan.ux + objs->my[k] * plan.uy;
+        const float my = -objs->mx[k] * plan.uy + objs->my[k] * plan.ux;
+        const float ax = objs->lx[k] * plan.ux + objs->ly[k] * plan.uy;
+        const float ay = -objs->lx[k] * plan.uy + objs->ly[k] * plan.ux;
+        const float bx = objs->rx[k] * plan.ux + objs->ry[k] * plan.uy;
+        const float by = -objs->rx[k] * plan.uy + objs->ry[k] * plan.ux;
+
+        const bool hetero = is_orange_cand || (cls_k == VISION_CLASS_ORANGE_CUBE);
+        const bool in_front_center =
+            check_nonblue_claw && mx > 0.0f && mx <= nonblue_claw_max_x &&
+            fabsf(my) <= MISSION_UNLOCKED_NONBLUE_FRONT_HALF_Y_MM;
+        if (in_front_center)
+        {
+            if (hetero)
+            {
+                hit_path_block = true;
+                continue;
+            }
+            if (is_supply_class(cls_k))
+            {
+                const uint8_t add = estimate_supply_pieces(cls_k, objs->gw[k]);
+                total_supply = (uint8_t)(total_supply + add);
+                if (total_supply >= 3U)
+                {
+                    hit_capacity = true;
+                    continue;
+                }
+                *out_crowded = true;
+                continue;
+            }
+        }
+        if (vision_geo_segment_hits_corridor(ax, ay, bx, by, nonblue_body_max_x,
+                                             MISSION_VEHICLE_BODY_HALF_Y_MM, NULL, NULL) ||
+            (check_nonblue_claw &&
+             vision_geo_segment_hits_corridor(ax, ay, bx, by, nonblue_claw_max_x,
+                                              MISSION_VEHICLE_CLAW_CLOSED_HALF_Y_MM, NULL, NULL)))
+        {
+            *out_crowded = true;
+        }
+
+        if (is_coarse)
+        {
+            continue;
+        }
+
+        const bool in_comp =
+            segment_hits_x_band_centered(ax, ay, bx, by, plan.sweep_x_min_mm, plan.sweep_x_max_mm,
+                                         0.0f, MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM) ||
+            (has_y1 &&
+             segment_hits_x_band_centered(ax, ay, bx, by, plan.sweep_x_min_mm, plan.sweep_x_max_mm,
+                                          plan.y1_mm,
+                                          MISSION_CAPTURE_UNLOCKED_COMPANION_HALF_Y_MM));
+        const bool in_ring =
+            point_in_ellipse(mx, my, plan.ring_cx_mm, plan.ring_cy_mm,
+                             ring->ring_rx_mm, ring->ring_ry_mm);
+
+        if (hetero)
+        {
+            /* 单橙禁止混入任何绿/黑物资或第二块橙块；物资路径双向防橙块混夹。 */
+            if (in_comp || in_ring)
+            {
+                hit_mixed = true;
+            }
+        }
+        else if (is_supply_class(cls_k) && (in_comp || in_ring))
+        {
+            const uint8_t add = estimate_supply_pieces(cls_k, objs->gw[k]);
+            total_supply = (uint8_t)(total_supply + add);
+            if (total_supply >= 3U)
+            {
+                hit_capacity = true;
+            }
+        }
+    }
+
+    if (hit_mixed)
+    {
+        return CAND_PATH_MIXED;
+    }
+    if (hit_capacity)
+    {
+        return CAND_PATH_CAPACITY;
+    }
+    if (hit_path_block)
+    {
+        return CAND_PATH_BLOCKED;
+    }
+    return CAND_PATH_OK;
+}
+
 bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_status_t *servo,
                                     uint32_t now_ms, bool team_is_red,
                                     uint16_t min_score_permille,
@@ -657,6 +1163,17 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         (opts != NULL && isfinite(opts->max_est_trip_s) && opts->max_est_trip_s > 0.0f)
             ? opts->max_est_trip_s
             : 0.0f;
+    const mission_select_obs_mode_t obs_mode =
+        (opts != NULL) ? opts->obs_mode : MISSION_SEL_OBS_STATIC;
+    const mission_ring_geom_t ring = resolve_ring_geom(opts);
+    const mission_select_target_hint_t *pri_hint =
+        (opts != NULL && opts->primary_hint.valid) ? &opts->primary_hint : NULL;
+    const mission_select_target_hint_t *chl_hint =
+        (opts != NULL && opts->challenger_hint.valid) ? &opts->challenger_hint : NULL;
+    if (pri_hint != NULL) { out->primary_hint_status = MISSION_HINT_MISSING; }
+    if (chl_hint != NULL) { out->challenger_hint_status = MISSION_HINT_MISSING; }
+    float pri_best_cost = 1.0e9f;
+    float chl_best_cost = 1.0e9f;
 
     const uint8_t count = (snap->detection.target_count <= VISION_MAX_TARGETS)
                               ? snap->detection.target_count
@@ -675,29 +1192,27 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
          (base_nav.opp_base_dist_valid &&
           base_nav.opp_base_bottom_x_mm < MISSION_APPROACH_OPP_BASE_MIN_X_MM));
 
-    bool obj_ok[VISION_MAX_TARGETS];
-    float obj_lx[VISION_MAX_TARGETS];
-    float obj_ly[VISION_MAX_TARGETS];
-    float obj_rx[VISION_MAX_TARGETS];
-    float obj_ry[VISION_MAX_TARGETS];
+    frame_obj_spans_t objs;
+    memset(&objs, 0, sizeof(objs));
     bool cand_ok[VISION_MAX_TARGETS];
+    bool cand_wide_orange[VISION_MAX_TARGETS];
     vision_geo_point_t cand_pt[VISION_MAX_TARGETS];
 
     for (uint8_t i = 0U; i < count; i++)
     {
-        obj_ok[i] = false;
         cand_ok[i] = false;
-        obj_lx[i] = obj_ly[i] = obj_rx[i] = obj_ry[i] = 0.0f;
+        cand_wide_orange[i] = false;
         const vision_target_t *t = &snap->detection.targets[i];
         if (!is_object_class(t->class_id) || t->score_permille < min_score_permille ||
             t->w == 0U || t->h == 0U)
         {
             continue;
         }
-        if (project_obj_span_xy(snap, servo, t, NULL, NULL,
-                                &obj_lx[i], &obj_ly[i], &obj_rx[i], &obj_ry[i]))
+        if (project_obj_span_full(snap, servo, t, &objs.mx[i], &objs.my[i],
+                                  &objs.lx[i], &objs.ly[i], &objs.rx[i], &objs.ry[i],
+                                  &objs.gw[i]))
         {
-            obj_ok[i] = true;
+            objs.ok[i] = true;
         }
 
         if ((allow_mask & class_to_mask(t->class_id)) == 0U)
@@ -711,6 +1226,10 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
             servo->gimbal_pose, snap->detection.img_w, snap->detection.img_h, t, &gpt);
         if (!vision_geo_is_valid(st) || gpt.x_mm <= 0.0f || gpt.x_mm > MISSION_UNLOCKED_MAX_X_MM)
         {
+            if (st == VISION_GEO_ERR_MERGED_BOX && t->class_id == VISION_CLASS_ORANGE_CUBE)
+            {
+                out->rejected_wide_orange++;
+            }
             continue;
         }
         const int32_t cx = (int32_t)t->cx;
@@ -721,16 +1240,28 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
             out->rejected_base_zone++;
             continue;
         }
+        if (t->class_id == VISION_CLASS_ORANGE_CUBE &&
+            gpt.ground_width_mm > VISION_GEO_ORANGE_MAX_W_MM)
+        {
+            if (obs_mode != MISSION_SEL_OBS_SPIN ||
+                should_skip_wide_orange(opts, gpt.bearing_deg, gpt.range_mm))
+            {
+                out->rejected_wide_orange++;
+                hint_record_conflict(pri_hint, false, MISSION_PICK_ORANGE_SINGLE, t->class_id,
+                                     0xFFU, gpt.bearing_deg, gpt.range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, false, MISSION_PICK_ORANGE_SINGLE, t->class_id,
+                                     0xFFU, gpt.bearing_deg, gpt.range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+            cand_wide_orange[i] = true;
+        }
         cand_ok[i] = true;
         cand_pt[i] = gpt;
     }
 
-    const float blue_near_r2 =
-        MISSION_UNLOCKED_BLUE_NEAR_RADIUS_MM * MISSION_UNLOCKED_BLUE_NEAR_RADIUS_MM;
-    const float mix_near_r2 =
-        MISSION_UNLOCKED_MIX_NEAR_RADIUS_MM * MISSION_UNLOCKED_MIX_NEAR_RADIUS_MM;
-
-    /* 1. 评估全部合法单块候选（邻近蓝块改为软降权 0.90，仅两段式走廊真挡路硬淘汰；按位失败点局部惩罚）。 */
+    /* 1. 评估全部合法单块候选（三段式路径/混夹/容量硬筛 + 邻蓝 0.90 软降权 + 局部失败点降权 + 同遍历 Hint 复验）。 */
     for (uint8_t i = 0U; i < count; i++)
     {
         if (!cand_ok[i])
@@ -739,66 +1270,11 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         }
         const vision_target_t *cand = &snap->detection.targets[i];
         const vision_geo_point_t *pt = &cand_pt[i];
-        bool spot_skip = false;
-        const float spot_w =
-            eval_fail_spot_weight(opts, cand->class_id, 0xFFU, pt->x_mm, pt->y_mm, &spot_skip);
-        if (spot_skip)
-        {
-            out->rejected_fail_spot++;
-            continue;
-        }
-
-        bool blue_blocked = false;
-        bool near_blue = false;
-        bool near_mix = false;
-
-        for (uint8_t j = 0U; j < count; j++)
-        {
-            if (j == i || !obj_ok[j])
-            {
-                continue;
-            }
-            const vision_target_t *other = &snap->detection.targets[j];
-            const float d2 = point_to_segment_dist_sq(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
-                                                      obj_rx[j], obj_ry[j]);
-            if (other->class_id == VISION_CLASS_BLUE_CUBE)
-            {
-                if (blue_blocks_two_stage_ray(pt->x_mm, pt->y_mm, obj_lx[j], obj_ly[j],
-                                              obj_rx[j], obj_ry[j],
-                                              MISSION_CORRIDOR_UNLOCKED_MARGIN_MM))
-                {
-                    blue_blocked = true;
-                    break;
-                }
-                if (d2 < blue_near_r2)
-                {
-                    near_blue = true;
-                }
-            }
-            else if ((cand->class_id == VISION_CLASS_ORANGE_CUBE ||
-                      other->class_id == VISION_CLASS_ORANGE_CUBE) && d2 < mix_near_r2)
-            {
-                near_mix = true;
-            }
-        }
-
-        if (blue_blocked)
-        {
-            out->rejected_blue++;
-            continue;
-        }
-
-        const float t_est = estimate_trip_s(pt->range_mm, pt->bearing_deg);
-        if (max_trip_s > 0.0f && t_est > max_trip_s)
-        {
-            out->rejected_time++;
-            continue;
-        }
-
+        const bool is_orange = (cand->class_id == VISION_CLASS_ORANGE_CUBE);
         mission_pick_kind_t kind = MISSION_PICK_GREEN_SINGLE;
         float v_eff = 5.0f;
         uint8_t cap_mask = (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY);
-        if (cand->class_id == VISION_CLASS_ORANGE_CUBE)
+        if (is_orange)
         {
             kind = MISSION_PICK_ORANGE_SINGLE;
             v_eff = 15.0f;
@@ -810,24 +1286,117 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
             v_eff = 10.0f * p_black;
         }
 
+        const uint8_t single_cls[2] = {cand->class_id, 0xFFU};
+        const float single_mx[2] = {pt->x_mm, 0.0f};
+        const float single_my[2] = {pt->y_mm, 0.0f};
+        if (candidate_hits_conflict_cluster(opts, 1U, single_cls, single_mx, single_my))
+        {
+            out->rejected_conflict++;
+            hint_record_conflict(pri_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->primary_hint_status);
+            hint_record_conflict(chl_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->challenger_hint_status);
+            continue;
+        }
+
+        bool spot_skip = false;
+        const float spot_w =
+            eval_fail_spot_weight(opts, cand->class_id, 0xFFU, pt->x_mm, pt->y_mm, &spot_skip);
+        if (spot_skip)
+        {
+            out->rejected_fail_spot++;
+            hint_record_conflict(pri_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->primary_hint_status);
+            hint_record_conflict(chl_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->challenger_hint_status);
+            continue;
+        }
+
+        const float t_est = estimate_trip_s(pt->range_mm, pt->bearing_deg);
+        if (max_trip_s > 0.0f && t_est > max_trip_s)
+        {
+            out->rejected_time++;
+            hint_record_conflict(pri_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->primary_hint_status);
+            hint_record_conflict(chl_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->challenger_hint_status);
+            continue;
+        }
+
+        const uint8_t self_pieces = is_orange ? 0U : estimate_supply_pieces(cand->class_id,
+                                                                            pt->ground_width_mm);
+        bool near_blue = false;
+        bool need_mid_hop = false;
+        bool crowded = false;
+        const cand_path_verdict_t verdict = eval_unlocked_candidate_path(
+            snap, count, &objs, &ring, i, 0xFFU, is_orange, self_pieces, pt->x_mm, pt->y_mm,
+            pt->x_mm, pt->y_mm, pt->x_mm, pt->y_mm, &near_blue, &need_mid_hop, &crowded);
+        if (verdict != CAND_PATH_OK)
+        {
+            if (verdict == CAND_PATH_BLUE) { out->rejected_blue++; }
+            else if (verdict == CAND_PATH_MIXED) { out->rejected_mixed++; }
+            else if (verdict == CAND_PATH_CAPACITY) { out->rejected_capacity++; }
+            else { out->rejected_path++; }
+            hint_record_conflict(pri_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->primary_hint_status);
+            hint_record_conflict(chl_hint, false, kind, cand->class_id, 0xFFU, pt->bearing_deg,
+                                 pt->range_mm, &out->challenger_hint_status);
+            continue;
+        }
+
         float util = (v_eff / t_est) * spot_w;
         if (near_blue)
         {
             util *= MISSION_UNLOCKED_BLUE_NEAR_WEIGHT;
         }
-        if (near_mix)
+        if (crowded)
         {
-            util *= MISSION_UNLOCKED_MIX_NEAR_WEIGHT;
+            util *= MISSION_UNLOCKED_PATH_CROWD_WEIGHT;
         }
-        if (!out->has_target || util > out->utility)
+
+        const mission_select_candidate_t cand_rec = {
+            .valid = true,
+            .near_blue = near_blue,
+            .need_mid_hop = need_mid_hop,
+            .need_static_width_check = cand_wide_orange[i],
+            .kind = kind,
+            .target_index = i,
+            .pair_index = 0xFFU,
+            .locked_class_id = cand->class_id,
+            .capture_mask = cap_mask,
+            .member_count = 1U,
+            .member_class = {cand->class_id, 0xFFU},
+            .member_x_mm = {pt->x_mm, 0.0f},
+            .member_y_mm = {pt->y_mm, 0.0f},
+            .geo = *pt,
+            .v_eff = v_eff,
+            .t_est_s = t_est,
+            .utility = util
+        };
+        hint_record_ok(pri_hint, &cand_rec, &out->primary_hint_status, &out->primary_hint_cand,
+                       &pri_best_cost);
+        hint_record_ok(chl_hint, &cand_rec, &out->challenger_hint_status,
+                       &out->challenger_hint_cand, &chl_best_cost);
+
+        if (is_better_unlocked_cand(out->has_target, out->need_static_width_check, out->utility,
+                                    cand_wide_orange[i], util))
         {
             out->has_target = true;
             out->near_blue = near_blue;
+            out->need_mid_hop = need_mid_hop;
+            out->need_static_width_check = cand_wide_orange[i];
             out->kind = kind;
             out->target_index = i;
             out->pair_index = 0xFFU;
             out->locked_class_id = cand->class_id;
             out->capture_mask = cap_mask;
+            out->member_count = 1U;
+            out->member_class[0] = cand->class_id;
+            out->member_class[1] = 0xFFU;
+            out->member_x_mm[0] = pt->x_mm;
+            out->member_y_mm[0] = pt->y_mm;
+            out->member_x_mm[1] = 0.0f;
+            out->member_y_mm[1] = 0.0f;
             out->geo = *pt;
             out->v_eff = v_eff;
             out->t_est_s = t_est;
@@ -835,7 +1404,7 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
         }
     }
 
-    /* 2. 枚举天然双物资候选（中心距 <= 75 mm，横向并排乘 1.05；与单块共享两段式走廊与蓝块/橙块软降权）。 */
+    /* 2. 枚举天然双物资候选（中心距 <= 75 mm 且沿进爪轴中心纵差 <= 20 mm，确保总纵深 <= 60 mm 机械内径）。 */
     const float pair_max_d2 = MISSION_UNLOCKED_PAIR_MAX_DIST_MM * MISSION_UNLOCKED_PAIR_MAX_DIST_MM;
     const float rad_to_deg = 180.0f / 3.14159265358979323846f;
 
@@ -860,66 +1429,21 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
 
             const float mx = 0.5f * (cand_pt[i].x_mm + cand_pt[j].x_mm);
             const float my = 0.5f * (cand_pt[i].y_mm + cand_pt[j].y_mm);
+            const float range_mm = hypotf(mx, my);
+            if (range_mm < 1.0f)
+            {
+                continue;
+            }
+            const float bearing_deg = atan2f(my, mx) * rad_to_deg;
+
+            /* 沿实际进爪轴核对两块中心纵差：40 mm 方块总纵深 = 40 + |ΔX_along| <= 60 mm 机械内径。 */
+            const bool use_ray = (fabsf(bearing_deg) > MISSION_APPROACH_TURN_DEADBAND_DEG);
+            const float ux = use_ray ? (mx / range_mm) : 1.0f;
+            const float uy = use_ray ? (my / range_mm) : 0.0f;
+            const float pair_along = fabsf(dx * ux + dy * uy);
+            const float pair_perp = fabsf(-dx * uy + dy * ux);
             const uint8_t ci = snap->detection.targets[i].class_id;
             const uint8_t cj = snap->detection.targets[j].class_id;
-            bool spot_skip = false;
-            const float spot_w = eval_fail_spot_weight(opts, ci, cj, mx, my, &spot_skip);
-            if (spot_skip)
-            {
-                continue;
-            }
-
-            bool hazard = false;
-            bool near_blue = false;
-            bool near_mix = false;
-            for (uint8_t k = 0U; k < count; k++)
-            {
-                if (k == i || k == j || !obj_ok[k])
-                {
-                    continue;
-                }
-                const uint8_t cls_k = snap->detection.targets[k].class_id;
-                if (cls_k != VISION_CLASS_BLUE_CUBE && cls_k != VISION_CLASS_ORANGE_CUBE)
-                {
-                    continue;
-                }
-                const float d2_i = point_to_segment_dist_sq(cand_pt[i].x_mm, cand_pt[i].y_mm,
-                                                            obj_lx[k], obj_ly[k], obj_rx[k],
-                                                            obj_ry[k]);
-                const float d2_j = point_to_segment_dist_sq(cand_pt[j].x_mm, cand_pt[j].y_mm,
-                                                            obj_lx[k], obj_ly[k], obj_rx[k],
-                                                            obj_ry[k]);
-                if (cls_k == VISION_CLASS_BLUE_CUBE)
-                {
-                    if (blue_blocks_two_stage_ray(mx, my, obj_lx[k], obj_ly[k], obj_rx[k],
-                                                  obj_ry[k], MISSION_CORRIDOR_UNLOCKED_MARGIN_MM))
-                    {
-                        hazard = true;
-                        break;
-                    }
-                    if (d2_i < blue_near_r2 || d2_j < blue_near_r2)
-                    {
-                        near_blue = true;
-                    }
-                }
-                else if (d2_i < mix_near_r2 || d2_j < mix_near_r2)
-                {
-                    near_mix = true;
-                }
-            }
-            if (hazard)
-            {
-                continue;
-            }
-
-            const float range_mm = hypotf(mx, my);
-            const float bearing_deg = atan2f(my, mx) * rad_to_deg;
-            const float t_est = estimate_trip_s(range_mm, bearing_deg);
-            if (max_trip_s > 0.0f && t_est > max_trip_s)
-            {
-                continue;
-            }
-
             mission_pick_kind_t kind = MISSION_PICK_GREEN_GREEN;
             float v_eff = 10.0f;
             uint8_t lock_cls = VISION_CLASS_GREEN_CUBE;
@@ -937,43 +1461,142 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
                 lock_cls = VISION_CLASS_BLACK_PYRAMID;
             }
 
-            float util = (v_eff / t_est) * spot_w;
-            if (range_mm >= 1.0f)
+            if (pair_along > MISSION_UNLOCKED_PAIR_MAX_ALONG_MM)
             {
-                const float ux = mx / range_mm;
-                const float uy = my / range_mm;
-                const float pair_along = fabsf(dx * ux + dy * uy);
-                const float pair_perp = fabsf(-dx * uy + dy * ux);
-                if (pair_perp > pair_along)
-                {
-                    util *= MISSION_UNLOCKED_PAIR_SIDE_BONUS;
-                }
+                hint_record_conflict(pri_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+
+            const uint8_t pair_pieces = (uint8_t)(
+                estimate_supply_pieces(ci, cand_pt[i].ground_width_mm) +
+                estimate_supply_pieces(cj, cand_pt[j].ground_width_mm));
+            if (pair_pieces >= 3U)
+            {
+                hint_record_conflict(pri_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+
+            const uint8_t pair_cls[2] = {ci, cj};
+            const float pair_mx[2] = {cand_pt[i].x_mm, cand_pt[j].x_mm};
+            const float pair_my[2] = {cand_pt[i].y_mm, cand_pt[j].y_mm};
+            if (candidate_hits_conflict_cluster(opts, 2U, pair_cls, pair_mx, pair_my))
+            {
+                out->rejected_conflict++;
+                hint_record_conflict(pri_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+
+            bool spot_skip = false;
+            const float spot_w = eval_fail_spot_weight(opts, ci, cj, mx, my, &spot_skip);
+            if (spot_skip)
+            {
+                hint_record_conflict(pri_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+
+            bool near_blue = false;
+            bool need_mid_hop = false;
+            bool crowded = false;
+            const cand_path_verdict_t verdict = eval_unlocked_candidate_path(
+                snap, count, &objs, &ring, i, j, false, pair_pieces, mx, my,
+                cand_pt[i].x_mm, cand_pt[i].y_mm, cand_pt[j].x_mm, cand_pt[j].y_mm,
+                &near_blue, &need_mid_hop, &crowded);
+            if (verdict != CAND_PATH_OK)
+            {
+                hint_record_conflict(pri_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+
+            const float t_est = estimate_trip_s(range_mm, bearing_deg);
+            if (max_trip_s > 0.0f && t_est > max_trip_s)
+            {
+                hint_record_conflict(pri_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->primary_hint_status);
+                hint_record_conflict(chl_hint, true, kind, ci, cj, bearing_deg, range_mm,
+                                     &out->challenger_hint_status);
+                continue;
+            }
+
+            float util = (v_eff / t_est) * spot_w;
+            if (pair_perp > pair_along)
+            {
+                util *= MISSION_UNLOCKED_PAIR_SIDE_BONUS;
             }
             if (near_blue)
             {
                 util *= MISSION_UNLOCKED_BLUE_NEAR_WEIGHT;
             }
-            if (near_mix)
+            if (crowded)
             {
-                util *= MISSION_UNLOCKED_MIX_NEAR_WEIGHT;
+                util *= MISSION_UNLOCKED_PATH_CROWD_WEIGHT;
             }
-            if (!out->has_target || util > out->utility)
+            const vision_geo_point_t pair_geo = {
+                .status = (mx <= 800.0f) ? VISION_GEO_OK_FINE : VISION_GEO_OK_COARSE,
+                .x_mm = mx,
+                .y_mm = my,
+                .range_mm = range_mm,
+                .bearing_deg = bearing_deg,
+                .ground_width_mm = 0.0f
+            };
+            const mission_select_candidate_t cand_rec = {
+                .valid = true,
+                .near_blue = near_blue,
+                .need_mid_hop = need_mid_hop,
+                .need_static_width_check = false,
+                .kind = kind,
+                .target_index = i,
+                .pair_index = j,
+                .locked_class_id = lock_cls,
+                .capture_mask = (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY),
+                .member_count = 2U,
+                .member_class = {ci, cj},
+                .member_x_mm = {cand_pt[i].x_mm, cand_pt[j].x_mm},
+                .member_y_mm = {cand_pt[i].y_mm, cand_pt[j].y_mm},
+                .geo = pair_geo,
+                .v_eff = v_eff,
+                .t_est_s = t_est,
+                .utility = util
+            };
+            hint_record_ok(pri_hint, &cand_rec, &out->primary_hint_status, &out->primary_hint_cand,
+                           &pri_best_cost);
+            hint_record_ok(chl_hint, &cand_rec, &out->challenger_hint_status,
+                           &out->challenger_hint_cand, &chl_best_cost);
+
+            if (is_better_unlocked_cand(out->has_target, out->need_static_width_check, out->utility,
+                                        false, util))
             {
                 out->has_target = true;
                 out->near_blue = near_blue;
+                out->need_mid_hop = need_mid_hop;
+                out->need_static_width_check = false;
                 out->kind = kind;
                 out->target_index = i;
                 out->pair_index = j;
                 out->locked_class_id = lock_cls;
                 out->capture_mask = (uint8_t)(VISION_MASK_GREEN_ONLY | VISION_MASK_PYRAMID_ONLY);
-                out->geo = (vision_geo_point_t){
-                    .status = (mx <= 800.0f) ? VISION_GEO_OK_FINE : VISION_GEO_OK_COARSE,
-                    .x_mm = mx,
-                    .y_mm = my,
-                    .range_mm = range_mm,
-                    .bearing_deg = bearing_deg,
-                    .ground_width_mm = 0.0f
-                };
+                out->member_count = 2U;
+                out->member_class[0] = ci;
+                out->member_class[1] = cj;
+                out->member_x_mm[0] = cand_pt[i].x_mm;
+                out->member_y_mm[0] = cand_pt[i].y_mm;
+                out->member_x_mm[1] = cand_pt[j].x_mm;
+                out->member_y_mm[1] = cand_pt[j].y_mm;
+                out->geo = pair_geo;
                 out->v_eff = v_eff;
                 out->t_est_s = t_est;
                 out->utility = util;
@@ -990,6 +1613,10 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
     {
         out->reason = MISSION_SELECT_ERR_REJECTED_TIME;
     }
+    else if (out->rejected_conflict > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_CONFLICT;
+    }
     else if (out->rejected_fail_spot > 0U)
     {
         out->reason = MISSION_SELECT_ERR_REJECTED_FAIL_SPOT;
@@ -997,6 +1624,22 @@ bool mission_select_unlocked_target(const vision_snapshot_t *snap, const servo_s
     else if (out->rejected_blue > 0U)
     {
         out->reason = MISSION_SELECT_ERR_REJECTED_BLUE;
+    }
+    else if (out->rejected_mixed > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_MIXED;
+    }
+    else if (out->rejected_capacity > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_CAPACITY;
+    }
+    else if (out->rejected_path > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_PATH;
+    }
+    else if (out->rejected_wide_orange > 0U)
+    {
+        out->reason = MISSION_SELECT_ERR_REJECTED_WIDE_ORANGE;
     }
     else if (out->rejected_base_zone > 0U)
     {

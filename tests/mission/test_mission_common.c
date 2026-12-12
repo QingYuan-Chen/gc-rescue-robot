@@ -313,7 +313,7 @@ static void test_shared_micro_executors(void)
     chassis_straight_calls = 0U;
     last_turn_deg = 0.0f;
 
-    /* 1) 旋转扫描：稳态后起转 -> 100 ms 续发 -> 转满 2*pi 主动电制动返 COMPLETE。 */
+    /* 1) 旋转扫描：稳态后起转 -> 100 ms 续发 -> 转满 2*pi 主动电制动返 COMPLETE + FULL_360。 */
     mission_spin_scan_t spin;
     mission_spin_scan_reset(&spin, 1000U);
     assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 45.0f, 2000U, 10000U, 1000U,
@@ -325,7 +325,27 @@ static void test_shared_micro_executors(void)
     sim_heading.yaw_rad = 2.0f * MISSION_PI + 0.05f;
     assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 45.0f, 2000U, 10000U, 1200U,
                                   &ch, &wh, &hd, &snap) == MISSION_SPIN_COMPLETE);
+    assert(spin.end_reason == MISSION_SPIN_END_FULL_360 && spin.heading_always_valid);
     assert(chassis_brake_calls == 1U);
+
+    /* 1b) 旋转扫描超时未满 360°：必须记录 MISSION_SPIN_END_TIMEOUT（不误计满圈）。 */
+    sim_chassis.mode = CHASSIS_IDLE;
+    sim_heading.yaw_rad = 0.0f;
+    mission_spin_scan_reset(&spin, 1500U);
+    assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 80.0f, 2000U, 5000U, 1500U,
+                                  &ch, &wh, &hd, &snap) == MISSION_SPIN_WAIT_START);
+    sim_heading.yaw_rad = 1.0f;
+    assert(mission_spin_scan_step(&spin, &wait, &frame, &sim_servo, 80.0f, 2000U, 5000U, 6600U,
+                                  &ch, &wh, &hd, &snap) == MISSION_SPIN_COMPLETE);
+    assert(spin.end_reason == MISSION_SPIN_END_TIMEOUT);
+
+    /* 1c) 停稳后曝光门控（含 60 s 守卫与 uint32 回绕安全）。 */
+    assert(!mission_is_captured_after(999U, 1000U, 1050U));
+    assert(mission_is_captured_after(1000U, 1000U, 1050U));
+    assert(mission_is_captured_after(1020U, 1000U, 1050U));
+    assert(mission_is_captured_after(500U, 1000U, 62000U));
+    assert(mission_is_captured_after(5U, 0xFFFFFFFCU, 20U));
+    assert(!mission_is_captured_after(0xFFFFFFF0U, 0xFFFFFFFCU, 20U));
 
     /* 2) 对准转向：死区直通 + 绝对航向换算启转与收尾释轮。 */
     sim_chassis.mode = CHASSIS_IDLE;

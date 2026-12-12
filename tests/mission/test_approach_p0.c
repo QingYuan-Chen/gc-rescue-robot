@@ -865,7 +865,8 @@ static void test_unlocked_hint_and_two_stage_corridor(void)
     assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
     assert(st.locked_class_id == VISION_CLASS_BLACK_PYRAMID);
 
-    /* 11b. 两段式走廊放行爪侧 (520, 95) 蓝块（drive≈400 -> 前铲段截止 481, 窄爪段半宽 68 < 95）。 */
+    /* 11b. CAD 110 mm 张爪 + P1 前铲 112 mm 蓝块分层：安全侧 (560, 140) 蓝块放行，
+     *      落入 P1 前铲/张爪包络的 (560, 98) 蓝块必须被选块拦截（不再盲目直冲）。 */
     reset_sim(SERVO_GIMBAL_SEARCH);
     assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
     for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
@@ -875,7 +876,7 @@ static void test_unlocked_hint_and_two_stage_corridor(void)
             vision_target_t tgts[2];
             uint8_t n = 0U;
             if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 650.0, 0.0, &tgts[n])) { n++; }
-            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 560.0, 98.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 560.0, 140.0, &tgts[n])) { n++; }
             inject_vision_frame(tgts, n, 0U);
         }
         step_10ms();
@@ -883,11 +884,40 @@ static void test_unlocked_hint_and_two_stage_corridor(void)
     approach_p0_get_status(&st);
     assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
 
-    /* 11c. 蓝块落入前铲宽体段 (260, 95)（<= 481 且 <= 112）须拒绝发车。 */
+    /* 11b2. 1000 mm COARSE 含旁侧非蓝邻块：首跳提前停 600 mm 精测带重锁，再完成第二跳。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    bool saw_mid_hop_relock = false;
+    bool drove_once = false;
+    for (unsigned step = 0U; step < 500U && approach_p0_is_active(); step++)
+    {
+        approach_p0_get_status(&st);
+        if (st.state == APPROACH_P0_DRIVING) { drove_once = true; }
+        if (drove_once && st.state == APPROACH_P0_LOCKING && sim_x_mm > 320.0 && sim_x_mm < 480.0)
+        {
+            saw_mid_hop_relock = true;
+        }
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 1000.0, 0.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 1000.0, 120.0, &tgts[n])) { n++; }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(saw_mid_hop_relock);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+
+    /* 11c. 蓝块落入前铲宽体段 (260, 95)（<= 481 且 <= 112）：Batch 2 单次遍历复验在锁点期即判 CONFLICT 拒绝锁点，
+     *      无其他目标时在 600 ms 静止窗口内超时退出且零发车指令。 */
     reset_sim(SERVO_GIMBAL_SEARCH);
     const approach_p0_target_hint_t orange_hint = {
         .valid = true,
         .class_id = VISION_CLASS_ORANGE_CUBE,
+        .pair_class_id = 0xFFU,
         .capture_mask = VISION_MASK_ORANGE_ONLY,
         .pick_kind = MISSION_PICK_ORANGE_SINGLE,
         .has_abs_yaw = true,
@@ -895,7 +925,7 @@ static void test_unlocked_hint_and_two_stage_corridor(void)
         .expected_range_mm = 650.0f
     };
     assert(approach_p0_start_unlocked_hint(&opts, &orange_hint, 500.0f, true, sim_ms));
-    for (unsigned step = 0U; step < 40U && approach_p0_is_active(); step++)
+    for (unsigned step = 0U; step < 80U && approach_p0_is_active(); step++)
     {
         if (step % 4U == 0U)
         {
@@ -907,7 +937,7 @@ static void test_unlocked_hint_and_two_stage_corridor(void)
         step_10ms();
     }
     approach_p0_get_status(&st);
-    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_LOCK_TIMEOUT);
     assert(sim_chassis_set_count == 0U);
 }
 
@@ -951,7 +981,7 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
     const double final_dist = hypot(far_wx - sim_x_mm, far_wy - sim_y_mm);
     assert(fabs(final_dist - (double)MISSION_APPROACH_OVERLAP_X_MM) < 35.0);
 
-    /* 12b. 统一 25 mm 静/动走廊：蓝块在旧 55 mm 断层区 (535, 95) 时选块、锁点与行进全程一致放行，零急刹。 */
+    /* 12b. 统一 25 mm 静/动走廊：蓝块在全行程前铲与 CAD 张爪外安全侧 (535, 138) 时全程一致放行，零急刹。 */
     reset_sim(SERVO_GIMBAL_SEARCH);
     assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
     for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
@@ -961,7 +991,7 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
             vision_target_t tgts[2];
             uint8_t n = 0U;
             if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 650.0, 0.0, &tgts[n])) { n++; }
-            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 535.0, 95.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 535.0, 138.0, &tgts[n])) { n++; }
             inject_vision_frame(tgts, n, 0U);
         }
         step_10ms();
@@ -1010,7 +1040,7 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
         .expected_range_mm = 290.0f
     };
     assert(approach_p0_start_unlocked_hint(&opts, &close_hint, 500.0f, true, sim_ms));
-    for (unsigned step = 0U; step < 60U && approach_p0_is_active(); step++)
+    for (unsigned step = 0U; step < 80U && approach_p0_is_active(); step++)
     {
         if (step % 4U == 0U)
         {
@@ -1018,7 +1048,7 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
             assert(make_cube_target_body(VISION_CLASS_ORANGE_CUBE, 290.0f, 0.0f, &tgts[0]));
             tgts[1] = (vision_target_t){
                 .class_id = VISION_CLASS_BLUE_CUBE,
-                .track_id = 10U,
+                .track_id = 0U,
                 .score_permille = 880U,
                 .cx = 320U,
                 .cy = 460U,
@@ -1030,7 +1060,8 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
         step_10ms();
     }
     approach_p0_get_status(&st);
-    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_BLUE_HAZARD);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_LOCK_TIMEOUT);
+    assert(sim_chassis_set_count == 0U);
 
     /* 12d. 解锁态行进抗瞬时模糊（容忍 2 帧跳变不误报，连跳 4 帧可靠急停）+ 斜角 74 mm 绿块 Hint 直锁。 */
     reset_sim(SERVO_GIMBAL_SEARCH);
@@ -1091,7 +1122,7 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
 /* ======================== 13. 首趟两段式 +35 mm 蓝块走廊、1450 mm 两跳逼近与严格 Hint ======================== */
 static void test_first_trip_two_stage_two_hop_and_hint(void)
 {
-    /* 13a. 首趟两段式 +35 mm 蓝块走廊：爪侧无关蓝块 (560, 105) 放行，前铲宽体段蓝块 (260, 95) 拦截。 */
+    /* 13a. 首趟全行程前铲蓝块走廊：前铲外安全侧蓝块 (560, 138) 放行，侵入 P1 前铲终点 (560, 105) 拦截。 */
     reset_sim(SERVO_GIMBAL_SEARCH);
     assert(approach_p0_start_first_trip(500.0f, true, sim_ms));
     for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
@@ -1101,7 +1132,7 @@ static void test_first_trip_two_stage_two_hop_and_hint(void)
             vision_target_t tgts[2];
             uint8_t n = 0U;
             if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 650.0, 0.0, &tgts[n])) { n++; }
-            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 560.0, 105.0, &tgts[n])) { n++; }
+            if (make_cube_target_world(VISION_CLASS_BLUE_CUBE, 560.0, 138.0, &tgts[n])) { n++; }
             inject_vision_frame(tgts, n, 0U);
         }
         step_10ms();
@@ -1151,6 +1182,155 @@ static void test_first_trip_two_stage_two_hop_and_hint(void)
     assert(fabs(hypot(far_wx - sim_x_mm, far_wy - sim_y_mm) - (double)MISSION_APPROACH_OVERLAP_X_MM) < 35.0);
 }
 
+static unsigned test_refresh_cb_calls = 0U;
+
+static void test_opts_refresh_cb(uint32_t now_ms, mission_select_unlocked_opts_t *out_opts)
+{
+    (void)now_ms;
+    test_refresh_cb_calls++;
+    memset(out_opts, 0, sizeof(*out_opts));
+    out_opts->class_mask = VISION_MASK_SAFE_OBJECTS;
+}
+
+/* ======================== 14. Batch 2: 隔帧漏检、单次降级切换、停稳曝光门控与动态 opts 刷新 ======================== */
+static void test_batch2_inpass_hint_miss_fallback_window_and_stop_gate(void)
+{
+    mission_select_unlocked_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.class_mask = VISION_MASK_SAFE_OBJECTS;
+    approach_p0_status_t st;
+
+    /* 14a. A -> 空帧 -> A（200 ms 内隔帧漏检 1 帧）：保留样本不清空，顺利锁点并导出局域坐标。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    const approach_p0_target_hint_t hint_a = {
+        .valid = true,
+        .class_id = VISION_CLASS_ORANGE_CUBE,
+        .pair_class_id = 0xFFU,
+        .capture_mask = VISION_MASK_ORANGE_ONLY,
+        .pick_kind = MISSION_PICK_ORANGE_SINGLE,
+        .has_abs_yaw = true,
+        .target_yaw_rad = 0.0f,
+        .expected_range_mm = 650.0f
+    };
+    assert(approach_p0_start_unlocked_hint(&opts, &hint_a, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            if (step == 4U)
+            {
+                inject_vision_frame(NULL, 0U, 0U); /* 隔帧 1 次空帧 */
+            }
+            else
+            {
+                vision_target_t t;
+                if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 650.0, 0.0, &t))
+                {
+                    t.track_id = 0U;
+                    inject_vision_frame(&t, 1U, 0U);
+                }
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(st.has_lock_local && st.lock_member_count == 1U &&
+           st.lock_member_class[0] == VISION_CLASS_ORANGE_CUBE);
+    assert(fabsf(st.lock_local_x_mm[0] - 650.0f) < 25.0f && fabsf(st.lock_local_y_mm[0]) < 20.0f);
+
+    /* 14b. Hint 目标连续 2 帧消失，视野内存在合法绿块：允许单次切换至绿块并顺利完成逼近。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    assert(approach_p0_start_unlocked_hint(&opts, &hint_a, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 650.0, -140.0, &t))
+            {
+                t.track_id = 0U;
+                inject_vision_frame(&t, 1U, 0U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(st.locked_class_id == VISION_CLASS_GREEN_CUBE);
+
+    /* 14c. 停稳后曝光门控：起锁时车轮尚在运动，t_stop 停稳后曝光早于 t_stop 的旧帧必须被过滤。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    sim_act_rpm[0] = 40.0f;
+    sim_act_rpm[1] = 40.0f;
+    sim_wheel.stopped = false;
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    step_10ms(); /* 触发 saw_moving_before_lock = true */
+    sim_act_rpm[0] = 0.0f;
+    sim_act_rpm[1] = 0.0f;
+    sim_wheel.stopped = true;
+    step_10ms(); /* 记录 lock_stopped_ms = sim_ms */
+    /* 注入 2 帧高 age_ms（曝光时刻远早于停稳时刻）的视觉帧：绝不得完成锁点发车。 */
+    for (unsigned k = 0U; k < 2U; k++)
+    {
+        vision_target_t t;
+        assert(make_cube_target_body(VISION_CLASS_GREEN_CUBE, 650.0f, 0.0f, &t));
+        t.track_id = 0U;
+        inject_vision_frame(&t, 1U, 120U);
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_LOCKING && st.lock_samples == 0U);
+
+    /* 推进 120 ms 后注入停稳后曝光的新帧，须顺利锁点发车。 */
+    for (unsigned k = 0U; k < 12U; k++) { step_10ms(); }
+    for (unsigned step = 0U; step < 300U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t t;
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 650.0, 0.0, &t))
+            {
+                t.track_id = 0U;
+                inject_vision_frame(&t, 1U, 10U);
+            }
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+
+    /* 14d. 两跳重锁期间动态 opts 刷新回调必须被调用。 */
+    reset_sim(SERVO_GIMBAL_SEARCH);
+    test_refresh_cb_calls = 0U;
+    approach_p0_set_opts_refresh_cb(test_opts_refresh_cb);
+    assert(approach_p0_start_unlocked(&opts, 500.0f, true, sim_ms));
+    for (unsigned step = 0U; step < 900U && approach_p0_is_active(); step++)
+    {
+        if (step % 4U == 0U)
+        {
+            vision_target_t tgts[2];
+            uint8_t n = 0U;
+            if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 1000.0, 0.0, &tgts[n]))
+            {
+                tgts[n].track_id = 0U;
+                n++;
+            }
+            if (make_cube_target_world(VISION_CLASS_GREEN_CUBE, 1000.0, 120.0, &tgts[n]))
+            {
+                tgts[n].track_id = 0U;
+                n++;
+            }
+            inject_vision_frame(tgts, n, 0U);
+        }
+        step_10ms();
+    }
+    approach_p0_get_status(&st);
+    assert(st.state == APPROACH_P0_IDLE && st.result == APPROACH_P0_RES_OK);
+    assert(st.mid_hop_used && test_refresh_cb_calls >= 4U);
+    approach_p0_set_opts_refresh_cb(NULL);
+}
+
 int main(void)
 {
     test_full_closed_loop_and_cli();
@@ -1166,6 +1346,7 @@ int main(void)
     test_unlocked_hint_and_two_stage_corridor();
     test_two_hop_unified_corridor_and_blur_tolerance();
     test_first_trip_two_stage_two_hop_and_hint();
+    test_batch2_inpass_hint_miss_fallback_window_and_stop_gate();
     assert(critical == 0U);
     puts("PASS: approach_p0 (closed-loop, overlap skip, 3 sentinels, blue mask reject, hint, two-hop, unified corridor, first-trip, blur tolerance, CLI)");
     return 0;

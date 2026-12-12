@@ -64,6 +64,13 @@ static chassis_hold_config_t default_hold_config(void)
                                    .settle_ms = CHASSIS_HOLD_SETTLE_MS};
 }
 
+/* 防无符号时间差下溢：当主循环开头采样的 tick 早于本拍内 chassis_start_* 的 started_ms 1 ms 时，按 0 ms 处理避免瞬时误超时。 */
+static uint32_t elapsed_ms_safe(uint32_t now_ms, uint32_t ref_ms)
+{
+    const int32_t diff = (int32_t)(now_ms - ref_ms);
+    return (diff > 0) ? (uint32_t)diff : 0U;
+}
+
 static void reset_straight_stop_state(void)
 {
     straight_stopping = false;
@@ -463,7 +470,7 @@ void chassis_step(uint32_t now_ms)
         if (status.mode == CHASSIS_PUSH)
         {
             update_distance();
-            const uint32_t push_elapsed = now_ms - started_ms;
+            const uint32_t push_elapsed = elapsed_ms_safe(now_ms, started_ms);
             if (fabsf(status.distance_mm) >= status.distance_target_mm)
             {
                 push_metrics.trigger_actual_mm = fabsf(status.distance_mm);
@@ -507,7 +514,7 @@ void chassis_step(uint32_t now_ms)
     }
     if (active_mode != CHASSIS_PUSH)
     {
-        const uint32_t elapsed = now_ms - started_ms;
+        const uint32_t elapsed = elapsed_ms_safe(now_ms, started_ms);
         if (elapsed >= duration_ms)
         {
             if (active_mode == CHASSIS_STRAIGHT)
@@ -529,7 +536,7 @@ void chassis_step(uint32_t now_ms)
         status.remaining_ms = elapsed < duration_ms ? duration_ms - elapsed : 0U;
     }
     /* 底盘控制周期 20 ms。 */
-    dt_ms = now_ms - last_update_ms;
+    dt_ms = elapsed_ms_safe(now_ms, last_update_ms);
     if (dt_ms < 20U)
     {
         taskEXIT_CRITICAL();
@@ -590,7 +597,7 @@ void chassis_step(uint32_t now_ms)
         {
             const chassis_stop_reason_t stop_code =
                 straight_timed_out ? CHASSIS_STOP_TIMEOUT : CHASSIS_STOP_DONE;
-            if (now_ms - stop_started_ms >= CHASSIS_STRAIGHT_STOP_TIMEOUT_MS)
+            if (elapsed_ms_safe(now_ms, stop_started_ms) >= CHASSIS_STRAIGHT_STOP_TIMEOUT_MS)
             {
                 finish_motion(stop_code, true);
                 taskEXIT_CRITICAL();

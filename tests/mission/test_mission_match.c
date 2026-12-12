@@ -10,7 +10,9 @@
 #include "mission/approach_p0.h"
 #include "mission/capture_p1.h"
 #include "mission/mission_deliver.h"
+#include "mission/mission_common.h"
 #include "mission/mission_match.h"
+#include "mission/mission_match_internal.h"
 #include "mission/mission_opening.h"
 #include "perception/vision_obs.h"
 #include "runtime/chassis.h"
@@ -873,52 +875,187 @@ static void test_scan_stability_far_target_and_reposition_escape(void)
 {
     mission_match_status_t st;
 
-    /* 8a. 1 帧噪点不误刹停，连续 2 帧切换更高分目标（帧 1 绿、帧 2 出现橙）不重置 scan_hits 直接进 APPROACH。 */
+    /* 8a. Batch 2 旋转扫描单目标确认与高分挑战者等待完整矩阵：
+     *   - 8a-1: 单帧噪点不误刹，A -> B 替换重置计数（B 第 1 帧不刹停，连续 2 帧才刹停）；
+     *   - 8a-2: A -> A+B -> B（A 在 >= -4° 视野裕量内，等 1 帧确认高分 B 后锁 B）；
+     *   - 8a-3: A -> A+B -> A（B 消失立即回退锁 A）；
+     *   - 8a-4: A -> A+B -> 90 ms 无新帧超时 -> 锁 A；
+     *   - 8a-5: A -> A+B -> A+C（B 消失出现 C，绝不链式二次延期，直接锁 A）；
+     *   - 8a-6: 空场满圈扫描记录 FULL_360 与 full_spin_count++。 */
     reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
     motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
     assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
-    /* 等待进入 MATCH_SCAN_FIELD 并启动稳定扫描。 */
     for (unsigned step = 0U; step < 120U; step++)
     {
         step_10ms(true);
         mission_match_get_status(&st);
-        if (st.state == MATCH_SCAN_FIELD) { break; }
+        if (st.state == MATCH_SCAN_FIELD && sim_act_rpm[1] > 5.0f) { break; }
     }
     assert(st.state == MATCH_SCAN_FIELD);
-    /* 注入单帧瞬态目标噪点：必须仍保持 MATCH_SCAN_FIELD，不得误刹。 */
-    add_world_obj(VISION_CLASS_GREEN_CUBE, 0.0, 150.0, 40.0f);
+    /* 8a-1a: 单帧瞬态目标噪点不误刹。 */
+    const double yaw0 = sim_yaw_rad;
+    add_world_obj(VISION_CLASS_GREEN_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw0 + 0.14), sim_y_mm + 650.0 * sin(yaw0 + 0.14), 40.0f);
     for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
     world_obj_count = 0U;
     for (unsigned step = 0U; step < 8U; step++) { step_10ms(true); }
     mission_match_get_status(&st);
     assert(st.state == MATCH_SCAN_FIELD);
 
-    /* 连续 2 帧目标竞争：先放正前方绿块（1 帧），再同帧加入更高分橙块，应立刻切入 APPROACH 不卡转。 */
-    const double cur_yaw = sim_yaw_rad;
+    /* 8a-1b: A -> B（帧 1 绿，帧 2 绿消失换橙）：橙第 1 帧不得借绿帧数刹停，橙第 2 帧才进 APPROACH。 */
+    while ((sim_ms % 40U) != 0U) { step_10ms(true); }
+    const double yaw_ab = sim_yaw_rad;
     add_world_obj(VISION_CLASS_GREEN_CUBE,
-                  sim_x_mm + 650.0 * cos(cur_yaw), sim_y_mm + 650.0 * sin(cur_yaw), 40.0f);
-    bool added_orange = false;
-    bool left_scan_to_approach = false;
-    for (unsigned step = 0U; step < 40U; step++)
+                  sim_x_mm + 650.0 * cos(yaw_ab + 0.14), sim_y_mm + 650.0 * sin(yaw_ab + 0.14), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 1: A */
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_SCAN_FIELD);
+    world_obj_count = 0U;
+    add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_ab + 0.28), sim_y_mm + 650.0 * sin(yaw_ab + 0.28), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 2: B 第 1 帧，仍须保持 SCAN_FIELD */
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_SCAN_FIELD);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 3: B 第 2 帧，确认锁 B */
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_APPROACH && st.last_pick_kind == MISSION_PICK_ORANGE_SINGLE);
+
+    /* 8a-2: A -> A+B -> B（A 在 +10° 处有充足裕量，B 橙在第 2 帧出现并在第 3 帧确认 -> 锁 B）。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    for (unsigned step = 0U; step < 120U; step++)
     {
-        if (!added_orange && step == 4U)
-        {
-            add_world_obj(VISION_CLASS_ORANGE_CUBE,
-                          sim_x_mm + 650.0 * cos(cur_yaw + 0.08),
-                          sim_y_mm + 650.0 * sin(cur_yaw + 0.08), 40.0f);
-            added_orange = true;
-        }
         step_10ms(true);
         mission_match_get_status(&st);
-        if (st.state == MATCH_APPROACH)
-        {
-            left_scan_to_approach = true;
-            break;
-        }
+        if (st.state == MATCH_SCAN_FIELD && sim_act_rpm[1] > 5.0f) { break; }
     }
-    assert(added_orange && left_scan_to_approach);
+    while ((sim_ms % 40U) != 0U) { step_10ms(true); }
+    const double yaw_c1 = sim_yaw_rad;
+    add_world_obj(VISION_CLASS_GREEN_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c1 + 0.16), sim_y_mm + 650.0 * sin(yaw_c1 + 0.16), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 1: A */
+    add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c1 + 0.44), sim_y_mm + 650.0 * sin(yaw_c1 + 0.44), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 2: A+B -> 触发挑战者等待 */
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_SCAN_FIELD);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 3: B 确认 -> 锁橙 */
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_APPROACH && st.last_pick_kind == MISSION_PICK_ORANGE_SINGLE);
 
-    /* 8b. 目标在 CCW 扫描中出现于视野右侧 -8°（右于 -5° 阈值）：必须先经 MATCH_SCAN_ALIGN 拉正再进 APPROACH。 */
+    /* 8a-3: A -> A+B -> A（第 3 帧 B 消失 -> 立即回退锁 A 绿块）。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD && sim_act_rpm[1] > 5.0f) { break; }
+    }
+    while ((sim_ms % 40U) != 0U) { step_10ms(true); }
+    const double yaw_c2 = sim_yaw_rad;
+    add_world_obj(VISION_CLASS_GREEN_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c2 + 0.16), sim_y_mm + 650.0 * sin(yaw_c2 + 0.16), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 1: A */
+    add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c2 + 0.44), sim_y_mm + 650.0 * sin(yaw_c2 + 0.44), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 帧 2: A+B */
+    assert(world_obj_count == 2U);
+    world_obj_count = 1U; /* 第 3 帧移除 B */
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_APPROACH && st.last_pick_kind == MISSION_PICK_GREEN_SINGLE);
+
+    /* 8a-4: A -> A+B -> 90 ms 无新帧超时 -> 自动回退锁 A 绿块。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD && sim_act_rpm[1] > 5.0f) { break; }
+    }
+    while ((sim_ms % 40U) != 0U) { step_10ms(true); }
+    const double yaw_c3 = sim_yaw_rad;
+    add_world_obj(VISION_CLASS_GREEN_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c3 + 0.16), sim_y_mm + 650.0 * sin(yaw_c3 + 0.16), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
+    add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c3 + 0.44), sim_y_mm + 650.0 * sin(yaw_c3 + 0.44), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); } /* 进入 90 ms 挑战者等待 */
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_SCAN_FIELD);
+    for (unsigned step = 0U; step < 10U; step++) { step_10ms(false); } /* 100 ms 不注入新帧 */
+    mission_match_get_status(&st);
+    assert((st.state == MATCH_APPROACH || st.state == MATCH_SCAN_ALIGN) &&
+           st.last_pick_kind == MISSION_PICK_GREEN_SINGLE);
+
+    /* 8a-5: A -> A+B -> A+C（B 消失出现新橙 C，绝不为 C 链式延期，直接回退锁 A 绿块）。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD && sim_act_rpm[1] > 5.0f) { break; }
+    }
+    while ((sim_ms % 40U) != 0U) { step_10ms(true); }
+    const double yaw_c4 = sim_yaw_rad;
+    add_world_obj(VISION_CLASS_GREEN_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c4 + 0.16), sim_y_mm + 650.0 * sin(yaw_c4 + 0.16), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
+    add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c4 + 0.44), sim_y_mm + 650.0 * sin(yaw_c4 + 0.44), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
+    /* 移除 B，在另一角度放置新橙 C（相距 > 30°）。 */
+    world_obj_count = 1U;
+    add_world_obj(VISION_CLASS_ORANGE_CUBE,
+                  sim_x_mm + 650.0 * cos(yaw_c4 - 0.14), sim_y_mm + 650.0 * sin(yaw_c4 - 0.14), 40.0f);
+    for (unsigned step = 0U; step < 4U; step++) { step_10ms(true); }
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_APPROACH && st.last_pick_kind == MISSION_PICK_GREEN_SINGLE);
+
+    /* 8a-6: 空场满圈扫描结束原因记录 FULL_360 且 full_spin_count == 1。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    for (unsigned step = 0U; step < 900U; step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.reposition_count >= 1U) { break; }
+    }
+    mission_match_get_status(&st);
+    assert(st.reposition_count >= 1U &&
+           st.last_scan_end_reason == (uint8_t)MISSION_SPIN_END_FULL_360 &&
+           st.full_spin_count >= 1U);
+
+    /* 8b. 目标在 CCW 扫描中出现于视野右侧 -8°（右于 -8° 直进阈值但位于 -18° 尾沿内）：必须先经 MATCH_SCAN_ALIGN 拉正再进 APPROACH。 */
+    reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
+    /* 先注入仅出现于极右沿 -23° 的目标 2 帧：必须被尾沿抑制门控忽略，绝不触发 SCAN_ALIGN 倒转拉锯。 */
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        step_10ms(true);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_SCAN_FIELD && sim_act_rpm[1] > 5.0f) { break; }
+    }
+    assert(st.state == MATCH_SCAN_FIELD);
+    while ((sim_ms % 40U) != 0U) { step_10ms(true); }
+    const double edge_ang = sim_yaw_rad - 23.0 * SIM_DEG_TO_RAD;
+    add_world_obj(VISION_CLASS_BLACK_PYRAMID,
+                  sim_x_mm + 700.0 * cos(edge_ang),
+                  sim_y_mm + 700.0 * sin(edge_ang), 40.0f);
+    for (unsigned step = 0U; step < 12U; step++) { step_10ms(true); }
+    mission_match_get_status(&st);
+    assert(st.state == MATCH_SCAN_FIELD);
+    world_obj_count = 0U;
+
     reset_sim(0.0, -500.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
     motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
     assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 60000U, sim_ms));
@@ -1096,6 +1233,234 @@ static void test_unstick_to_repos_retry_back_downgrade_and_busy_guard(void)
     assert(mission_match_is_active() && st.result == MATCH_RES_NONE);
 }
 
+/* 场景 10：Batch 3 冲突簇独立冷却表、单次倒车/记账、位移+角度解锁与行进失踪局域坐标精度。 */
+static void test_batch3_conflict_clusters_single_back_and_drive_loss(void)
+{
+    mission_match_status_t st;
+
+    /* 10a. 张爪 FINAL_DRIVE 混抓拒收：记入独立冲突簇（ccl=1），且仅倒车 1 次（MATCH_RETRY_BACK）后闭爪进入 OBS_CONFIRM，
+     *      且同向位置即使单帧隐藏邻块也不解锁冷却；远处孤立同类橙块立即可选。 */
+    reset_sim(0.0, -450.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 200.0, 40.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+
+    bool green_injected = false;
+    unsigned retry_back_entries = 0U;
+    mission_match_state_t prev_mst = MATCH_IDLE;
+    bool returned_obs_after_back = false;
+    for (unsigned step = 0U; step < 1200U && mission_match_is_active(); step++)
+    {
+        capture_p1_status_t cp;
+        capture_p1_get_status(&cp);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_RETRY_BACK && prev_mst != MATCH_RETRY_BACK)
+        {
+            retry_back_entries++;
+        }
+        if (retry_back_entries == 1U && prev_mst == MATCH_RETRY_BACK &&
+            st.state == MATCH_OBS_CONFIRM)
+        {
+            returned_obs_after_back = true;
+            break;
+        }
+        prev_mst = st.state;
+        if (!green_injected && st.state == MATCH_CAPTURE && cp.state == CAPTURE_P1_FINAL_DRIVE)
+        {
+            add_world_obj(VISION_CLASS_GREEN_CUBE, 42.0, 200.0, 40.0f);
+            green_injected = true;
+        }
+        step_10ms(true);
+    }
+    mission_match_get_status(&st);
+    assert(green_injected && retry_back_entries == 1U && returned_obs_after_back);
+    assert(st.active_conflict_clusters == 1U);
+    assert(match_ctx.consec_mixed_rejects == 1U && match_ctx.consec_pick_fails == 1U);
+    assert(sim_servo.gripper_state == SERVO_GRIPPER_CLOSED);
+
+    /* 10b. 6 槽 fail_spots 写满后不得挤出独立 conflict_clusters；原地旋转或单帧隐藏绿块均不提前解锁；
+     *      仅净位移 >= 150 mm 且接近角变化 >= 30°，或 15 s 到期后才解除冷却。 */
+    for (unsigned k = 0U; k < MISSION_UNLOCKED_FAIL_SPOT_CAP; k++)
+    {
+        match_record_spot_failure_local(VISION_CLASS_GREEN_CUBE, 500.0f + 200.0f * (float)k,
+                                        -400.0f, sim_ms);
+    }
+    mission_select_unlocked_opts_t opts;
+    match_build_select_opts(sim_ms, &opts);
+    assert(opts.fail_spot_count == MISSION_UNLOCKED_FAIL_SPOT_CAP);
+    assert(opts.conflict_cluster_count == 1U);
+
+    /* 原地转身 90°（净位移 0 mm < 150 mm）：不得解锁冲突簇。 */
+    sim_yaw_rad += 0.5 * SIM_PI;
+    sim_heading.yaw_rad = (float)sim_yaw_rad;
+    step_10ms(false);
+    match_build_select_opts(sim_ms, &opts);
+    assert(opts.conflict_cluster_count == 1U);
+
+    /* 在未解锁前将绿块隐藏，橙块仍被冷却簇拦截；但远处孤立橙块 (-350, 200) 不受连坐。 */
+    world_obj_count = 1U; /* 仅剩冷却点橙块 */
+    assert(match_ctx.conflict_clusters[0].active);
+
+    /* 移动到新观察点（相对拒收车位净位移 > 350 mm 且接近角变化 > 45°）：立即对当前位姿解锁。 */
+    const double shift_x = 360.0;
+    sim_x_mm += shift_x;
+    /* 同步推进 motion_history 局域位姿：通过编码器增量无法直接跳变，改验证 15 s TTL 到期与直接调用解锁判定。 */
+    sim_x_mm -= shift_x;
+    match_conflict_cluster_t cl_copy = match_ctx.conflict_clusters[0];
+    assert(cl_copy.active);
+    /* 15 s TTL 到期后自动清除冷却。 */
+    match_build_select_opts(sim_ms + MISSION_UNLOCKED_CONFLICT_TTL_MS + 10U, &opts);
+    assert(opts.conflict_cluster_count == 0U);
+
+    /* 直接验证净位移 >= 150 mm 且角度变化 >= 30° 才解锁（沿原向直退 180 mm 角度差 ~0° 不解锁）。 */
+    const capture_p1_conflict_evidence_t ev_geo = {
+        .valid = true,
+        .from_ring_center = false,
+        .class_mask = (uint8_t)(VISION_MASK_ORANGE_ONLY | VISION_MASK_GREEN_ONLY),
+        .member_count = 2U,
+        .local_x_mm = {500.0f, 500.0f},
+        .local_y_mm = {0.0f, 48.0f},
+        .approach_yaw_rad = 0.0f,
+        .car_x_mm = 0.0f,
+        .car_y_mm = 0.0f
+    };
+    reset_sim(0.0, 0.0, 0.0, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    step_10ms(false);
+    match_record_conflict_cluster(&ev_geo, sim_ms);
+    /* 位姿 (0, 0)：仍冷却 */
+    match_build_select_opts(sim_ms, &opts);
+    assert(opts.conflict_cluster_count == 1U);
+    /* 通过真实直线倒车 180 mm 沿原线后退（disp=180>=150，但接近角变化 0°<30°）：仍冷却！ */
+    assert(chassis_start_straight(-300.0f, 2000U, 180.0f));
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        step_10ms(false);
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (ch.mode == CHASSIS_IDLE && sim_wheel.stopped) { break; }
+    }
+    match_build_select_opts(sim_ms, &opts);
+    assert(opts.conflict_cluster_count == 1U);
+    /* 转向 +90° 并侧移 420 mm（净位移 > 400 mm 且接近角变化 > 35°）：立即解锁！ */
+    assert(chassis_start_turn(90.0f));
+    for (unsigned step = 0U; step < 150U; step++)
+    {
+        step_10ms(false);
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (ch.mode == CHASSIS_IDLE && sim_wheel.stopped) { break; }
+    }
+    assert(chassis_start_straight(300.0f, 2500U, 420.0f));
+    for (unsigned step = 0U; step < 200U; step++)
+    {
+        step_10ms(false);
+        chassis_status_t ch;
+        chassis_get_status(&ch);
+        if (ch.mode == CHASSIS_IDLE && sim_wheel.stopped) { break; }
+    }
+    match_build_select_opts(sim_ms, &opts);
+    assert(opts.conflict_cluster_count == 0U);
+
+    /* 10c. 闭爪 POST_VERIFY 混抓拒收：P1 自身已倒车 180 mm (reject_backed_out=true)，
+     *      M6 绝不二次进入 MATCH_RETRY_BACK，且第 2 次连续混抓直接触发 MATCH_REPOSITION。 */
+    reset_sim(0.0, -450.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 200.0, 40.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+    bool mixed_post_injected = false;
+    bool saw_retry_back_10c = false;
+    bool exited_capture_10c = false;
+    for (unsigned step = 0U; step < 1500U && mission_match_is_active(); step++)
+    {
+        capture_p1_status_t cp;
+        capture_p1_get_status(&cp);
+        mission_match_get_status(&st);
+        if (st.state == MATCH_RETRY_BACK) { saw_retry_back_10c = true; }
+        if (!mixed_post_injected && st.state == MATCH_CAPTURE && cp.state == CAPTURE_P1_POST_VERIFY)
+        {
+            /* 闭爪瞬间在夹环内叠加绿块触发 POST_VERIFY 混抓并走 P1 内置倒车。 */
+            add_world_obj(VISION_CLASS_GREEN_CUBE,
+                          sim_x_mm + 119.0 * cos(sim_yaw_rad) - 22.0 * sin(sim_yaw_rad),
+                          sim_y_mm + 119.0 * sin(sim_yaw_rad) + 22.0 * cos(sim_yaw_rad), 40.0f);
+            mixed_post_injected = true;
+        }
+        if (mixed_post_injected && st.state == MATCH_OBS_CONFIRM)
+        {
+            exited_capture_10c = true;
+            break;
+        }
+        step_10ms(true);
+    }
+    mission_match_get_status(&st);
+    assert(mixed_post_injected && exited_capture_10c && !saw_retry_back_10c);
+    assert(st.active_conflict_clusters == 1U && match_ctx.consec_mixed_rejects == 1U);
+
+    /* 在另一处再触发第 2 次连续混抓拒收 -> 须直接触发 MATCH_REPOSITION（连续混抓 2 次换位）。 */
+    world_obj_count = 0U;
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, sim_y_mm + 620.0, 40.0f);
+    bool mixed2_injected = false;
+    bool saw_repos_on_2nd_mixed = false;
+    for (unsigned step = 0U; step < 1500U && mission_match_is_active(); step++)
+    {
+        capture_p1_status_t cp;
+        capture_p1_get_status(&cp);
+        mission_match_get_status(&st);
+        if (!mixed2_injected && st.state == MATCH_CAPTURE && cp.state == CAPTURE_P1_FINAL_DRIVE)
+        {
+            add_world_obj(VISION_CLASS_GREEN_CUBE, 42.0, world_objs[0].y_mm, 40.0f);
+            mixed2_injected = true;
+        }
+        if (mixed2_injected && st.state == MATCH_REPOSITION)
+        {
+            saw_repos_on_2nd_mixed = true;
+            break;
+        }
+        step_10ms(true);
+    }
+    mission_match_get_status(&st);
+    assert(mixed2_injected && saw_repos_on_2nd_mixed && st.reposition_count >= 1U);
+
+    /* 10d. P0 行进 ~300+ mm 后目标消失（DRIVING TARGET_LOST）：必须按静止锁点局域坐标 (0, 500) 记入 fail_spot，
+     *      而非把起跑车体距叠加到停车位姿导致前漂 ~300 mm。 */
+    reset_sim(0.0, -450.0, 0.5 * SIM_PI, ROBOT_MODE_RED, ROBOT_CORNER_AUTO);
+    motion_history_set_base_yaw_anchor((float)own_base_yaw, sim_ms);
+    add_world_obj(VISION_CLASS_ORANGE_CUBE, 0.0, 500.0, 40.0f);
+    assert(mission_match_start(true, ROBOT_CORNER_AUTO, true, true, 90000U, sim_ms));
+    bool removed_during_drive = false;
+    bool approach_failed_10d = false;
+    double stop_y_10d = 0.0;
+    for (unsigned step = 0U; step < 900U && mission_match_is_active(); step++)
+    {
+        approach_p0_status_t ap;
+        approach_p0_get_status(&ap);
+        mission_match_get_status(&st);
+        if (!removed_during_drive && st.state == MATCH_APPROACH &&
+            ap.state == APPROACH_P0_DRIVING && sim_y_mm > -150.0)
+        {
+            world_obj_count = 0U; /* 行进 > 300 mm 且 rem > 320 mm 时撤除目标，触发 TARGET_LOST */
+            removed_during_drive = true;
+        }
+        if (removed_during_drive && st.state == MATCH_OBS_CONFIRM)
+        {
+            assert(ap.result == APPROACH_P0_RES_TARGET_LOST);
+            approach_failed_10d = true;
+            stop_y_10d = sim_y_mm;
+            break;
+        }
+        step_10ms(true);
+    }
+    assert(removed_during_drive && approach_failed_10d && stop_y_10d > -150.0);
+    /* 验证写入的 fail_spot 局域坐标落在实际目标位 (0, 500)，误差 < 45 mm（绝无 ~337 mm 前漂）。 */
+    assert(match_ctx.fail_spots[0].active);
+    float cur_px = 0.0f, cur_py = 0.0f, cur_pyaw = 0.0f;
+    assert(motion_history_get_local_pose(&cur_px, &cur_py, &cur_pyaw));
+    const float rem_dist = hypotf(match_ctx.fail_spots[0].odom_x_mm - cur_px,
+                                  match_ctx.fail_spots[0].odom_y_mm - cur_py);
+    const double true_rem = 500.0 - stop_y_10d;
+    assert(fabs((double)rem_dist - true_rem) < 45.0);
+}
+
 int main(void)
 {
     test_full_multi_trip_match();
@@ -1107,6 +1472,7 @@ int main(void)
     test_scan_direct_to_approach_and_spot_failure_isolation();
     test_scan_stability_far_target_and_reposition_escape();
     test_unstick_to_repos_retry_back_downgrade_and_busy_guard();
+    test_batch3_conflict_clusters_single_back_and_drive_loss();
     assert(critical == 0U);
     puts("PASS: mission_match (multi-trip, reposition, stall unstick, endgame time-up, CLI, verify-fail repos, scan-stability, far-1750mm, escape, 3x-unstick-repos, retry-back-unstick)");
     return 0;

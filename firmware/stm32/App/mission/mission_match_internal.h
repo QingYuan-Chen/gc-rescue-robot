@@ -46,6 +46,42 @@ typedef struct
 
 typedef struct
 {
+    bool active;
+    bool from_ring_center;
+    uint8_t class_mask;
+    uint8_t member_count;
+    float local_x_mm[2];
+    float local_y_mm[2];
+    float approach_yaw_rad;
+    float car_x_mm;
+    float car_y_mm;
+    uint32_t expire_ms;
+} match_conflict_cluster_t;
+
+typedef struct
+{
+    bool active;
+    float target_yaw_rad;
+    float range_mm;
+} match_skip_wide_t;
+
+typedef struct
+{
+    bool valid;
+    bool has_abs_yaw;
+    bool from_wide_orange;
+    mission_pick_kind_t kind;
+    uint8_t class_a;
+    uint8_t class_b;
+    uint8_t capture_mask;
+    float abs_yaw_rad;
+    float bearing_now_deg;
+    float range_mm;
+    float utility;
+} match_scan_cand_t;
+
+typedef struct
+{
     mission_match_config_t cfg;
     mission_match_status_t status;
     mission_match_result_t pending_result;
@@ -59,10 +95,28 @@ typedef struct
     mission_align_turn_t align_turn;
     mission_retry_back_t retry_back;
 
-    /* 观察与扫描计数 */
+    /* 观察与扫描计数及单目标确认/挑战者等待状态 */
     uint8_t confirm_hits;
     uint8_t confirm_misses;
+    uint8_t confirm_cand_misses;
+    bool confirm_has_cand;
+    mission_pick_kind_t confirm_kind;
+    uint8_t confirm_class_a;
+    uint8_t confirm_class_b;
+    float confirm_bearing_deg;
+    float confirm_range_mm;
+    uint32_t confirm_first_ms;
+
     uint8_t scan_hits;
+    match_scan_cand_t scan_pri;
+    match_scan_cand_t scan_chl;
+    bool scan_chl_active;
+    bool scan_chl_used;
+    uint32_t scan_chl_start_ms;
+
+    /* 当前观察点内已证伪的宽橙方向屏蔽（换位/抓完/新场清空，最多 2 条） */
+    match_skip_wide_t skip_wides[MISSION_UNLOCKED_SKIP_WIDE_CAP];
+    uint8_t skip_wide_next;
 
     /* 当前趟选块与载荷状态 */
     uint8_t target_class_id;
@@ -70,6 +124,7 @@ typedef struct
     approach_p0_target_hint_t pending_hint;
     uint8_t consec_pick_fails;
     match_fail_spot_t fail_spots[MISSION_UNLOCKED_FAIL_SPOT_CAP];
+    match_conflict_cluster_t conflict_clusters[MISSION_UNLOCKED_CONFLICT_CLUSTER_CAP];
     capture_p1_load_t pending_load;
     mission_deliver_profile_t pending_profile;
     uint8_t deliver_retries;
@@ -104,7 +159,12 @@ void match_set_state(mission_match_state_t state, uint32_t now_ms);
 void match_enter_finish(mission_match_result_t res, uint32_t now_ms);
 bool match_require_wheels_released(uint32_t now_ms);
 void match_build_select_opts(uint32_t now_ms, mission_select_unlocked_opts_t *out_opts);
+void match_clear_skip_wides(void);
+void match_record_skip_wide(float target_yaw_rad, float range_mm);
 void match_record_spot_failure(uint8_t class_id, float body_x_mm, float body_y_mm, uint32_t now_ms);
+void match_record_spot_failure_local(uint8_t class_id, float odom_x_mm, float odom_y_mm,
+                                     uint32_t now_ms);
+void match_record_conflict_cluster(const capture_p1_conflict_evidence_t *ev, uint32_t now_ms);
 void match_start_approach_unlocked(uint32_t now_ms);
 void match_restart_opening_preserve_anchor(uint32_t now_ms);
 void match_start_deliver_pending(uint32_t now_ms);
