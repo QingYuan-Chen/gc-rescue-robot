@@ -179,63 +179,56 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
     ax.axis("off")
     ax.set_facecolor("white")
 
-    # 1. 外边框与 10 mm 裁切参考角标
+    # 1. 外边框与 10 mm 裁切参考角标（特粗适配大幅面喷绘）
     ax.add_patch(
         Rectangle(
             (-495.0, X_MIN_MM + 5.0),
             990.0,
             MAP_HEIGHT_MM - 10.0,
             fill=False,
-            edgecolor="#94A3B8",
-            linewidth=0.8,
+            edgecolor="#475569",
+            linewidth=4.5,
         )
     )
 
-    # 2. 极淡 50 mm 背景网格（不干扰 ArUco 阈值分割，仅辅助视觉对齐）
+    # 2. 浅灰 50 mm 背景网格（加粗防喷绘断线，同时保持浅灰不干扰 ArUco 阈值分割）
     for gx in range(-450, 451, 50):
         if gx == 0:
             continue
-        ax.plot([gx, gx], [X_MIN_MM + 12, X_MAX_MM - 12], color="#EAECEF", linewidth=0.4, zorder=1)
+        ax.plot([gx, gx], [X_MIN_MM + 12, X_MAX_MM - 12], color="#CBD5E1", linewidth=2.2, zorder=1)
     for gy in range(-150, 1001, 50):
         if gy == 0:
             continue
-        ax.plot([-488, 488], [gy, gy], color="#EAECEF", linewidth=0.4, zorder=1)
+        ax.plot([-488, 488], [gy, gy], color="#CBD5E1", linewidth=2.2, zorder=1)
 
     # 边沿坐标标尺刻度（每 50 mm）
     for y_robot in range(-450, 451, 50):
         sx = -y_robot
-        ax.plot([sx, sx], [X_MAX_MM - 12, X_MAX_MM - 5], color="#64748B", linewidth=0.7)
-        ax.plot([sx, sx], [X_MIN_MM + 5, X_MIN_MM + 12], color="#64748B", linewidth=0.7)
+        ax.plot([sx, sx], [X_MAX_MM - 14, X_MAX_MM - 5], color="#334155", linewidth=3.6)
+        ax.plot([sx, sx], [X_MIN_MM + 5, X_MIN_MM + 14], color="#334155", linewidth=3.6)
         if y_robot % 100 == 0:
             lbl = f"Y={y_robot:+d}" if y_robot != 0 else "Y=0"
-            ax.text(sx, X_MAX_MM - 15, lbl, ha="center", va="top", fontsize=9, color="#475569")
-            ax.text(sx, X_MIN_MM + 14, lbl, ha="center", va="bottom", fontsize=9, color="#475569")
+            ax.text(sx, X_MAX_MM - 17, lbl, ha="center", va="top", fontsize=14.5, fontweight="bold", color="#1E293B")
+            ax.text(sx, X_MIN_MM + 17, lbl, ha="center", va="bottom", fontsize=14.5, fontweight="bold", color="#1E293B")
 
     for x_robot in range(-100, 1001, 50):
-        ax.plot([-495, -487], [x_robot, x_robot], color="#64748B", linewidth=0.7)
-        ax.plot([487, 495], [x_robot, x_robot], color="#64748B", linewidth=0.7)
+        ax.plot([-495, -485], [x_robot, x_robot], color="#334155", linewidth=3.6)
+        ax.plot([485, 495], [x_robot, x_robot], color="#334155", linewidth=3.6)
         if x_robot % 100 == 0:
-            ax.text(-484, x_robot, f"X={x_robot}", ha="left", va="center", fontsize=9, color="#475569")
-            ax.text(484, x_robot, f"X={x_robot}", ha="right", va="center", fontsize=9, color="#475569")
+            ax.text(-480, x_robot, f"X={x_robot}", ha="left", va="center", fontsize=14.5, fontweight="bold", color="#1E293B")
+            ax.text(480, x_robot, f"X={x_robot}", ha="right", va="center", fontsize=14.5, fontweight="bold", color="#1E293B")
 
     # 3. 车体中轴基准 Y 线（Y = 0，贯穿全图，方框下方）
-    ax.plot([0.0, 0.0], [X_MIN_MM + 22, X_MAX_MM - 22], color="#DC2626", linewidth=1.3,
-            linestyle=(0, (12, 4, 2, 4)), zorder=2)
-    ax.annotate(
-        "",
-        xy=(0.0, X_MAX_MM - 20),
-        xytext=(0.0, X_MAX_MM - 42),
-        arrowprops=dict(arrowstyle="-|>,head_length=0.8,head_width=0.4", color="#DC2626", lw=1.6),
-        zorder=3,
-    )
-    ax.text(6.0, X_MAX_MM - 28, "+X 车体正前方  |  Y=0 车体中轴基准线", ha="left", va="center",
-            fontsize=11, fontweight="bold", color="#B91C1C", zorder=4)
-    ax.text(-470.0, X_MAX_MM - 28, "← +Y 车体左侧 (LEFT)", ha="left", va="center",
-            fontsize=11, fontweight="bold", color="#0F766E", zorder=4)
-    ax.text(470.0, X_MAX_MM - 28, "车体右侧 (RIGHT) -Y →", ha="right", va="center",
-            fontsize=11, fontweight="bold", color="#0F766E", zorder=4)
+    ax.plot([0.0, 0.0], [X_MIN_MM + 30, X_MAX_MM - 30], color="#DC2626", linewidth=6.0,
+            linestyle=(0, (10, 4, 2, 4)), zorder=2)
+    ax.text(90.0, 998.0, "▲ +X 车体正前方\nY=0 中轴线", ha="center", va="center",
+            fontsize=12.0, fontweight="bold", color="#B91C1C", linespacing=1.3, zorder=9)
+    ax.text(-478.0, X_MAX_MM - 21.0, "← +Y 车体左侧", ha="left", va="center",
+            fontsize=12.5, fontweight="bold", color="#0F766E", zorder=9)
+    ax.text(478.0, X_MAX_MM - 21.0, "车体右侧 -Y →", ha="right", va="center",
+            fontsize=12.5, fontweight="bold", color="#0F766E", zorder=9)
 
-    # 4. 车体停放对齐区（X ∈ [-140, +159] mm）
+    # 4. 车体停放对齐区（X ∈ [-140, +163] mm）
     # 4.1 车底盘轮廓参考框（宽 182 mm × 长 175 mm）
     ax.add_patch(
         Rectangle(
@@ -243,8 +236,8 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
             CHASSIS_WIDTH_MM,
             CHASSIS_LENGTH_MM,
             facecolor="#F8FAFC",
-            edgecolor="#475569",
-            linewidth=1.1,
+            edgecolor="#334155",
+            linewidth=4.6,
             linestyle=(0, (6, 3)),
             zorder=2,
         )
@@ -252,8 +245,8 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
     # 两条延长的底盘宽 182 mm 精准对齐线（Y = ±91.0 mm）
     for side_sign, side_name in [(-1.0, "左"), (1.0, "右")]:
         sx = side_sign * CHASSIS_HALF_WIDTH_MM
-        ax.plot([sx, sx], [CHASSIS_REAR_REF_X_MM - 15, CHASSIS_FRONT_REF_X_MM + 25],
-                color="#0F766E", linewidth=1.0, linestyle="--", zorder=3)
+        ax.plot([sx, sx], [CHASSIS_REAR_REF_X_MM - 18, CHASSIS_FRONT_REF_X_MM + 25],
+                color="#0F766E", linewidth=4.6, linestyle="--", zorder=3)
 
     # 4.2 左右驱动轮外边缘基准线（总宽 207 mm，Y = ±103.5 mm）与轮槽示意
     for sx_outer, sx_inner, wheel_lbl in [
@@ -268,34 +261,34 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
                 WHEEL_DIAMETER_MM,
                 facecolor="#E2E8F0",
                 edgecolor="#1E293B",
-                linewidth=0.9,
+                linewidth=4.0,
                 linestyle=":",
                 zorder=3,
             )
         )
-        # 轮外沿加粗精准贴靠线（延伸方便目视/直尺靠齐）
-        ax.plot([sx_outer, sx_outer], [-65.0, 80.0], color="#1D4ED8", linewidth=2.0, zorder=4)
-        offset = -8.0 if sx_outer < 0 else 8.0
+        # 轮外沿特粗精准贴靠线（延伸方便目视/直尺靠齐）
+        ax.plot([sx_outer, sx_outer], [-70.0, 82.0], color="#1D4ED8", linewidth=7.0, zorder=4)
+        offset = -12.0 if sx_outer < 0 else 12.0
         ha = "right" if sx_outer < 0 else "left"
-        ax.text(sx_outer + offset, 18.0, wheel_lbl, ha=ha, va="center",
-                fontsize=9.5, fontweight="bold", color="#1E40AF", zorder=5)
+        ax.text(sx_outer + offset, 24.0, wheel_lbl, ha=ha, va="center",
+                fontsize=14.5, fontweight="bold", color="#1E40AF", zorder=5)
 
     # 207 mm & 182 mm 尺寸标注双箭头
     ax.annotate(
         "", xy=(-WHEEL_HALF_OUTER_MM, -55.0), xytext=(WHEEL_HALF_OUTER_MM, -55.0),
-        arrowprops=dict(arrowstyle="<->", color="#1D4ED8", lw=1.2), zorder=5,
+        arrowprops=dict(arrowstyle="<->", color="#1D4ED8", lw=4.5), zorder=5,
     )
-    ax.text(0.0, -52.0, "两轮外边缘距离 = 207.0 mm (Y = ±103.5 mm)", ha="center", va="bottom",
-            fontsize=8.5, fontweight="bold", color="#1E40AF",
-            bbox=dict(boxstyle="square,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
+    ax.text(0.0, -50.0, "两轮外边缘距离 = 207.0 mm (Y = ±103.5 mm)", ha="center", va="bottom",
+            fontsize=12.0, fontweight="bold", color="#1E40AF",
+            bbox=dict(boxstyle="square,pad=0.18", fc="white", ec="none", alpha=0.9), zorder=6)
 
     ax.annotate(
-        "", xy=(-CHASSIS_HALF_WIDTH_MM, -95.0), xytext=(CHASSIS_HALF_WIDTH_MM, -95.0),
-        arrowprops=dict(arrowstyle="<->", color="#0F766E", lw=1.1), zorder=5,
+        "", xy=(-CHASSIS_HALF_WIDTH_MM, -96.0), xytext=(CHASSIS_HALF_WIDTH_MM, -96.0),
+        arrowprops=dict(arrowstyle="<->", color="#0F766E", lw=4.2), zorder=5,
     )
-    ax.text(0.0, -92.0, "底盘宽度 = 182.0 mm (Y = ±91.0 mm)  |  参考长 ≈ 175 mm", ha="center", va="bottom",
-            fontsize=8.0, fontweight="bold", color="#0F766E",
-            bbox=dict(boxstyle="square,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
+    ax.text(0.0, -91.0, "底盘宽度 = 182.0 mm (Y = ±91.0 mm) | 参考长 ≈ 175 mm", ha="center", va="bottom",
+            fontsize=11.5, fontweight="bold", color="#0F766E",
+            bbox=dict(boxstyle="square,pad=0.18", fc="white", ec="none", alpha=0.9), zorder=6)
 
     # 4.3 弧形夹爪参考投影示意（伸至 X = 163 mm）
     ax.add_patch(
@@ -307,32 +300,32 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
             theta1=15.0,
             theta2=165.0,
             edgecolor="#EA580C",
-            linewidth=1.1,
-            linestyle=(0, (4, 3)),
+            linewidth=4.8,
+            linestyle=(0, (5, 3)),
             zorder=3,
         )
     )
     ax.text(0.0, 82.0, f"车头夹爪示意区 (前端切齐 X={X_GRIPPER_REF_MM:.0f} 基准线)", ha="center", va="center",
-            fontsize=8.0, color="#C2410C", zorder=4)
+            fontsize=12.0, fontweight="bold", color="#C2410C", zorder=4)
 
     # 4.4 X = 0 双驱动轮轴中心基准线
-    ax.plot([-230.0, 230.0], [0.0, 0.0], color="#1D4ED8", linewidth=1.8, zorder=4)
-    ax.add_patch(Circle((0.0, 0.0), radius=4.5, facecolor="white", edgecolor="#1D4ED8", linewidth=1.5, zorder=5))
-    ax.add_patch(Circle((0.0, 0.0), radius=1.2, facecolor="#DC2626", edgecolor="none", zorder=6))
-    ax.text(-225.0, -7.0, "X = 0 mm  双驱动轮轴中心线 (原点 O)", ha="left", va="top",
-            fontsize=9.5, fontweight="bold", color="#1E40AF", zorder=5)
-    ax.text(225.0, -7.0, "X = 0 mm", ha="right", va="top",
-            fontsize=9.5, fontweight="bold", color="#1E40AF", zorder=5)
+    ax.plot([-365.0, 365.0], [0.0, 0.0], color="#1D4ED8", linewidth=6.5, zorder=4)
+    ax.add_patch(Circle((0.0, 0.0), radius=7.5, facecolor="white", edgecolor="#1D4ED8", linewidth=4.8, zorder=5))
+    ax.add_patch(Circle((0.0, 0.0), radius=2.8, facecolor="#DC2626", edgecolor="none", zorder=6))
+    ax.text(-360.0, -11.0, "X = 0 mm  双驱动轮轴中心线 (原点 O)", ha="left", va="top",
+            fontsize=15.0, fontweight="bold", color="#1E40AF", zorder=5)
+    ax.text(360.0, -11.0, "X = 0 mm", ha="right", va="top",
+            fontsize=15.0, fontweight="bold", color="#1E40AF", zorder=5)
 
     # 4.5 X = 163 mm 车头夹爪前端基准 X 线（dx = 0）
-    ax.plot([-260.0, 260.0], [X_GRIPPER_REF_MM, X_GRIPPER_REF_MM],
-            color="#EA580C", linewidth=1.8, zorder=4)
-    ax.text(-255.0, X_GRIPPER_REF_MM + 3.0, f"X = {X_GRIPPER_REF_MM:.1f} mm  车头夹爪前端基准线 (dx = 0)",
-            ha="left", va="bottom", fontsize=9.5, fontweight="bold", color="#C2410C", zorder=5)
-    ax.text(255.0, X_GRIPPER_REF_MM + 3.0, f"X = {X_GRIPPER_REF_MM:.1f} mm (dx = 0)",
-            ha="right", va="bottom", fontsize=9.5, fontweight="bold", color="#C2410C", zorder=5)
+    ax.plot([-365.0, 365.0], [X_GRIPPER_REF_MM, X_GRIPPER_REF_MM],
+            color="#EA580C", linewidth=5.5, zorder=4)
+    ax.text(-360.0, X_GRIPPER_REF_MM + 5.5, f"X = {X_GRIPPER_REF_MM:.1f} mm  车头夹爪前端基准线 (dx = 0)",
+            ha="left", va="bottom", fontsize=15.0, fontweight="bold", color="#C2410C", zorder=5)
+    ax.text(360.0, X_GRIPPER_REF_MM + 5.5, f"X = {X_GRIPPER_REF_MM:.1f} mm (dx = 0)",
+            ha="right", va="bottom", fontsize=15.0, fontweight="bold", color="#C2410C", zorder=5)
 
-    # 5. 绘制全部 38 个预留贴码方框
+    # 5. 绘制全部 38 个预留贴码方框（喷绘特粗线宽，清晰醒目易贴准）
     zone_style = {
         "P1": ("#2563EB", "P1"),
         "P1_P0": ("#0D9488", "P1+P0"),
@@ -354,26 +347,31 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
                 slot.outer_size_mm,
                 facecolor="white",
                 edgecolor=edge_col,
-                linewidth=0.85,
+                linewidth=4.0,
                 zorder=6,
             )
         )
 
-        # 5.2 四角外延 L 型精准贴码对准标线（贴上纸码后仍可露出 2~4 mm 校验边缘！）
-        tick = 2.0 if slot.x_center_mm == 190.0 else (3.0 if slot.outer_size_mm < 80 else 4.0)
+        # 5.2 四角外延 L 型精准贴码对准标线（贴上纸码后仍露出外部标线校验对齐）
+        tick = 4.0 if slot.outer_size_mm < 80 else 6.0
         for dx_s in (-1.0, 1.0):
             for dy_s in (-1.0, 1.0):
                 cx = sx_c + dx_s * ho
                 cy = sy_c + dy_s * ho
-                ax.plot([cx, cx + dx_s * tick], [cy, cy], color=edge_col, linewidth=0.75, zorder=7)
-                ax.plot([cx, cx], [cy, cy + dy_s * tick], color=edge_col, linewidth=0.75, zorder=7)
+                ax.plot([cx, cx + dx_s * tick], [cy, cy], color=edge_col, linewidth=3.8, zorder=7)
+                # M02..M04 底边紧邻 X=163 基准线，跳过向下伸出的竖标避免碰线
+                if not (slot.x_center_mm == 190.0 and dy_s < 0):
+                    vtick = 2.4 if (slot.x_center_mm in (190.0, 245.0) and ((slot.x_center_mm == 190.0 and dy_s > 0) or (slot.x_center_mm == 245.0 and dy_s < 0))) else tick
+                    ax.plot([cx, cx], [cy, cy + dy_s * vtick], color=edge_col, linewidth=3.8, zorder=7)
 
-        # 5.3 顶部正中微缩朝向箭头 ▲（提示粘贴时标定码正上方朝 +X）
+        # 5.3 顶部正中朝向箭头 ▲（提示粘贴时标定码正上方朝 +X）
+        tri_h = 3.6 if slot.x_center_mm == 190.0 else (4.8 if slot.outer_size_mm < 80 else 6.5)
+        tri_w = 2.8 if slot.outer_size_mm < 80 else 4.0
         tri = Polygon(
             [
-                (sx_c, sy_c + ho + 3.0),
-                (sx_c - 1.9, sy_c + ho + 0.6),
-                (sx_c + 1.9, sy_c + ho + 0.6),
+                (sx_c, sy_c + ho + tri_h),
+                (sx_c - tri_w, sy_c + ho + 1.0),
+                (sx_c + tri_w, sy_c + ho + 1.0),
             ],
             closed=True,
             facecolor=edge_col,
@@ -389,20 +387,20 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
                 slot.black_size_mm,
                 slot.black_size_mm,
                 fill=False,
-                edgecolor="#94A3B8",
-                linewidth=0.55,
-                linestyle=(0, (3, 2)),
+                edgecolor="#475569",
+                linewidth=3.0,
+                linestyle=(0, (4, 2.5)),
                 zorder=7,
             )
         )
-        ch = 3.5 if slot.outer_size_mm < 80 else 6.0
-        ax.plot([sx_c - ch, sx_c + ch], [sy_c, sy_c], color="#94A3B8", linewidth=0.5, zorder=7)
-        ax.plot([sx_c, sx_c], [sy_c - ch, sy_c + ch], color="#94A3B8", linewidth=0.5, zorder=7)
+        ch = 5.0 if slot.outer_size_mm < 80 else 9.0
+        ax.plot([sx_c - ch, sx_c + ch], [sy_c, sy_c], color="#475569", linewidth=2.8, zorder=7)
+        ax.plot([sx_c, sx_c], [sy_c - ch, sy_c + ch], color="#475569", linewidth=2.8, zorder=7)
 
         # 5.5 框内标注（贴码后被纸码盖住，不污染外围静区）
-        fs_main = 8.5 if slot.outer_size_mm < 80 else 13.0
-        fs_sub = 6.2 if slot.outer_size_mm < 80 else 9.0
-        dy_off = 8.5 if slot.outer_size_mm < 80 else 18.0
+        fs_main = 11.0 if slot.outer_size_mm < 80 else 17.5
+        fs_sub = 8.0 if slot.outer_size_mm < 80 else 12.5
+        dy_off = 9.5 if slot.outer_size_mm < 80 else 19.5
         ax.text(
             sx_c, sy_c + dy_off, f"{slot.label}  ID:{slot.marker_id}",
             ha="center", va="center", fontsize=fs_main, fontweight="bold", color=edge_col, zorder=8,
@@ -411,85 +409,29 @@ def draw_calib_map(slots: List[MarkerSlot], pdf_path: str, svg_path: str, png_pa
             sx_c, sy_c - dy_off,
             f"X={slot.x_center_mm:.0f}  Y={slot.y_center_mm:+.0f}\n"
             f"外{slot.outer_size_mm:.0f}/黑{slot.black_size_mm:g}mm",
-            ha="center", va="center", fontsize=fs_sub, color="#475569", linespacing=1.15, zorder=8,
+            ha="center", va="center", fontsize=fs_sub, fontweight="bold", color="#1E293B", linespacing=1.15, zorder=8,
         )
 
-        # 5.6 框外微标签（M02..M04 紧贴 X=163 线，改放框顶左侧避免压线）
+        # 5.6 框外微标签（避开 X=163 线及 M02..M04 / M05..M07 间 5 mm 间隙）
         if slot.x_center_mm == 190.0:
             ax.text(
-                sx_c - ho + 0.5, sy_c + ho + 0.8,
+                sx_c - ho + 0.5, sy_c + ho + 1.1,
                 f"{slot.label}({slot.x_center_mm:.0f},{slot.y_center_mm:+.0f})",
-                ha="left", va="bottom", fontsize=5.0, color="#64748B", zorder=8,
+                ha="left", va="bottom", fontsize=6.5, fontweight="bold", color="#334155", zorder=8,
+            )
+        elif slot.x_center_mm == 245.0:
+            ax.text(
+                sx_c - ho + 0.5, sy_c + ho + 1.6,
+                f"{slot.label}({slot.x_center_mm:.0f},{slot.y_center_mm:+.0f})",
+                ha="left", va="bottom", fontsize=8.0, fontweight="bold", color="#334155", zorder=8,
             )
         else:
             ax.text(
-                sx_c - ho + 1.0, sy_c - ho - 1.4,
+                sx_c - ho + 1.0, sy_c - ho - 2.2,
                 f"{slot.label}({slot.x_center_mm:.0f},{slot.y_center_mm:+.0f})",
-                ha="left", va="top", fontsize=5.2 if slot.outer_size_mm < 80 else 6.8,
-                color="#64748B", zorder=8,
+                ha="left", va="top", fontsize=8.0 if slot.outer_size_mm < 80 else 11.0,
+                fontweight="bold", color="#334155", zorder=8,
             )
-
-    # 6. 左下空白区：200.0 mm × 160.0 mm 喷绘 1:1 缩放校验标尺（远离左侧 X 刻度）
-    rx0, ry0 = -442.0, -112.0
-    ruler_len = 200.0
-    ax.add_patch(
-        Rectangle((rx0 - 12, ry0 - 22), 226, 236, facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, zorder=3)
-    )
-    ax.text(rx0, ry0 + 202, "喷绘 1:1 缩放校验标尺 (取货必量!)", ha="left", va="center",
-            fontsize=10.5, fontweight="bold", color="#0F172A", zorder=4)
-    ax.text(rx0, ry0 + 186, "请用钢尺实测横向 200 mm 与纵向 160 mm 基准段\n若偏差 > 0.5 mm，写入标定脚本自动补偿缩放",
-            ha="left", va="top", fontsize=8.0, color="#475569", linespacing=1.35, zorder=4)
-    # 横向 200 mm 标尺（测图纸 Y 方向缩放）
-    ax.plot([rx0, rx0 + ruler_len], [ry0, ry0], color="#0F172A", linewidth=1.4, zorder=5)
-    for mm in range(0, 201, 10):
-        th = 6.0 if mm % 50 == 0 else 3.2
-        ax.plot([rx0 + mm, rx0 + mm], [ry0, ry0 + th], color="#0F172A", linewidth=0.9 if mm % 50 == 0 else 0.5, zorder=5)
-        if mm % 50 == 0:
-            ax.text(rx0 + mm, ry0 - 4.0, f"{mm}", ha="center", va="top", fontsize=7.8, color="#0F172A", zorder=5)
-    ax.text(rx0 + 100.0, ry0 - 15.0, "横向 (Y向) 200.0 mm 实测校验段", ha="center", va="top",
-            fontsize=8.5, fontweight="bold", color="#1E293B", zorder=5)
-    # 纵向 160 mm 标尺（测图纸 X 方向缩放）
-    vx = rx0
-    vy_start = ry0
-    ax.plot([vx, vx], [vy_start, vy_start + 160.0], color="#0F172A", linewidth=1.4, zorder=5)
-    for mm in range(0, 161, 10):
-        tw = 6.0 if mm % 50 == 0 else 3.2
-        ax.plot([vx, vx + tw], [vy_start + mm, vy_start + mm],
-                color="#0F172A", linewidth=0.9 if mm % 50 == 0 else 0.5, zorder=5)
-        if mm % 50 == 0 and mm > 0:
-            ax.text(vx + 8.0, vy_start + mm, f"{mm}mm", ha="left", va="center", fontsize=7.8, color="#0F172A", zorder=5)
-    ax.text(vx + 46.0, vy_start + 82.0, "纵向 (X向)\n160.0 mm\n实测校验段", ha="left", va="center",
-            fontsize=8.5, fontweight="bold", color="#1E293B", zorder=5)
-
-    # 7. 右下空白区：图例、贴码规范与双档标定流程说明（远离右侧 X 刻度）
-    bx0, by0 = 228.0, -134.0
-    ax.add_patch(
-        Rectangle((bx0, by0), 228.0, 258.0, facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, zorder=3)
-    )
-    info_title = "MaixCAM Pro 双档外参地面标定地图 (1:1)"
-    info_body = (
-        "图纸幅面：1000 × 1200 mm（哑光无反光，禁止缩放）\n"
-        "车体坐标：原点 O(0,0)=双轮轴中点，+X向前，+Y向左\n"
-        "车体对齐：1) 双轮外沿贴齐 Y=±103.5 (207 mm)\n"
-        "         2) 轮轴对准 X=0，底盘居中 Y=±91 (182 mm)\n"
-        "         3) 夹爪前端校核切齐 X=163 mm 基准线\n"
-        "───────────────────────────────────\n"
-        "预留贴码方框（DICT_4X4_100，共 38 框）：\n"
-        "• 蓝框 M01-M04：P1 俯瞰近区 (外50/黑37.5 mm)\n"
-        "• 青框 M05-M07：P1+P0 重叠验证区 (外50/黑37.5 mm)\n"
-        "• 灰框 M08-M20：P0 近中距区 (外50/黑37.5 mm)\n"
-        "• 紫框 M21-M38：P0 中远至1m区 (外100/黑75 mm)\n"
-        "───────────────────────────────────\n"
-        "粘贴与标定流程：\n"
-        "1. 剪下纸码外边贴入对应实线方框，顶部朝 ▲+X\n"
-        "2. 兼容单码逐格摆拍，也支持 ID 1..38 一次贴满\n"
-        "3. 停稳车不动：P1(1000us) 与 P0(1300us) 各连拍\n"
-        "   8~10 帧，运行 calibrate_from_map.py 一键解算"
-    )
-    ax.text(bx0 + 8.0, by0 + 246.0, info_title, ha="left", va="top",
-            fontsize=10.0, fontweight="bold", color="#0F172A", zorder=4)
-    ax.text(bx0 + 8.0, by0 + 225.0, info_body, ha="left", va="top",
-            fontsize=8.2, color="#334155", linespacing=1.52, zorder=4)
 
     os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
     fig.savefig(pdf_path, format="pdf")
