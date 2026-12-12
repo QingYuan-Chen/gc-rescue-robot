@@ -117,18 +117,19 @@ int main(void)
         float exp_y;
         vision_geo_status_t exp_status;
     } refs[] = {
-        {SERVO_GIMBAL_SEARCH, 320.0f, 479.0f, 193.97f, -11.52f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_SEARCH, 320.0f, 240.0f, 386.39f, -23.62f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_SEARCH, 320.0f, 150.0f, 593.48f, -37.03f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_SEARCH, 320.0f, 100.0f, 854.06f, -54.05f, VISION_GEO_OK_COARSE},
-        {SERVO_GIMBAL_SEARCH, 160.0f, 200.0f, 456.84f, 90.63f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_SEARCH, 480.0f, 200.0f, 461.65f, -153.25f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_OVERLOOK, 320.0f, 479.0f, 93.01f, -6.42f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_OVERLOOK, 320.0f, 360.0f, 121.40f, -5.36f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_OVERLOOK, 320.0f, 240.0f, 155.99f, -4.16f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_OVERLOOK, 320.0f, 120.0f, 202.96f, -2.66f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_OVERLOOK, 80.0f, 240.0f, 154.38f, 64.46f, VISION_GEO_OK_FINE},
-        {SERVO_GIMBAL_OVERLOOK, 560.0f, 240.0f, 157.58f, -71.47f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_SEARCH, 320.0f, 479.0f, 182.79f, -7.60f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_SEARCH, 320.0f, 240.0f, 361.01f, -11.88f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_SEARCH, 320.0f, 150.0f, 544.38f, -16.64f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_SEARCH, 320.0f, 100.0f, 763.59f, -22.45f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_SEARCH, 320.0f, 90.0f, 831.68f, -24.26f, VISION_GEO_OK_COARSE},
+        {SERVO_GIMBAL_SEARCH, 160.0f, 200.0f, 423.14f, 97.87f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_SEARCH, 480.0f, 200.0f, 429.84f, -128.57f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_OVERLOOK, 320.0f, 479.0f, 99.63f, -4.44f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_OVERLOOK, 320.0f, 360.0f, 126.34f, -4.68f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_OVERLOOK, 320.0f, 240.0f, 159.47f, -5.07f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_OVERLOOK, 320.0f, 120.0f, 205.51f, -5.74f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_OVERLOOK, 80.0f, 240.0f, 158.50f, 57.86f, VISION_GEO_OK_FINE},
+        {SERVO_GIMBAL_OVERLOOK, 560.0f, 240.0f, 160.49f, -70.41f, VISION_GEO_OK_FINE},
     };
 
     for (size_t i = 0U; i < sizeof(refs) / sizeof(refs[0]); i++)
@@ -157,16 +158,16 @@ int main(void)
     assert(vision_geo_project_target(SERVO_GIMBAL_SEARCH, 640U, 480U, &t_green_0deg, &pt) ==
            VISION_GEO_OK_FINE);
     assert(pt.contact_u_px == 320U && pt.contact_v_px == 240U);
-    assert_near(pt.x_mm, 386.39f, 0.25f);
-    assert_near(pt.y_mm, -23.62f, 0.25f);
-    assert(pt.ground_width_mm > 35.0f && pt.ground_width_mm < 45.0f);
+    assert_near(pt.x_mm, 361.01f, 0.25f);
+    assert_near(pt.y_mm, -11.88f, 0.25f);
+    assert(pt.ground_width_mm > 34.0f && pt.ground_width_mm < 45.0f);
 
     const vision_target_t t_green_45deg = {
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 910U,
         .cx = 320U, .cy = 205U, .w = 84U, .h = 70U};
     assert(vision_geo_project_target(SERVO_GIMBAL_SEARCH, 640U, 480U, &t_green_45deg, &pt) ==
            VISION_GEO_OK_FINE);
-    assert(pt.ground_width_mm > 50.0f && pt.ground_width_mm < 65.0f);
+    assert(pt.ground_width_mm > 45.0f && pt.ground_width_mm < 65.0f);
 
     const vision_target_t t_green_merged = {
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 950U,
@@ -198,8 +199,8 @@ int main(void)
         .cx = 320U, .cy = 170U, .w = 140U, .h = 140U};
     assert(vision_geo_project_target(SERVO_GIMBAL_OVERLOOK, 640U, 480U, &t_p1_green, &pt) ==
            VISION_GEO_OK_FINE);
-    assert_near(pt.x_mm, 155.99f, 0.25f);
-    assert_near(pt.y_mm, -4.16f, 0.25f);
+    assert_near(pt.x_mm, 159.47f, 0.25f);
+    assert_near(pt.y_mm, -5.07f, 0.25f);
     assert(pt.ground_width_mm > 34.0f && pt.ground_width_mm < 46.0f);
 
     /* 贴边截断门控。 */
@@ -295,7 +296,7 @@ int main(void)
     assert(nav.opp_base_seen && nav.opp_base_bearing_deg > 10.0f);
     assert(nav.opp_base_dist_valid && !nav.opp_base_bottom_clipped && nav.opp_base_bottom_x_mm > 300.0f);
 
-    /* 将隔板放到本方红基地正中 (cx=320, v_bot=240 -> X≈386.39, Y≈-23.62, r=0.50)。 */
+    /* 将隔板放到本方红基地正中 (cx=320, v_bot=240 -> X≈361.01, Y≈-11.88, r=0.50)。 */
     snap.detection.targets[2] = (vision_target_t){
         .class_id = VISION_CLASS_BASE_DIVIDER, .score_permille = 930U,
         .cx = 320U, .cy = 200U, .w = 18U, .h = 80U};
@@ -305,15 +306,15 @@ int main(void)
     assert(nav.divider_rel_valid);
     assert_near(nav.divider_rel_pos, 0.50f, 0.01f);
     assert_near(nav.divider_width_ratio, 18.0f / 400.0f, 0.002f);
-    assert_near(nav.divider_x_mm, 386.39f, 0.25f);
-    assert_near(nav.divider_y_mm, -23.62f, 0.25f);
+    assert_near(nav.divider_x_mm, 361.01f, 0.25f);
+    assert_near(nav.divider_y_mm, -11.88f, 0.25f);
 
     float sx = 0.0f, sy = 0.0f, cx_s = 0.0f, cy_s = 0.0f;
     assert(vision_geo_calc_base_slot_target(&nav, VISION_BASE_SIDE_LEFT, 155.0f, &sx, &sy));
     assert(vision_geo_calc_base_slot_target(&nav, VISION_BASE_SIDE_RIGHT, 155.0f, &cx_s, &cy_s));
-    assert_near(sx, 386.39f, 0.25f);
-    assert_near(sy, -23.62f + 155.0f, 0.25f);
-    assert_near(cy_s, -23.62f - 155.0f, 0.25f);
+    assert_near(sx, 361.01f, 0.25f);
+    assert_near(sy, -11.88f + 155.0f, 0.25f);
+    assert_near(cy_s, -11.88f - 155.0f, 0.25f);
 
     /* 本方基地左右贴边裁切时仍保留方位角，但 divider_rel_valid=false。 */
     snap.detection.targets[0].cx = 320U;
@@ -337,7 +338,7 @@ int main(void)
     assert(vision_geo_has_corridor_hazard(&snap, &servo_p0, 1500U, VISION_MASK_BLUE_ONLY,
                                           VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, 500.0f, 150.0f,
                                           &haz));
-    assert(haz.x_mm > 370.0f && haz.x_mm <= 390.0f);
+    assert(haz.x_mm > 350.0f && haz.x_mm <= 375.0f);
 
     /* 底边贴底的蓝块（已非常近）即使 max_x < 194 mm 同样触发走廊报警。 */
     snap.detection.targets[0] = (vision_target_t){
@@ -367,14 +368,14 @@ int main(void)
     assert_near(hx, 420.0f, 0.1f);
     assert(!vision_geo_segment_hits_corridor(520.0f, -200.0f, 520.0f, 200.0f, 500.0f, 150.0f,
                                              NULL, NULL));
-    /* 合成 P0 真实像素蓝块：v_bot=182, cx=61, w=120 -> 中点约 (502.4, +187.1) 在走廊外，右角约 (499.5, +132.3) 在走廊内。 */
+    /* 合成 P0 真实像素蓝块：v_bot=166, cx=80, w=120 -> 中点约 (502.9, +188.9) 在走廊外，右角约 (499.7, +133.4) 在走廊内。 */
     vision_geo_point_t chk_mid, chk_r;
-    assert(vision_geo_is_valid(vision_geo_project_pixel(SERVO_GIMBAL_SEARCH, 640U, 480U, 61.0f, 182.0f, &chk_mid)));
-    assert(vision_geo_is_valid(vision_geo_project_pixel(SERVO_GIMBAL_SEARCH, 640U, 480U, 121.0f, 182.0f, &chk_r)));
+    assert(vision_geo_is_valid(vision_geo_project_pixel(SERVO_GIMBAL_SEARCH, 640U, 480U, 80.0f, 166.0f, &chk_mid)));
+    assert(vision_geo_is_valid(vision_geo_project_pixel(SERVO_GIMBAL_SEARCH, 640U, 480U, 140.0f, 166.0f, &chk_r)));
     assert(chk_mid.x_mm > 500.0f && chk_r.x_mm <= 500.0f && fabsf(chk_r.y_mm) <= 150.0f);
     snap.detection.targets[0] = (vision_target_t){
         .class_id = VISION_CLASS_BLUE_CUBE, .score_permille = 800U,
-        .cx = 61U, .cy = 152U, .w = 120U, .h = 60U};
+        .cx = 80U, .cy = 136U, .w = 120U, .h = 60U};
     assert(vision_geo_has_corridor_hazard(&snap, &servo_p0, 1500U, VISION_MASK_BLUE_ONLY,
                                           VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, 500.0f, 150.0f,
                                           &haz));
@@ -542,11 +543,11 @@ int main(void)
     assert(dv.in_slot_count == 0U && dv.residual_count == 1U);
 
     /* 无隔板动态兜底校验：实际倒车较远（fallback_divider_x=620 mm）时，
-     * 紫坡上残留块（X=615 mm > 旧固定 600 mm，且 <= 620 - 10 + 15 = 625 mm）仍须判为残留。 */
+     * 紫坡上残留块（X=609 mm > 旧固定 600 mm，且 <= 620 - 10 + 15 = 625 mm）仍须判为残留。 */
     snap.detection.target_count = 1U;
     snap.detection.targets[0] = (vision_target_t){
         .class_id = VISION_CLASS_GREEN_CUBE, .score_permille = 880U,
-        .cx = 281U, .cy = 128U, .w = 34U, .h = 30U}; /* v_bot=143 -> X≈615 mm */
+        .cx = 281U, .cy = 116U, .w = 34U, .h = 30U}; /* v_bot=131 -> X≈609.1 mm */
     vision_geo_eval_drop_verify(&snap, &servo_p0, 1500U, true, VISION_BASE_SIDE_LEFT, 155.0f,
                                 -10.0f, 150.0f, 0.0f, 620.0f, 0.0f, VISION_MASK_GREEN_ONLY,
                                 VISION_GEO_DEFAULT_MIN_SCORE_PERMILLE, &dv);

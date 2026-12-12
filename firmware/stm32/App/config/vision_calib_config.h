@@ -3,9 +3,9 @@
 
 /* MaixCAM Pro 640×480 原图相机内参及 P0（1300 μs）/ P1（1000 μs）两档地面外参固化表。
  * 数值来源于 vision/calib/intrinsics_640x480.json、extrinsics_p0_1300us.json 与
- * extrinsics_p1_1000us.json。
+ * extrinsics_p1_1000us.json（calib_ver=2，2026-12-12 基于 1:1 地面标定地图求解）。
  * 车体坐标系：双驱动轮（左 M2 / 右 M1）着地中心连线中点为原点，+X 向前、+Y 向左、Z=0 为地面。 */
-#define VISION_CALIB_VERSION 1U
+#define VISION_CALIB_VERSION 2U
 #define VISION_CALIB_IMG_W 640U
 #define VISION_CALIB_IMG_H 480U
 
@@ -23,31 +23,31 @@
 #define VISION_CALIB_UNDISTORT_ITERS 6U
 
 /* P0（1300 μs 搜集物料姿态）相机光心车体坐标及 Z=0 单应矩阵（归一化射线 -> 地面 mm）。 */
-#define VISION_CALIB_P0_CAM_X_MM 61.454f
-#define VISION_CALIB_P0_CAM_Y_MM 2.047f
-#define VISION_CALIB_P0_CAM_Z_MM 149.111f
-#define VISION_CALIB_H_P0_00 (-17.2612912f)
-#define VISION_CALIB_H_P0_01 (-12.1453164f)
-#define VISION_CALIB_H_P0_02 393.939936f
-#define VISION_CALIB_H_P0_10 (-364.493131f)
-#define VISION_CALIB_H_P0_11 3.46715994f
-#define VISION_CALIB_H_P0_12 (-13.9531388f)
-#define VISION_CALIB_H_P0_20 (-0.0506598046f)
-#define VISION_CALIB_H_P0_21 2.23178971f
+#define VISION_CALIB_P0_CAM_X_MM 57.701f
+#define VISION_CALIB_P0_CAM_Y_MM (-0.928f)
+#define VISION_CALIB_P0_CAM_Z_MM 145.322f
+#define VISION_CALIB_H_P0_00 (-1.51840131f)
+#define VISION_CALIB_H_P0_01 (-22.2510801f)
+#define VISION_CALIB_H_P0_02 367.699487f
+#define VISION_CALIB_H_P0_10 (-342.332337f)
+#define VISION_CALIB_H_P0_11 (-5.19960786f)
+#define VISION_CALIB_H_P0_12 (-2.53626053f)
+#define VISION_CALIB_H_P0_20 (-0.0247672451f)
+#define VISION_CALIB_H_P0_21 2.13306104f
 #define VISION_CALIB_H_P0_22 1.0f
 
 /* P1（1000 μs 俯瞰夹取姿态）相机光心车体坐标及 Z=0 单应矩阵（归一化射线 -> 地面 mm）。 */
-#define VISION_CALIB_P1_CAM_X_MM 67.173f
-#define VISION_CALIB_P1_CAM_Y_MM (-8.902f)
-#define VISION_CALIB_P1_CAM_Z_MM 125.401f
-#define VISION_CALIB_H_P1_00 10.7042424f
-#define VISION_CALIB_H_P1_01 (-76.9425647f)
-#define VISION_CALIB_H_P1_02 157.537557f
-#define VISION_CALIB_H_P1_10 (-154.944482f)
-#define VISION_CALIB_H_P1_11 (-9.31582268f)
-#define VISION_CALIB_H_P1_12 0.191317449f
-#define VISION_CALIB_H_P1_20 0.0453655677f
-#define VISION_CALIB_H_P1_21 0.722821950f
+#define VISION_CALIB_P1_CAM_X_MM 71.689f
+#define VISION_CALIB_P1_CAM_Y_MM 0.364f
+#define VISION_CALIB_P1_CAM_Z_MM 115.121f
+#define VISION_CALIB_H_P1_00 (-0.822771224f)
+#define VISION_CALIB_H_P1_01 (-59.5228091f)
+#define VISION_CALIB_H_P1_02 160.997868f
+#define VISION_CALIB_H_P1_10 (-145.696824f)
+#define VISION_CALIB_H_P1_11 (-1.51722413f)
+#define VISION_CALIB_H_P1_12 (-1.04560265f)
+#define VISION_CALIB_H_P1_20 (-0.0192599692f)
+#define VISION_CALIB_H_P1_21 0.775638942f
 #define VISION_CALIB_H_P1_22 1.0f
 
 /* 有效性门控阈值：贴边判定像素余量、精测距上限、有效投影距离区间及齐次分母下限。 */

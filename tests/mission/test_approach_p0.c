@@ -982,14 +982,14 @@ static void test_two_hop_unified_corridor_and_blur_tolerance(void)
             vision_target_t tgts[2];
             uint8_t n = 0U;
             if (make_cube_target_world(VISION_CLASS_ORANGE_CUBE, 700.0, 0.0, &tgts[n])) { n++; }
-            /* 贴底边但在右侧车体外（cx=626, w=24 -> u=[614..638], Y≈-116..-125 mm）。 */
+            /* 贴底边但在右侧车体外（cx=634, w=8 -> u=[630..638], Y≈-113.4..-116.3 mm）。 */
             tgts[n++] = (vision_target_t){
                 .class_id = VISION_CLASS_BLUE_CUBE,
                 .track_id = 9U,
                 .score_permille = 880U,
-                .cx = 626U,
+                .cx = 634U,
                 .cy = 460U,
-                .w = 24U,
+                .w = 8U,
                 .h = 40U
             };
             inject_vision_frame(tgts, n, 0U);

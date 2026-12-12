@@ -410,6 +410,8 @@ static uint8_t append_base_and_divider(double base_x, double base_y, uint8_t bas
     /* 30 mm 宽×280 mm 长贴地隔板水平投影宽度：正对中轴为窄条（~18 px），侧翼斜视时随 |uf-ub| 明显拉宽。 */
     float dw = fabsf(uf - ub) + 18.0f;
     if (dw > 160.0f) { dw = 160.0f; }
+    const float max_dw = 2.0f * fminf(uf - 2.0f, 637.0f - uf);
+    if (dw > max_dw) { dw = max_dw; }
     tgts[n++] = (vision_target_t){
         .class_id = VISION_CLASS_BASE_DIVIDER,
         .track_id = 11U,

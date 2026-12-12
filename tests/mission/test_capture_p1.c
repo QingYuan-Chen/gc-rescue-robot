@@ -287,9 +287,13 @@ static bool make_box_body(servo_gimbal_pose_t pose, uint8_t class_id, float x_bo
     }
     const float w_f = fabsf(u_r - u_l);
     if (w_f < 10.0f || u_c - 0.5f * w_f < 2.0f || u_c + 0.5f * w_f > 637.0f ||
-        v_c < 20.0f || v_c > 477.0f)
+        v_c < 20.0f || v_c > 495.0f)
     {
         return false;
+    }
+    if (v_c > 479.0f)
+    {
+        v_c = 479.0f;
     }
     const uint16_t w = (uint16_t)lroundf(w_f);
     float h_ratio = (width_mm > 65.0f) ? 0.5f : 1.0f;
@@ -1458,8 +1462,8 @@ static void test_mixed_capture_wedged_vertical_occluded_and_companion_span(void)
     assert(st.state == CAPTURE_P1_IDLE && st.result == CAPTURE_P1_RES_MIXED_REJECTED);
     assert(st.load.orange_count == 1U && st.load.green_count == 1U);
 
-    /* 11f. 双向进爪前伴生底边跨度拦截：主目标是绿 (210, 0)，80 mm 橙块中心在 (200, 58)（> 48）
-     *      但内侧底边伸到 y=18（<= 48）-> PRE_SCAN 连中 2 帧直接拦停 MIXED_REJECTED，零进爪移动。 */
+    /* 11f. 双向进爪前伴生底边跨度拦截：主目标是绿 (210, 0)，80 mm 橙块中心在 (200, -58)（|y| > 48）
+     *      但内侧底边伸到 y=-18（|y| <= 48）-> PRE_SCAN 连中 2 帧直接拦停 MIXED_REJECTED，零进爪移动。 */
     reset_sim(SERVO_GIMBAL_OVERLOOK, SERVO_GRIPPER_OPEN);
     assert(capture_p1_start(VISION_MASK_GREEN_ONLY, false, sim_ms));
     for (unsigned step = 0U; step < 80U && capture_p1_is_active(); step++)
@@ -1470,7 +1474,7 @@ static void test_mixed_capture_wedged_vertical_occluded_and_companion_span(void)
             assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_GREEN_CUBE,
                                  210.0f, 0.0f, 40.0f, &tgts[0]));
             assert(make_box_body(SERVO_GIMBAL_OVERLOOK, VISION_CLASS_ORANGE_CUBE,
-                                 200.0f, 58.0f, 80.0f, &tgts[1]));
+                                 200.0f, -58.0f, 80.0f, &tgts[1]));
             inject_frame(tgts, 2U);
         }
         step_10ms();
